@@ -1,5 +1,5 @@
-/* Service Worker for Antigravity Mobile PWA: instant app-shell boot + zero-kill update */
-const CACHE_NAME = "agy-mobile-shell-v11.4";
+/* Service Worker for Antigravity Mobile PWA: instant app-shell boot + native iOS Web Push */
+const CACHE_NAME = "agy-mobile-shell-v12.1";
 const SHELL_URLS = ["/", "/manifest.webmanifest", "/icon.svg", "/apple-touch-icon.png"];
 
 self.addEventListener("install", (event) => {
@@ -22,6 +22,75 @@ self.addEventListener("activate", (event) => {
         Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
       )
       .then(() => self.clients.claim())
+  );
+});
+
+// Native iOS / Web Push receiver (fires even when iPhone is locked or PWA is closed)
+self.addEventListener("push", (event) => {
+  let payload = {
+    title: "Antigravity 手机遥控台",
+    body: "Mac 桌面端任务有新动态，点击查看",
+    url: "/",
+    tag: "agy-remote",
+    conversation_id: "",
+    kind: "task_done",
+  };
+  try {
+    if (event.data) {
+      const parsed = event.data.json();
+      if (parsed && typeof parsed === "object") {
+        payload = { ...payload, ...parsed };
+      }
+    }
+  } catch {
+    try {
+      const text = event.data ? event.data.text() : "";
+      if (text) payload.body = text;
+    } catch {
+      // ignore
+    }
+  }
+
+  event.waitUntil(
+    self.registration.showNotification(payload.title, {
+      body: payload.body,
+      icon: "/apple-touch-icon.png",
+      badge: "/apple-touch-icon.png",
+      tag: payload.tag || "agy-remote",
+      renotify: true,
+      data: {
+        url: payload.url || "/",
+        conversation_id: payload.conversation_id || "",
+        kind: payload.kind || "task_done",
+      },
+    })
+  );
+});
+
+// Tap on iOS lock-screen/banner notification -> focus PWA & jump straight to that conversation
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const data = event.notification.data || {};
+  const targetUrl = data.url || "/";
+  const cid = data.conversation_id || "";
+
+  event.waitUntil(
+    self.clients
+      .matchAll({ type: "window", includeUncontrolled: true })
+      .then((clientList) => {
+        for (const client of clientList) {
+          if ("focus" in client) {
+            client.focus();
+            if (cid) {
+              client.postMessage({ type: "OPEN_CONVERSATION", conversation_id: cid });
+            }
+            return;
+          }
+        }
+        if (self.clients.openWindow) {
+          return self.clients.openWindow(targetUrl);
+        }
+      })
   );
 });
 

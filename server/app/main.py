@@ -22,8 +22,12 @@ from app.adapters.desktop_bridge import DesktopBridge, DesktopBridgeError
 from app.attachments import build_prompt_with_attachments, save_uploaded_file
 from app.auth import AuthManager, extract_token, is_localhost_request
 from app.config import PROJECT_ROOT, Settings, detect_lan_ipv4, load_settings
+from app.docs_reader import read_safe_document
 from app.events import EventHub
 from app.indexer.store import ConversationIndexStore
+from app.push import WebPushManager
+from app.skills import SkillRegistry
+from app.webauthn_lock import FaceIdLockManager, resolve_webauthn_rp
 
 
 # ---------- Pydantic Request Schemas ----------
@@ -84,6 +88,28 @@ class ApprovalDecisionRequest(BaseModel):
     reason: Optional[str] = None
 
 
+class PushKeysSchema(BaseModel):
+    p256dh: str
+    auth: str
+
+
+class PushSubscribeRequest(BaseModel):
+    endpoint: str
+    keys: PushKeysSchema
+
+
+class PushUnsubscribeRequest(BaseModel):
+    endpoint: Optional[str] = None
+
+
+class WebAuthnCredentialRequest(BaseModel):
+    credential: dict[str, Any]
+
+
+class PinUnlockRequest(BaseModel):
+    pin: str = Field(min_length=6, max_length=6)
+
+
 # ---------- App Factory ----------
 
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
@@ -92,6 +118,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     store = ConversationIndexStore(cfg)
     bridge = DesktopBridge(cfg)
     events = EventHub(cfg.data_dir / "notifications.json")
+    skills_registry = SkillRegistry(cfg)
+    push_mgr = WebPushManager(cfg.data_dir / "webpush.json")
+    faceid_mgr = FaceIdLockManager(cfg.data_dir / "webauthn.json")
 
     sync_lock = asyncio.Lock()
 
@@ -148,7 +177,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     app = FastAPI(
         title="Antigravity Mobile Bridge",
-        version="0.1.0",
+        version="1.1.0",
         lifespan=lifespan,
     )
     app.state.settings = cfg
@@ -156,6 +185,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.state.store = store
     app.state.bridge = bridge
     app.state.events = events
+    app.state.skills = skills_registry
+    app.state.push = push_mgr
+    app.state.faceid = faceid_mgr
 
     app.add_middleware(
         CORSMiddleware,
@@ -178,7 +210,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return {
             "ok": True,
             "service": "antigravity-mobile-bridge",
-            "version": "0.1.0",
+            "version": "1.1.0",
         }
 
     @app.post("/api/runtime/heartbeat")
@@ -229,6 +261,22 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             termination_reason=body.termination_reason,
             kind="task_error" if body.error else "task_done",
         )
+        # Fire native iOS Web Push (APNs) asynchronously so lock-screen alerts arrive even when PWA is closed
+        if push_mgr.subscription_count() > 0:
+            push_title = f"⚠️ {title}" if body.error else f"✅ {title}"
+            if project_name:
+                push_title = f"{project_name} · {title}" if not body.error else f"⚠️ {project_name} · {title}"
+            asyncio.create_task(
+                asyncio.to_thread(
+                    push_mgr.send_push,
+                    title=push_title,
+                    body=snippet or "任务已完成，点击查看详情",
+                    url=f"/?cid={cid}" if cid else "/",
+                    tag=f"agy-conv-{cid or 'global'}",
+                    conversation_id=cid,
+                    kind="task_error" if body.error else "task_done",
+                )
+            )
         return {"ok": True, "notification": note}
 
     @app.post("/api/hooks/pre-tool")
@@ -245,6 +293,20 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             if conv:
                 title = conv.get("title") or title
                 project_name = conv.get("project_name") or ""
+
+        # If phone is actively connected OR push-subscribed while awaiting approval, also alert via APNs
+        if events.active_subscriber_count > 0 and push_mgr.subscription_count() > 0:
+            asyncio.create_task(
+                asyncio.to_thread(
+                    push_mgr.send_push,
+                    title=f"🛡️ 高危命令待确认 · {project_name or title}",
+                    body=f"{body.risk_reason or '请确认命令'}: {body.command_preview[:100]}",
+                    url=f"/?cid={cid}" if cid else "/",
+                    tag=f"agy-approval-{cid or 'global'}",
+                    conversation_id=cid,
+                    kind="approval",
+                )
+            )
 
         return await events.request_approval(
             conversation_id=cid,
@@ -443,6 +505,161 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     ) -> dict[str, Any]:
         models = await bridge.list_models(force_refresh=refresh)
         return {"models": models}
+
+    @app.get("/api/skills")
+    async def list_skills(
+        project_id: Optional[str] = Query(default=None),
+        conversation_id: Optional[str] = Query(default=None),
+        refresh: bool = Query(default=False),
+        _device: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        """List desktop Antigravity skills (project workspace + user global + plugins + builtin)."""
+        target_pid = (project_id or "").strip()
+        if not target_pid and conversation_id:
+            conv = await asyncio.to_thread(store.get_conversation, conversation_id)
+            if conv:
+                target_pid = str(conv.get("project_id") or "")
+        project_folder = ""
+        if target_pid:
+            proj = await asyncio.to_thread(store.get_project, target_pid)
+            if proj:
+                project_folder = str(proj.get("primary_folder") or "")
+        items = await asyncio.to_thread(
+            skills_registry.list_skills,
+            project_folder=project_folder,
+            force_refresh=refresh,
+        )
+        return {"skills": items, "count": len(items), "project_folder": project_folder}
+
+    # ---------- Native iOS Web Push (APNs via VAPID) ----------
+
+    @app.get("/api/push/config")
+    async def get_push_config(
+        endpoint: Optional[str] = Query(default=None),
+        device: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        return {
+            "supported": True,
+            "vapid_public_key": push_mgr.vapid_public_key,
+            "subscribed": push_mgr.is_device_subscribed(device["device_id"], endpoint=endpoint),
+            "subscription_count": push_mgr.subscription_count(),
+        }
+
+    @app.post("/api/push/subscribe")
+    async def subscribe_push(
+        body: PushSubscribeRequest,
+        request: Request,
+        device: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        try:
+            return push_mgr.subscribe(
+                device_id=device["device_id"],
+                device_name=device["name"],
+                endpoint=body.endpoint,
+                p256dh=body.keys.p256dh,
+                auth=body.keys.auth,
+                user_agent=request.headers.get("user-agent", ""),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/push/unsubscribe")
+    async def unsubscribe_push(
+        body: PushUnsubscribeRequest,
+        device: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        return push_mgr.unsubscribe(device_id=device["device_id"], endpoint=body.endpoint)
+
+    @app.post("/api/push/test")
+    async def test_push(device: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
+        if not push_mgr.is_device_subscribed(device["device_id"]):
+            raise HTTPException(status_code=400, detail="当前手机尚未开启系统推送订阅")
+        result = await asyncio.to_thread(
+            push_mgr.send_push,
+            title="Antigravity 手机遥控台",
+            body="系统通知通道测试成功！此后 Mac 完成任务或需审批将直推本机锁屏。",
+            url="/",
+            tag="agy-test-push",
+            kind="test",
+            target_device_id=device["device_id"],
+        )
+        return {"ok": result.get("sent", 0) > 0, **result}
+
+    # ---------- iPhone Face ID / Touch ID App Lock (WebAuthn) ----------
+
+    @app.get("/api/auth/faceid/status")
+    async def faceid_status(
+        request: Request,
+        device: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        rp_id, _ = resolve_webauthn_rp(request)
+        return faceid_mgr.status(device["device_id"], rp_id)
+
+    @app.post("/api/auth/faceid/register/options")
+    async def faceid_register_options(
+        request: Request,
+        device: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        rp_id, _ = resolve_webauthn_rp(request)
+        return faceid_mgr.begin_register(
+            device_id=device["device_id"],
+            device_name=device["name"],
+            rp_id=rp_id,
+        )
+
+    @app.post("/api/auth/faceid/register/verify")
+    async def faceid_register_verify(
+        body: WebAuthnCredentialRequest,
+        request: Request,
+        device: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        rp_id, origin = resolve_webauthn_rp(request)
+        return faceid_mgr.finish_register(
+            device_id=device["device_id"],
+            device_name=device["name"],
+            rp_id=rp_id,
+            origin=origin,
+            credential=body.credential,
+        )
+
+    @app.post("/api/auth/faceid/auth/options")
+    async def faceid_auth_options(
+        request: Request,
+        device: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        rp_id, _ = resolve_webauthn_rp(request)
+        return faceid_mgr.begin_auth(device_id=device["device_id"], rp_id=rp_id)
+
+    @app.post("/api/auth/faceid/auth/verify")
+    async def faceid_auth_verify(
+        body: WebAuthnCredentialRequest,
+        request: Request,
+        device: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        rp_id, origin = resolve_webauthn_rp(request)
+        return faceid_mgr.finish_auth(
+            device_id=device["device_id"],
+            rp_id=rp_id,
+            origin=origin,
+            credential=body.credential,
+        )
+
+    @app.post("/api/auth/faceid/unlock-pin")
+    async def faceid_unlock_pin(
+        body: PinUnlockRequest,
+        _device: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        if not auth.verify_active_pin(body.pin):
+            raise HTTPException(status_code=401, detail="6 位 PIN 码无效或已过期，请在 Mac 端刷新")
+        return {"ok": True}
+
+    @app.delete("/api/auth/faceid")
+    async def faceid_disable(
+        request: Request,
+        device: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        rp_id, _ = resolve_webauthn_rp(request)
+        return faceid_mgr.disable(device_id=device["device_id"], rp_id=rp_id)
 
     # ---------- Conversations & Context Panel ----------
 
@@ -702,6 +919,45 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "modified_files": steps_data["modified_files"],
             "git": git_info,
         }
+
+    @app.get("/api/files/content")
+    async def get_document_content(
+        path: str = Query(...),
+        conversation_id: str = Query(default=""),
+        project_id: str = Query(default=""),
+        _device: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        """Read a whitelisted local Markdown/text document for mobile preview & one-tap copy."""
+        folders: list[str] = []
+        exact_paths: list[str] = []
+
+        target_pid = project_id.strip()
+        if conversation_id:
+            conv = await asyncio.to_thread(store.get_conversation, conversation_id)
+            if conv:
+                if not target_pid:
+                    target_pid = str(conv.get("project_id") or "")
+                for mf in conv.get("modified_files") or []:
+                    if isinstance(mf, dict) and mf.get("path"):
+                        exact_paths.append(str(mf["path"]))
+
+        if target_pid:
+            proj = await asyncio.to_thread(store.get_project, target_pid)
+            if proj:
+                if proj.get("primary_folder"):
+                    folders.append(str(proj["primary_folder"]))
+                for fld in proj.get("folders") or []:
+                    if fld:
+                        folders.append(str(fld))
+
+        return await asyncio.to_thread(
+            read_safe_document,
+            path,
+            settings=cfg,
+            conversation_id=conversation_id,
+            project_folders=folders,
+            allowed_exact_paths=exact_paths,
+        )
 
     # ---------- Multi-modal Attachments & Media Thumbnails ----------
 

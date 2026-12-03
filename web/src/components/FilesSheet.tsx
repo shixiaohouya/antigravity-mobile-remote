@@ -1,14 +1,18 @@
 import { useEffect, useState } from "react";
 import { AnimatePresence, motion, useDragControls } from "framer-motion";
-import { FileCode2, GitBranch, X } from "lucide-react";
+import { Check, Copy, Eye, FileCode2, GitBranch, X } from "lucide-react";
 import type { FilesDiffPayload, ModifiedFile } from "../types";
 import { api } from "../lib/api";
+import { copyTextReliable } from "../lib/clipboard";
 
 interface FilesSheetProps {
   open: boolean;
   onClose: () => void;
   conversationId: string;
   initialFiles: ModifiedFile[];
+  onPreviewFile?: (path: string, name: string) => void;
+  onCopyFile?: (path: string, name: string) => Promise<boolean>;
+  onToast?: (msg: string) => void;
 }
 
 export function FilesSheet({
@@ -16,9 +20,14 @@ export function FilesSheet({
   onClose,
   conversationId,
   initialFiles,
+  onPreviewFile,
+  onCopyFile,
+  onToast,
 }: FilesSheetProps) {
   const [data, setData] = useState<FilesDiffPayload | null>(null);
   const [loading, setLoading] = useState(false);
+  const [copiedPath, setCopiedPath] = useState("");
+  const [copiedDiff, setCopiedDiff] = useState(false);
   const dragControls = useDragControls();
 
   useEffect(() => {
@@ -40,6 +49,25 @@ export function FilesSheet({
   }, [open, conversationId]);
 
   const files = data?.modified_files?.length ? data.modified_files : initialFiles;
+
+  async function handleCopySingleFile(path: string, name: string) {
+    if (!onCopyFile) return;
+    const ok = await onCopyFile(path, name);
+    if (ok) {
+      setCopiedPath(path);
+      window.setTimeout(() => setCopiedPath(""), 1800);
+    }
+  }
+
+  async function handleCopyDiff() {
+    if (!data?.git?.diff) return;
+    const ok = await copyTextReliable(data.git.diff);
+    if (ok) {
+      setCopiedDiff(true);
+      onToast?.("已复制 Git 差异");
+      window.setTimeout(() => setCopiedDiff(false), 1800);
+    }
+  }
 
   return (
     <AnimatePresence>
@@ -110,13 +138,46 @@ export function FilesSheet({
                       <span className="text-[14px] font-medium text-[#1D1D1F] truncate">
                         {f.name}
                       </span>
-                      <span className="text-[11.5px] font-medium tabular-nums px-2.5 py-0.5 rounded-full bg-[#E8F2FD] text-[#0058B3] shrink-0">
+                      <span className="text-[11px] font-medium tabular-nums px-2 py-0.5 rounded-full bg-[#E8F2FD] text-[#0058B3] shrink-0">
                         {f.edit_count} 次修改
                       </span>
                     </div>
                     <div className="text-[11.5px] text-[#636366] font-mono truncate mt-0.5">
                       {f.path}
                     </div>
+                    {(onPreviewFile || onCopyFile) && (
+                      <div className="mt-2 flex items-center gap-2">
+                        {onPreviewFile && (
+                          <button
+                            type="button"
+                            onClick={() => onPreviewFile(f.path, f.name)}
+                            className="inline-flex items-center gap-1 h-8 px-3 rounded-full bg-[#F2F5FA] hover:bg-[#E8F2FD] text-[12px] font-medium text-[#1D1D1F] active:scale-[0.96] cursor-pointer touch-manipulation"
+                          >
+                            <Eye className="w-3.5 h-3.5 text-[#0071E3]" />
+                            在线阅读
+                          </button>
+                        )}
+                        {onCopyFile && (
+                          <button
+                            type="button"
+                            onClick={() => void handleCopySingleFile(f.path, f.name)}
+                            className="inline-flex items-center gap-1 h-8 px-3 rounded-full bg-[#E8F2FD] text-[12px] font-semibold text-[#0058B3] active:scale-[0.96] cursor-pointer touch-manipulation"
+                          >
+                            {copiedPath === f.path ? (
+                              <>
+                                <Check className="w-3.5 h-3.5 text-[#1F9D45]" />
+                                已复制
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3.5 h-3.5" />
+                                复制全文
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -128,10 +189,20 @@ export function FilesSheet({
 
             {data?.git?.is_git && data.git.diff && (
               <div className="bg-white/88 rounded-2xl border border-white/95 overflow-hidden shadow-[0_2px_12px_rgba(15,23,42,0.04)]">
-                <div className="px-3.5 py-2 bg-[#F2F5FA]/80 border-b border-[#0F172A]/6 flex items-center gap-1.5 text-[12.5px] font-medium text-[#515154]">
-                  <GitBranch className="w-3.5 h-3.5 text-[#0071E3]" />
-                  Git 工作区差异
-                  {data.git.diff_truncated && "（已截断前 32KB）"}
+                <div className="px-3.5 py-2 bg-[#F2F5FA]/80 border-b border-[#0F172A]/6 flex items-center justify-between gap-2 text-[12.5px] font-medium text-[#515154]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <GitBranch className="w-3.5 h-3.5 text-[#0071E3]" />
+                    Git 工作区差异
+                    {data.git.diff_truncated && "（已截断前 32KB）"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyDiff()}
+                    className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-white text-[11.5px] font-semibold text-[#0058B3] cursor-pointer touch-manipulation"
+                  >
+                    {copiedDiff ? <Check className="w-3 h-3 text-[#1F9D45]" /> : <Copy className="w-3 h-3" />}
+                    {copiedDiff ? "已复制" : "复制"}
+                  </button>
                 </div>
                 <pre className="p-3 text-[11.5px] leading-relaxed font-mono overflow-x-auto bg-[#161920] text-[#EDF1F7] m-0">
                   {data.git.diff}

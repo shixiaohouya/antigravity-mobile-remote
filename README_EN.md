@@ -6,10 +6,10 @@
   <img src="./web/public/icon-512.png" width="96" height="96" alt="Antigravity Mobile Remote" />
   <h1>Antigravity Mobile Remote</h1>
   <p><b>Control Google Antigravity Desktop from your iPhone — anywhere over Wi-Fi or 5G, with zero phone proxy.</b></p>
-  <p><i>iOS 27 Liquid Glass PWA · Native Photo &amp; File Upload · High-Risk Command Remote Approval · Official Antigravity Plugin</i></p>
+  <p><i>iOS 27 Liquid Glass PWA · APNs Lock-Screen Push · Instant Face ID Lock · Desktop Skills Invocation · One-Tap .md Copy</i></p>
 
   <p>
-    <a href="https://github.com/shixiaohouya/antigravity-mobile-remote/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/release-v1.0.0-0071E3?style=flat-square" alt="Release v1.0.0" /></a>
+    <a href="https://github.com/shixiaohouya/antigravity-mobile-remote/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/release-v1.1.0-0071E3?style=flat-square" alt="Release v1.1.0" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-1F9D45?style=flat-square" alt="MIT License" /></a>
     <img src="https://img.shields.io/badge/platform-macOS%20%2B%20iOS-1D1D1F?style=flat-square&logo=apple&logoColor=white" alt="macOS + iOS" />
     <img src="https://img.shields.io/badge/5G%20tunnel-Cloudflare%20HTTP%2F2-F38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare HTTP/2" />
@@ -29,12 +29,12 @@ Long agent runs shouldn't chain you to your desk. **Antigravity Mobile Remote** 
 
 | Capability | What You Actually Get |
 |---|---|
-| **iOS 27 Liquid Glass PWA** | Built with React 19 + Tailwind v4 + Framer Motion: frosted detached top pills, floating composer dock, `visualViewport` real-time keyboard tracking, `16px` zoom-free inputs, and `44px` tap targets. |
-| **Native iPhone Photo & File Dual Picker** | Dedicated **Photo** (`accept="image/*"`) button triggers the native iOS Photo Library & Camera directly, paired with a **File** picker for PDFs/Office/code + zero-dependency macOS `sips` HEIC thumbnails and automatic 5G image compression. |
+| **iOS 27 Liquid Glass PWA** | Built with React 19 + Tailwind v4 + Framer Motion: frosted detached top pills, floating composer dock, **native left-edge swipe-back gesture**, `visualViewport` keyboard tracking, `16px` zoom-free inputs, and `44px` tap targets. |
+| **Native Photo, File & Desktop Skills** | Dedicated **Photo** (`accept="image/*"`, native Photos/Camera + macOS `sips` HEIC thumbnails), **File** picker, and **Skills** launcher — auto-discovers workspace, global, plugin, and built-in Antigravity Skills with inline `/` autocomplete and grouped picker sheet. |
+| **AI `.md` Docs & Code One-Tap Copy** | Local `file://` Markdown/text links (including Artifacts) render as interactive chips with inline **Copy** and a Liquid Glass reader (formatted/raw toggle); every code block and modified file supports one-tap copy. |
+| **APNs Lock-Screen Push & Instant Face ID** | Native iOS 16.4+ **Web Push (Apple APNs via local VAPID, zero third-party relay)** delivers task completion & approval banners even when locked; **Face ID App Lock** via WebAuthn Secure Enclave pops up with 0ms network wait (+ 15s grace & Mac PIN fallback). |
 | **Desktop-Parity Project Hub** | Mirrors Antigravity Desktop's project-grouped view (latest 3 per project, expand more, pin/star/rename/archive, 20+ live models switcher, `<0.3s` IndexedDB offline resume, and live file-diff inspection). |
-| **Zero-Proxy Wi-Fi ↔ 5G Auto-Heal** | Cloudflare HTTP/2 tunnel works out of the box (free `trycloudflare.com` quick tunnel or permanent custom domain); dual SSE streams with 10s `ping` + 19s watchdog + instant background disconnect (`0` mobile battery drain). |
-| **Desktop Echo & Remote Approval Plugin** | Official-spec Antigravity Plugin (`0` `always_on` rules): Sidecar auto-starts with desktop, `Stop` hook pushes completion alerts to your phone bell, `PreToolUse` routes `rm -rf`/`sudo`/`git push` to iPhone (`<2ms` silent fallback to desktop when phone is offline). |
-| **100% Local & Private** | 256-bit HMAC device pairing, 6-digit expiring PIN/QR, one-tap credential revocation, strict `NO_PROXY` loopback isolation, and zero data stored on external servers. |
+| **Wi-Fi ↔ 5G Auto-Heal & Official Plugin** | Out-of-the-box Cloudflare HTTP/2 tunnel (free quick tunnel or permanent domain), 0 background drain, and official-spec Antigravity Plugin (`0` `always_on` rules) with Sidecar auto-start, Desktop C3 echo deduplication, and `PreToolUse` remote approval. |
 
 <p align="center">
   <img src="./docs/assets/feature-screens.png" width="100%" alt="New Desktop Task, Chronological Stream, Desktop C3 Echo & Remote Approval" />
@@ -82,7 +82,7 @@ flowchart LR
 
 ### Option A · Easiest: Download Release ZIP + 1-Click Antigravity Prompt (No Node.js Needed)
 
-1. Download **`Antigravity-Mobile-Remote-v1.0.0.zip`** from [**Releases**](https://github.com/shixiaohouya/antigravity-mobile-remote/releases/latest) (already includes pre-compiled `web/dist/`).
+1. Download **`Antigravity-Mobile-Remote-v1.1.0.zip`** from [**Releases**](https://github.com/shixiaohouya/antigravity-mobile-remote/releases/latest) (already includes pre-compiled `web/dist/`).
 2. Unzip it into a permanent folder (e.g. `~/Applications/Antigravity-Mobile-Remote`), open that folder in **Antigravity**, and send:
 
 ```text

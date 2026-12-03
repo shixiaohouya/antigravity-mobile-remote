@@ -6,10 +6,10 @@
   <img src="./web/public/icon-512.png" width="96" height="96" alt="Antigravity 手机端遥控台" />
   <h1>Antigravity 手机端遥控台</h1>
   <p><b>用 iPhone 随时随地（Wi-Fi / 5G 免代理直连）原生级掌控你 Mac 上的 Google Antigravity 桌面端</b></p>
-  <p><i>苹果 iOS 27 液态玻璃 PWA · 原生相册与文件双选投喂 · 高危命令手机远程审批 · 官方规范插件闭环</i></p>
+  <p><i>苹果 iOS 27 液态玻璃 PWA · 锁屏系统推送 · 秒弹 Face ID 锁 · 电脑 Skill 随手调用 · .md 文档一键复制</i></p>
 
   <p>
-    <a href="https://github.com/shixiaohouya/antigravity-mobile-remote/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/版本-v1.0.0-0071E3?style=flat-square" alt="版本 v1.0.0" /></a>
+    <a href="https://github.com/shixiaohouya/antigravity-mobile-remote/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/版本-v1.1.0-0071E3?style=flat-square" alt="版本 v1.1.0" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/协议-MIT-1F9D45?style=flat-square" alt="MIT License" /></a>
     <img src="https://img.shields.io/badge/平台-macOS%20%2B%20iOS-1D1D1F?style=flat-square&logo=apple&logoColor=white" alt="macOS + iOS" />
     <img src="https://img.shields.io/badge/5G%20穿透-Cloudflare%20HTTP%2F2-F38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare HTTP/2" />
@@ -29,12 +29,12 @@
 
 | 核心能力 | 实打实的体验细节 |
 |---|---|
-| **iOS 27 液态玻璃原生 PWA** | React 19 + Tailwind v4 + Framer Motion 精雕：通透冰雾蓝白画布、独立悬浮磨砂顶栏胶囊与悬空输入岛、`visualViewport` 键盘弹起零延迟跟随、`16px` 禁缩放、`44px` 触控热区，`impeccable detect` 0 违例。 |
-| **原生相册 + 文件双选投喂** | 独立 **相册** 入口（纯 `accept="image/*"` 直呼 iPhone 系统相册与拍照）+ 独立 **文件** 入口（PDF/Office/代码/压缩包），内置 macOS `sips` HEIC 零依赖缩略图与 5G 端侧智能压图，附件自动归档到对应项目 `.mobile-inbox/`。 |
+| **iOS 27 液态玻璃原生 PWA** | React 19 + Tailwind v4 + Framer Motion 精雕：通透冰雾蓝白画布、独立悬浮磨砂顶栏胶囊与悬空输入岛、**左边缘原生跟手右滑返回**、`visualViewport` 键盘实时跟随、`16px` 禁缩放、`44px` 触控热区，`impeccable detect` 0 违例。 |
+| **原生相册 + 文件 + 电脑 Skill 三合一** | 独立 **相册**（纯 `accept="image/*"` 直呼系统相册/拍照 + macOS `sips` HEIC 缩略图）+ **文件**（自动归档 `.mobile-inbox/`）+ **技能**（自动发现电脑工作区/全局/插件/内置全部 Antigravity Skill，支持打 `/` 实时联想与分类弹窗一键调用）。 |
+| **AI `.md` 文档 & 代码块一键复制** | 回复中的本地 `.md`/文本链接（含 Artifact）自动渲染为可点击文档胶囊，右侧直出 **「复制」** 一键复制全文，点文件名弹出液态玻璃阅读器（排版/源码切换）；正文每个代码块与文件改动抽屉同样支持一键复制。 |
+| **锁屏系统通知 + 秒弹 Face ID 锁** | 接入 iOS 16.4+ 原生 **Web Push（直走苹果 APNs，零三方中转）**，锁屏/后台也能收任务完成与审批横幅并点击直达会话；内置 WebAuthn **Face ID 生物锁**（本机安全隔区 0ms 瞬时唤起 + 15 秒切出宽限 + Mac 6 位 PIN 兜底）。 |
 | **桌面同款项目竖排列表** | 与 Antigravity 桌面端完全一致的「按项目 / 按时间」双视图：默认每项目最近 3 条、展开更多、置顶/星标/重命名/归档、20+ 实时模型下拉切换、IndexedDB 离线镜像 `<0.3s` 切回秒显、实时查看代码改动 Diff 与上下文占比。 |
-| **Wi-Fi ↔ 5G 无感切网自愈** | 开箱即用免费 Cloudflare HTTP/2 5G 穿透（可按需升级个人永久固定域名）；双 SSE 10s `ping` 心跳 + 19s 看门狗 + 瞬断自动重试；切去其他 App 瞬间断开长连接，手机后台 **0 耗电**。 |
-| **桌面联动与高危命令审批** | 标准 Antigravity Plugin（0 字节 `always_on` 规则）：Sidecar 随桌面端自动启停；手机指令在桌面端自动生成 **C3 轻雾蓝胶囊回显** 且手机端自动去重；`Stop` 钩子实时推顶栏未读铃铛；`PreToolUse` 拦截 `rm -rf`/`sudo`/`git push` 推送手机放行（未连手机 `<2ms` 无感回落桌面端）。 |
-| **100% 本机私有安全** | 256-bit HMAC 设备配对凭证、10 分钟过期 6 位 PIN 码与扫码绑定、一键吊销全部设备、本地回环强制 `NO_PROXY` 防系统代理劫持，所有数据永不离开你的 Mac。 |
+| **Wi-Fi ↔ 5G 自愈与官方插件闭环** | 开箱即用免费 Cloudflare HTTP/2 5G 穿透（可选升级永久固定域名），切后台 0 耗电；标准 Antigravity Plugin（0 字节 `always_on` 规则）：Sidecar 自动启停、桌面端 C3 轻雾蓝胶囊回显去重、`PreToolUse` 高危命令手机审批（未连手机 `<2ms` 无感回落桌面端）。 |
 
 <p align="center">
   <img src="./docs/assets/feature-screens.png" width="100%" alt="新建任务抽屉、按时间流、桌面端 C3 胶囊回显与高危命令远程审批" />
@@ -82,7 +82,7 @@ flowchart LR
 
 ### 方式一（最省心推荐）：下载预编译 Release 包 + 发一段话给 Antigravity 自动装
 
-1. 前往 [**Releases 最新版**](https://github.com/shixiaohouya/antigravity-mobile-remote/releases/latest) 下载 **`Antigravity-Mobile-Remote-v1.0.0.zip`**（已内置编译好的 `web/dist/`，**免装 Node.js / pnpm**）。
+1. 前往 [**Releases 最新版**](https://github.com/shixiaohouya/antigravity-mobile-remote/releases/latest) 下载 **`Antigravity-Mobile-Remote-v1.1.0.zip`**（已内置编译好的 `web/dist/`，**免装 Node.js / pnpm**）。
 2. 解压到你 Mac 上一个不会乱删的常驻目录（如 `~/Applications/Antigravity-Mobile-Remote`），**用 Antigravity 打开该文件夹**，直接把下面这段话发给它：
 
 ```text

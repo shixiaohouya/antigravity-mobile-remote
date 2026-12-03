@@ -6,11 +6,15 @@
 import type {
   AgentNotification,
   ConversationItem,
+  DocumentContentPayload,
+  FaceIdStatusPayload,
   FilesDiffPayload,
   ModelItem,
   PendingApprovalItem,
   ProjectConversationGroup,
   ProjectItem,
+  PushConfigPayload,
+  SkillItem,
   StepsPayload,
   SystemStatus,
   UploadedAttachment,
@@ -217,6 +221,86 @@ export const api = {
   },
 
   listModels: () => apiFetch<{ models: ModelItem[] }>("/api/models"),
+
+  listSkills: (params?: { project_id?: string; conversation_id?: string; refresh?: boolean }) => {
+    const sp = new URLSearchParams();
+    if (params?.project_id) sp.set("project_id", params.project_id);
+    if (params?.conversation_id) sp.set("conversation_id", params.conversation_id);
+    if (params?.refresh) sp.set("refresh", "true");
+    const qs = sp.toString();
+    return apiFetch<{ skills: SkillItem[]; count: number; project_folder: string }>(
+      `/api/skills${qs ? `?${qs}` : ""}`
+    );
+  },
+
+  getDocumentContent: (params: {
+    path: string;
+    conversation_id?: string;
+    project_id?: string;
+  }) => {
+    const sp = new URLSearchParams();
+    sp.set("path", params.path);
+    if (params.conversation_id) sp.set("conversation_id", params.conversation_id);
+    if (params.project_id) sp.set("project_id", params.project_id);
+    return apiFetch<DocumentContentPayload>(`/api/files/content?${sp.toString()}`);
+  },
+
+  getPushConfig: (endpoint?: string) => {
+    const qs = endpoint ? `?endpoint=${encodeURIComponent(endpoint)}` : "";
+    return apiFetch<PushConfigPayload>(`/api/push/config${qs}`);
+  },
+
+  subscribePush: (payload: { endpoint: string; keys: { p256dh: string; auth: string } }) =>
+    apiFetch<{ ok: boolean; subscription_count: number }>("/api/push/subscribe", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  unsubscribePush: (endpoint?: string) =>
+    apiFetch<{ ok: boolean; removed: number }>("/api/push/unsubscribe", {
+      method: "POST",
+      body: JSON.stringify({ endpoint: endpoint || null }),
+    }),
+
+  sendTestPush: () =>
+    apiFetch<{ ok: boolean; sent: number; failed: number; error?: string }>("/api/push/test", {
+      method: "POST",
+    }),
+
+  getFaceIdStatus: () => apiFetch<FaceIdStatusPayload>("/api/auth/faceid/status"),
+
+  beginFaceIdRegister: () =>
+    apiFetch<Record<string, unknown>>("/api/auth/faceid/register/options", {
+      method: "POST",
+    }),
+
+  finishFaceIdRegister: (credential: Record<string, unknown>) =>
+    apiFetch<{ ok: boolean; enabled: boolean }>("/api/auth/faceid/register/verify", {
+      method: "POST",
+      body: JSON.stringify({ credential }),
+    }),
+
+  beginFaceIdAuth: () =>
+    apiFetch<Record<string, unknown>>("/api/auth/faceid/auth/options", {
+      method: "POST",
+    }),
+
+  finishFaceIdAuth: (credential: Record<string, unknown>) =>
+    apiFetch<{ ok: boolean; verified_at: number }>("/api/auth/faceid/auth/verify", {
+      method: "POST",
+      body: JSON.stringify({ credential }),
+    }),
+
+  unlockFaceIdWithPin: (pin: string) =>
+    apiFetch<{ ok: boolean }>("/api/auth/faceid/unlock-pin", {
+      method: "POST",
+      body: JSON.stringify({ pin }),
+    }),
+
+  disableFaceId: () =>
+    apiFetch<{ ok: boolean; enabled: boolean }>("/api/auth/faceid", {
+      method: "DELETE",
+    }),
 
   listConversations: (params?: {
     project_id?: string;

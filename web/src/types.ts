@@ -197,3 +197,37 @@ export interface PendingApprovalItem {
   expires_at: number;
   remaining_seconds: number;
 }
+
+export interface SkillItem {
+  name: string;
+  description: string;
+  scope: "workspace" | "user" | "plugin" | "builtin";
+  scope_label: string;
+  plugin_name?: string;
+  slash_command: string;
+  manual_only?: boolean;
+}
+
+export interface DocumentContentPayload {
+  path: string;
+  name: string;
+  ext: string;
+  is_markdown: boolean;
+  size_bytes: number;
+  truncated: boolean;
+  content: string;
+}
+
+export interface PushConfigPayload {
+  supported: boolean;
+  vapid_public_key: string;
+  subscribed: boolean;
+  subscription_count: number;
+}
+
+export interface FaceIdStatusPayload {
+  enabled: boolean;
+  credential_count: number;
+  credential_ids?: string[];
+  rp_id: string;
+}

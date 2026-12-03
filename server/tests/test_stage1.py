@@ -600,3 +600,122 @@ def test_list_models_parses_both_tab_and_space_output(tmp_path: Path) -> None:
         {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"},
         {"id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)"},
     ]
+
+
+def test_v1_1_skills_docs_push_and_faceid(tmp_path: Path) -> None:
+    cfg = _make_test_settings(tmp_path)
+
+    # Seed user skill & workspace skill
+    user_skill_dir = cfg.antigravity_config_dir / "skills" / "demo-user-skill"
+    user_skill_dir.mkdir(parents=True)
+    (user_skill_dir / "SKILL.md").write_text(
+        "---\nname: demo-user-skill\ndescription: \"个人通用技能演示\"\n---\n# body\n",
+        encoding="utf-8",
+    )
+
+    proj_dir = tmp_path / "workspace-alpha"
+    ws_skill_dir = proj_dir / ".agents" / "skills" / "proj-only-skill"
+    ws_skill_dir.mkdir(parents=True)
+    (ws_skill_dir / "SKILL.md").write_text(
+        "---\nname: proj-only-skill\ndescription: \"项目专属技能\"\n---\n# body\n",
+        encoding="utf-8",
+    )
+
+    # Seed a safe Markdown report and a forbidden .env file inside the project
+    (proj_dir / "report.md").write_text("# 项目报告\n\n这是可复制的正文内容。\n", encoding="utf-8")
+    (proj_dir / ".env").write_text("SECRET_TOKEN=top_secret_12345\n", encoding="utf-8")
+
+    # Seed project metadata in antigravity config projects dir (matching Antigravity schema)
+    cfg.projects_dir.mkdir(parents=True, exist_ok=True)
+    (cfg.projects_dir / "proj-alpha.json").write_text(
+        json.dumps(
+            {
+                "id": "proj-alpha",
+                "name": "Alpha",
+                "projectResources": {"resources": [{"folderUri": f"file://{proj_dir}"}]},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        pin = app.state.auth.get_active_pairing()["pin"]
+        token = client.post("/api/auth/pair", json={"pin": pin, "device_name": "TestPhone"}).json()["token"]
+        headers = {"X-AGY-Token": token}
+
+        # 1. Skills API discovers workspace + user skills
+        sk_resp = client.get("/api/skills", params={"project_id": "proj-alpha"}, headers=headers)
+        assert sk_resp.status_code == 200
+        names = [s["name"] for s in sk_resp.json()["skills"]]
+        assert "proj-only-skill" in names
+        assert "demo-user-skill" in names
+        assert names.index("proj-only-skill") < names.index("demo-user-skill")
+
+        # 2. Safe document reader: reads project .md (including file:// URI + #L anchor) & blocks .env / outside paths
+        md_uri = f"file://{proj_dir}/report.md#L1-L3"
+        doc_resp = client.get(
+            "/api/files/content",
+            params={"path": md_uri, "project_id": "proj-alpha"},
+            headers=headers,
+        )
+        assert doc_resp.status_code == 200
+        doc_json = doc_resp.json()
+        assert doc_json["is_markdown"] is True
+        assert "这是可复制的正文内容" in doc_json["content"]
+
+        env_resp = client.get(
+            "/api/files/content",
+            params={"path": str(proj_dir / ".env"), "project_id": "proj-alpha"},
+            headers=headers,
+        )
+        assert env_resp.status_code == 403
+
+        outside_md = tmp_path / "outside_secret.md"
+        outside_md.write_text("outside", encoding="utf-8")
+        out_resp = client.get(
+            "/api/files/content",
+            params={"path": str(outside_md), "project_id": "proj-alpha"},
+            headers=headers,
+        )
+        assert out_resp.status_code == 403
+
+        # 3. Web Push config + subscribe + unsubscribe
+        push_cfg = client.get("/api/push/config", headers=headers)
+        assert push_cfg.status_code == 200
+        assert len(push_cfg.json()["vapid_public_key"]) >= 80
+        assert push_cfg.json()["subscribed"] is False
+
+        sub_resp = client.post(
+            "/api/push/subscribe",
+            headers=headers,
+            json={
+                "endpoint": "https://web.push.apple.com/QDemoEndpoint123",
+                "keys": {"p256dh": "BDemoKey", "auth": "DemoAuth"},
+            },
+        )
+        assert sub_resp.status_code == 200
+        assert client.get("/api/push/config", headers=headers).json()["subscribed"] is True
+
+        unsub = client.post("/api/push/unsubscribe", headers=headers, json={})
+        assert unsub.status_code == 200
+        assert client.get("/api/push/config", headers=headers).json()["subscribed"] is False
+
+        # 4. Face ID status, registration options & PIN emergency fallback unlock
+        fid_headers = {**headers, "Origin": "https://agy.example.com"}
+        st = client.get("/api/auth/faceid/status", headers=fid_headers)
+        assert st.status_code == 200
+        assert st.json()["enabled"] is False
+        assert st.json()["rp_id"] == "agy.example.com"
+
+        reg_opts = client.post("/api/auth/faceid/register/options", headers=fid_headers)
+        assert reg_opts.status_code == 200
+        opts_json = reg_opts.json()
+        assert opts_json["rp"]["id"] == "agy.example.com"
+        assert opts_json["authenticatorSelection"]["authenticatorAttachment"] == "platform"
+        assert opts_json["authenticatorSelection"]["userVerification"] == "required"
+
+        fresh_pin = app.state.auth.get_active_pairing()["pin"]
+        assert client.post("/api/auth/faceid/unlock-pin", headers=headers, json={"pin": fresh_pin}).status_code == 200
+        assert client.post("/api/auth/faceid/unlock-pin", headers=headers, json={"pin": "000000"}).status_code == 401
+

@@ -15,6 +15,7 @@ import {
   Pin,
   RefreshCw,
   RotateCw,
+  Sparkles,
   Star,
   Wrench,
   X,
@@ -24,16 +25,20 @@ import type {
   ConversationItem,
   LiveActivity,
   ModifiedFile,
+  SkillItem,
   StepAttachment,
   TranscriptStep,
   UploadedAttachment,
 } from "../types";
 import { api, ApiError, detectConnectionKind, withAuthToken, type ConnectionState } from "../lib/api";
 import { mirrorCache } from "../lib/cache";
+import { copyAsyncTextReliable, copyTextReliable } from "../lib/clipboard";
 import { formatBytes, prettifyModel } from "../lib/format";
 import { MarkdownBlock } from "./MarkdownBlock";
 import { ContextPopover } from "./ContextPopover";
 import { FilesSheet } from "./FilesSheet";
+import { DocViewerSheet } from "./DocViewerSheet";
+import { SkillPickerSheet } from "./SkillPickerSheet";
 
 interface ChatViewProps {
   conversation: ConversationItem;
@@ -232,12 +237,26 @@ export function ChatView({
   const [copiedId, setCopiedId] = useState<string>("");
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [composerFocused, setComposerFocused] = useState(false);
+  const [skills, setSkills] = useState<SkillItem[]>([]);
+  const [skillsLoading, setSkillsLoading] = useState(false);
+  const [skillPickerOpen, setSkillPickerOpen] = useState(false);
+  const [docPreview, setDocPreview] = useState<{ path: string; title: string } | null>(null);
+  const [edgeSwipeX, setEdgeSwipeX] = useState(0);
+  const [edgeSwiping, setEdgeSwiping] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const photoInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const blurTimerRef = useRef<number | null>(null);
+  const swipeTrackRef = useRef<{
+    active: boolean;
+    locked: boolean;
+    startX: number;
+    startY: number;
+    startTs: number;
+    lastX: number;
+  }>({ active: false, locked: false, startX: 0, startY: 0, startTs: 0, lastX: 0 });
   const latestStepRef = useRef<number>(-1);
   const stepsRef = useRef<TranscriptStep[]>([]);
   const draftRef = useRef<string>("");
@@ -266,7 +285,31 @@ export function ChatView({
     setLiveActivity(null);
     setRenaming(false);
     setMenuOpen(false);
+    setDocPreview(null);
   }, [conversation.id]);
+
+  const loadSkills = useCallback(
+    async (refresh = false) => {
+      setSkillsLoading(true);
+      try {
+        const res = await api.listSkills({
+          project_id: conversation.project_id || undefined,
+          conversation_id: conversation.id,
+          refresh,
+        });
+        setSkills(res.skills || []);
+      } catch {
+        // non-blocking
+      } finally {
+        setSkillsLoading(false);
+      }
+    },
+    [conversation.id, conversation.project_id]
+  );
+
+  useEffect(() => {
+    void loadSkills(false);
+  }, [loadSkills]);
 
   // Live elapsed seconds ticker while Desktop Agent is executing
   useEffect(() => {
@@ -685,13 +728,142 @@ export function ChatView({
   }
 
   async function handleCopyReply(id: string, text: string) {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyTextReliable(text);
+    if (ok) {
       setCopiedId(id);
       onToast("已复制，可直接去微信粘贴");
       window.setTimeout(() => setCopiedId(""), 1600);
-    } catch {
+    } else {
       onToast("复制失败，请长按正文选择复制");
+    }
+  }
+
+  const handleCopyLocalDoc = useCallback(
+    async (docPath: string, label: string): Promise<boolean> => {
+      try {
+        const ok = await copyAsyncTextReliable(async () => {
+          const res = await api.getDocumentContent({
+            path: docPath,
+            conversation_id: conversation.id,
+            project_id: conversation.project_id || undefined,
+          });
+          return res.content;
+        });
+        if (ok) {
+          onToast(`已复制 ${label} 全文`);
+          return true;
+        }
+        onToast("复制失败，可点文件名展开后手动复制");
+        return false;
+      } catch (err: unknown) {
+        onToast(err instanceof ApiError ? err.message : "读取文档失败");
+        return false;
+      }
+    },
+    [conversation.id, conversation.project_id, onToast]
+  );
+
+  // Detect trailing `/query` token for inline desktop skill autocomplete
+  const slashQuery = useMemo(() => {
+    const m = draft.match(/(?:^|\s)\/([a-zA-Z0-9_-]*)$/);
+    return m ? m[1].toLowerCase() : null;
+  }, [draft]);
+
+  const slashSuggestions = useMemo(() => {
+    if (slashQuery === null || skills.length === 0) return [];
+    const matched = skills.filter(
+      (s) =>
+        !slashQuery ||
+        s.name.toLowerCase().includes(slashQuery) ||
+        s.description.toLowerCase().includes(slashQuery)
+    );
+    return matched.slice(0, 6);
+  }, [slashQuery, skills]);
+
+  function insertSkillCommand(skill: SkillItem) {
+    const cmd = `${skill.slash_command} `;
+    setDraft((prev) => {
+      if (/(?:^|\s)\/[a-zA-Z0-9_-]*$/.test(prev)) {
+        return prev.replace(/(^|\s)\/[a-zA-Z0-9_-]*$/, `$1${cmd}`);
+      }
+      if (!prev.trim()) return cmd;
+      return prev.endsWith(" ") || prev.endsWith("\n") ? `${prev}${cmd}` : `${prev} ${cmd}`;
+    });
+    window.setTimeout(() => textareaRef.current?.focus(), 40);
+  }
+
+  // Native iOS left-edge right-swipe gesture to return to conversation list
+  function handleEdgeTouchStart(e: React.TouchEvent<HTMLDivElement>) {
+    if (
+      e.touches.length !== 1 ||
+      contextOpen ||
+      filesOpen ||
+      skillPickerOpen ||
+      Boolean(docPreview) ||
+      Boolean(lightboxUrl)
+    ) {
+      swipeTrackRef.current.active = false;
+      return;
+    }
+    const t = e.touches[0];
+    if (t.clientX <= 28) {
+      swipeTrackRef.current = {
+        active: true,
+        locked: false,
+        startX: t.clientX,
+        startY: t.clientY,
+        startTs: Date.now(),
+        lastX: t.clientX,
+      };
+    } else {
+      swipeTrackRef.current.active = false;
+    }
+  }
+
+  function handleEdgeTouchMove(e: React.TouchEvent<HTMLDivElement>) {
+    const st = swipeTrackRef.current;
+    if (!st.active || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - st.startX;
+    const dy = t.clientY - st.startY;
+    if (!st.locked) {
+      if (Math.abs(dy) > 14 && Math.abs(dy) > dx) {
+        st.active = false;
+        return;
+      }
+      if (dx > 10 && dx > Math.abs(dy) * 1.35) {
+        st.locked = true;
+        setEdgeSwiping(true);
+      } else {
+        return;
+      }
+    }
+    st.lastX = t.clientX;
+    setEdgeSwipeX(Math.max(0, Math.min(dx, window.innerWidth)));
+  }
+
+  function handleEdgeTouchEnd() {
+    const st = swipeTrackRef.current;
+    if (!st.active || !st.locked) {
+      swipeTrackRef.current.active = false;
+      return;
+    }
+    const dx = Math.max(0, st.lastX - st.startX);
+    const dt = Math.max(1, Date.now() - st.startTs);
+    const velocity = dx / dt;
+    swipeTrackRef.current.active = false;
+    swipeTrackRef.current.locked = false;
+
+    if (dx >= 84 || (dx >= 44 && velocity >= 0.45)) {
+      setEdgeSwiping(false);
+      setEdgeSwipeX(window.innerWidth);
+      window.setTimeout(() => {
+        setEdgeSwipeX(0);
+        onBack();
+      }, 170);
+    } else {
+      setEdgeSwiping(false);
+      setEdgeSwipeX(0);
     }
   }
 
@@ -700,7 +872,18 @@ export function ChatView({
   const isReconnecting = connectionState === "reconnecting" || streamState === "reconnecting";
 
   return (
-    <div className="h-full flex flex-col lg-canvas relative">
+    <div
+      onTouchStart={handleEdgeTouchStart}
+      onTouchMove={handleEdgeTouchMove}
+      onTouchEnd={handleEdgeTouchEnd}
+      onTouchCancel={handleEdgeTouchEnd}
+      style={{
+        transform: edgeSwipeX > 0 ? `translate3d(${edgeSwipeX}px, 0, 0)` : undefined,
+        transition: edgeSwiping ? "none" : "transform 200ms cubic-bezier(0.22, 1, 0.36, 1)",
+        boxShadow: edgeSwipeX > 0 ? "-14px 0 36px rgba(15, 23, 42, 0.14)" : undefined,
+      }}
+      className="h-full flex flex-col lg-canvas relative will-change-transform"
+    >
       {/* Translucent Floating Liquid Glass Top Header */}
       <header className="shrink-0 bg-gradient-to-b from-[#F2F5FA]/94 via-[#F2F5FA]/78 to-transparent backdrop-blur-md safe-top px-3 pb-2.5 z-30">
         <div className="flex items-center justify-between gap-1.5">
@@ -1022,7 +1205,14 @@ export function ChatView({
                 )}
 
                 {/* Assistant Markdown Body */}
-                {turn.content && <MarkdownBlock content={turn.content} />}
+                {turn.content && (
+                  <MarkdownBlock
+                    content={turn.content}
+                    onOpenDoc={(p, label) => setDocPreview({ path: p, title: label })}
+                    onCopyDoc={handleCopyLocalDoc}
+                    onToast={onToast}
+                  />
+                )}
 
                 {/* Footer bar with quick Copy button */}
                 {turn.content && (
@@ -1257,6 +1447,33 @@ export function ChatView({
             </div>
           )}
 
+          {/* Inline `/` Desktop Skill Autocomplete Strip */}
+          {slashSuggestions.length > 0 && (
+            <div className="mb-2 rounded-[18px] bg-white/95 border border-[#0F172A]/8 shadow-[0_8px_24px_rgba(15,23,42,0.10)] overflow-hidden divide-y divide-[#0F172A]/6">
+              {slashSuggestions.map((sk) => (
+                <button
+                  key={`${sk.scope}-${sk.name}`}
+                  type="button"
+                  onPointerDown={(e) => e.preventDefault()}
+                  onClick={() => insertSkillCommand(sk)}
+                  className="w-full text-left px-3 py-2 hover:bg-[#E8F2FD]/65 active:bg-[#E8F2FD] flex items-center justify-between gap-2 cursor-pointer touch-manipulation"
+                >
+                  <div className="min-w-0">
+                    <div className="font-mono text-[12.5px] font-semibold text-[#0058B3] truncate">
+                      {sk.slash_command}
+                    </div>
+                    {sk.description && (
+                      <div className="text-[11px] text-[#636366] truncate">{sk.description}</div>
+                    )}
+                  </div>
+                  <span className="shrink-0 text-[10px] font-medium px-2 py-0.5 rounded-full bg-[#F2F5FA] text-[#515154]">
+                    {sk.scope_label}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+
           {/* Input Row: when iOS 27 keyboard opens, Send button lifts into Row 1 above the floating ^ v ✓ bar with 0px extra height */}
           <div className="flex items-end gap-2">
             <textarea
@@ -1297,17 +1514,17 @@ export function ChatView({
               composerFocused ? "opacity-0 pointer-events-none select-none" : "opacity-100"
             }`}
           >
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1">
               <button
                 type="button"
                 tabIndex={composerFocused ? -1 : 0}
                 disabled={uploading}
                 onClick={() => photoInputRef.current?.click()}
                 aria-label="从相册选择图片"
-                className="inline-flex items-center gap-1.5 h-11 px-3 rounded-full bg-[#F2F5FA] hover:bg-[#E8F2FD] text-[13px] font-medium text-[#1D1D1F] active:scale-[0.96] transition-transform cursor-pointer touch-manipulation"
+                className="inline-flex items-center gap-1 h-11 px-2.5 rounded-full bg-[#F2F5FA] hover:bg-[#E8F2FD] text-[12.5px] font-medium text-[#1D1D1F] active:scale-[0.96] transition-transform cursor-pointer touch-manipulation shrink-0"
               >
-                <ImagePlus className="w-4 h-4 text-[#0071E3]" />
-                {uploading ? "上传中" : "相册"}
+                <ImagePlus className="w-4 h-4 text-[#0071E3] shrink-0" />
+                {uploading ? "…" : "相册"}
               </button>
               <button
                 type="button"
@@ -1315,10 +1532,20 @@ export function ChatView({
                 disabled={uploading}
                 onClick={() => fileInputRef.current?.click()}
                 aria-label="选择本地文件"
-                className="inline-flex items-center gap-1.5 h-11 px-3 rounded-full bg-[#F2F5FA] hover:bg-[#E8F2FD] text-[13px] font-medium text-[#1D1D1F] active:scale-[0.96] transition-transform cursor-pointer touch-manipulation"
+                className="inline-flex items-center gap-1 h-11 px-2.5 rounded-full bg-[#F2F5FA] hover:bg-[#E8F2FD] text-[12.5px] font-medium text-[#1D1D1F] active:scale-[0.96] transition-transform cursor-pointer touch-manipulation shrink-0"
               >
-                <Paperclip className="w-4 h-4 text-[#515154]" />
+                <Paperclip className="w-3.5 h-3.5 text-[#515154] shrink-0" />
                 文件
+              </button>
+              <button
+                type="button"
+                tabIndex={composerFocused ? -1 : 0}
+                onClick={() => setSkillPickerOpen(true)}
+                aria-label="调用电脑 Skill"
+                className="inline-flex items-center gap-1 h-11 px-2.5 rounded-full bg-[#F2F5FA] hover:bg-[#E8F2FD] text-[12.5px] font-medium text-[#1D1D1F] active:scale-[0.96] transition-transform cursor-pointer touch-manipulation shrink-0"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-[#0071E3] shrink-0" />
+                技能
               </button>
               <input
                 ref={photoInputRef}
@@ -1338,13 +1565,13 @@ export function ChatView({
               />
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5 shrink-0">
               {/* Context Pill */}
               <button
                 type="button"
                 tabIndex={composerFocused ? -1 : 0}
                 onClick={() => setContextOpen((v) => !v)}
-                className={`inline-flex items-center gap-1.5 h-11 px-3.5 rounded-full text-[13px] font-semibold tabular-nums transition-colors cursor-pointer touch-manipulation ${
+                className={`inline-flex items-center gap-1 h-11 px-2.5 rounded-full text-[12.5px] font-semibold tabular-nums transition-colors cursor-pointer touch-manipulation ${
                   contextOpen
                     ? "bg-[#1D1D1F] text-white"
                     : usedPct >= 80
@@ -1352,7 +1579,7 @@ export function ChatView({
                     : "bg-[#F2F5FA] text-[#1D1D1F]"
                 }`}
               >
-                <span className="text-[11.5px] font-normal opacity-80">上下文</span>
+                <span className="text-[11px] font-normal opacity-80">上下文</span>
                 {usedPct}%
               </button>
 
@@ -1386,6 +1613,33 @@ export function ChatView({
         onClose={() => setFilesOpen(false)}
         conversationId={conversation.id}
         initialFiles={modifiedFiles}
+        onPreviewFile={(p, name) => {
+          setFilesOpen(false);
+          setDocPreview({ path: p, title: name });
+        }}
+        onCopyFile={handleCopyLocalDoc}
+        onToast={onToast}
+      />
+
+      {/* Local Markdown / Text Document Liquid Glass Reader & One-Tap Copy */}
+      <DocViewerSheet
+        open={Boolean(docPreview)}
+        path={docPreview?.path || ""}
+        title={docPreview?.title}
+        conversationId={conversation.id}
+        projectId={conversation.project_id || undefined}
+        onClose={() => setDocPreview(null)}
+        onToast={onToast}
+      />
+
+      {/* Desktop Antigravity Skill Picker */}
+      <SkillPickerSheet
+        open={skillPickerOpen}
+        skills={skills}
+        loading={skillsLoading}
+        onClose={() => setSkillPickerOpen(false)}
+        onRefresh={() => void loadSkills(true)}
+        onSelect={insertSkillCommand}
       />
 
       {/* Fullscreen Image Lightbox */}

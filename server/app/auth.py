@@ -169,6 +169,17 @@ class AuthManager:
         self._save()
         return count
 
+    def verify_active_pin(self, pin: str) -> bool:
+        """Verify current 6-digit Mac pairing PIN (used as Face ID emergency unlock fallback)."""
+        pairing = self._state.get("pairing")
+        now = int(time.time())
+        if not pairing or int(pairing.get("expires_at", 0)) <= now:
+            return False
+        candidate = (pin or "").strip()
+        if not candidate:
+            return False
+        return hmac.compare_digest(candidate, str(pairing.get("pin", "")))
+
 
 def is_localhost_request(request: Request) -> bool:
     client = request.client

@@ -1,0 +1,206 @@
+import { useEffect, useMemo, useState } from "react";
+import { AnimatePresence, motion, useDragControls } from "framer-motion";
+import { Check, Code2, Copy, FileText, X } from "lucide-react";
+import type { DocumentContentPayload } from "../types";
+import { api, ApiError } from "../lib/api";
+import { copyTextReliable } from "../lib/clipboard";
+import { formatBytes } from "../lib/format";
+import { renderSafeMarkdown } from "../lib/markdown";
+
+interface DocViewerSheetProps {
+  open: boolean;
+  path: string;
+  title?: string;
+  conversationId?: string;
+  projectId?: string;
+  onClose: () => void;
+  onToast: (msg: string) => void;
+}
+
+export function DocViewerSheet({
+  open,
+  path,
+  title,
+  conversationId,
+  projectId,
+  onClose,
+  onToast,
+}: DocViewerSheetProps) {
+  const [doc, setDoc] = useState<DocumentContentPayload | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [rawMode, setRawMode] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const dragControls = useDragControls();
+
+  useEffect(() => {
+    if (!open || !path) return;
+    let active = true;
+    setLoading(true);
+    setError("");
+    setDoc(null);
+    setRawMode(false);
+    api
+      .getDocumentContent({ path, conversation_id: conversationId, project_id: projectId })
+      .then((res) => {
+        if (active) {
+          setDoc(res);
+          setRawMode(!res.is_markdown);
+        }
+      })
+      .catch((err: unknown) => {
+        if (active) {
+          setError(err instanceof ApiError ? err.message : "读取文档内容失败");
+        }
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, path, conversationId, projectId]);
+
+  const renderedHtml = useMemo(() => {
+    if (!doc || rawMode || !doc.is_markdown) return "";
+    return renderSafeMarkdown(doc.content);
+  }, [doc, rawMode]);
+
+  async function handleCopyAll() {
+    if (!doc?.content) return;
+    const ok = await copyTextReliable(doc.content);
+    if (ok) {
+      setCopied(true);
+      onToast(`已复制 ${doc.name} 全文`);
+      window.setTimeout(() => setCopied(false), 1800);
+    } else {
+      onToast("复制失败，请长按正文手动复制");
+    }
+  }
+
+  const displayName = doc?.name || title || path.split("/").pop() || "文档预览";
+
+  return (
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          key="docviewer-backdrop"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: 0.18 }}
+          onClick={onClose}
+          className="fixed inset-0 z-50 bg-[#0F172A]/28 backdrop-blur-[4px] touch-manipulation"
+        />
+      )}
+      {open && (
+        <motion.div
+          key="docviewer-sheet"
+          initial={{ y: "100%" }}
+          animate={{ y: 0 }}
+          exit={{ y: "100%" }}
+          transition={{ type: "spring", stiffness: 340, damping: 30 }}
+          drag="y"
+          dragControls={dragControls}
+          dragListener={false}
+          dragConstraints={{ top: 0 }}
+          dragElastic={{ top: 0, bottom: 0.35 }}
+          onDragEnd={(_, info) => {
+            if (info.offset.y > 90 || info.velocity.y > 450) onClose();
+          }}
+          className="fixed inset-x-0 bottom-0 z-50 h-[86vh] flex flex-col rounded-t-[28px] lg-sheet safe-bottom"
+        >
+          <div
+            onPointerDown={(e) => dragControls.start(e)}
+            className="shrink-0 rounded-t-[28px] border-b border-[#0F172A]/8 touch-none select-none cursor-grab active:cursor-grabbing"
+          >
+            <div className="flex justify-center pt-2.5 pb-1">
+              <span className="w-10 h-1 rounded-full bg-[#1D1D1F]/20" aria-hidden="true" />
+            </div>
+            <div className="flex items-center justify-between gap-2 px-4 pb-2.5">
+              <div className="min-w-0 flex items-center gap-2">
+                <FileText className="w-4 h-4 text-[#0071E3] shrink-0" />
+                <div className="min-w-0">
+                  <h2 className="text-[15.5px] font-semibold text-[#1D1D1F] truncate">
+                    {displayName}
+                  </h2>
+                  {doc && (
+                    <div className="text-[11px] text-[#636366] tabular-nums">
+                      {formatBytes(doc.size_bytes)}
+                      {doc.truncated ? " · 已截断前 1.5MB" : ""}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div
+                className="flex items-center gap-1.5 shrink-0"
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                {doc?.is_markdown && (
+                  <button
+                    type="button"
+                    onClick={() => setRawMode((v) => !v)}
+                    aria-label={rawMode ? "切换排版视图" : "查看 Markdown 源码"}
+                    className={`inline-flex items-center gap-1 h-9 px-2.5 rounded-full text-[12px] font-medium cursor-pointer touch-manipulation ${
+                      rawMode
+                        ? "bg-[#1D1D1F] text-white"
+                        : "bg-white/85 border border-[#0F172A]/8 text-[#515154]"
+                    }`}
+                  >
+                    <Code2 className="w-3.5 h-3.5" />
+                    {rawMode ? "排版" : "源码"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={!doc?.content}
+                  onClick={handleCopyAll}
+                  className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-full bg-[#0071E3] disabled:opacity-45 text-white text-[12.5px] font-semibold shadow-[0_4px_12px_rgba(0,113,227,0.28)] active:scale-[0.96] cursor-pointer touch-manipulation"
+                >
+                  {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copied ? "已复制" : "复制全文"}
+                </button>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  aria-label="关闭文档预览"
+                  className="w-10 h-10 -mr-1.5 rounded-full flex items-center justify-center text-[#515154] hover:bg-white/80 cursor-pointer touch-manipulation"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex-1 overflow-y-auto px-4 py-3.5 select-text">
+            {loading && (
+              <div className="py-12 text-center text-[13.5px] text-[#636366]">
+                正在从 Mac 读取文档…
+              </div>
+            )}
+            {error && (
+              <div className="p-4 rounded-2xl bg-[#FDECEB] text-[#C42520] text-[13.5px] leading-relaxed">
+                {error}
+              </div>
+            )}
+            {doc && !loading && !error && (
+              <div className="bg-white/92 rounded-[22px] border border-white/95 shadow-[0_4px_20px_rgba(15,23,42,0.05)] p-4">
+                {rawMode || !doc.is_markdown ? (
+                  <pre className="m-0 whitespace-pre-wrap break-words font-mono text-[12.5px] leading-relaxed text-[#1D1D1F]">
+                    {doc.content}
+                  </pre>
+                ) : (
+                  <div
+                    className="agy-prose"
+                    dangerouslySetInnerHTML={{ __html: renderedHtml }}
+                  />
+                )}
+              </div>
+            )}
+          </div>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+}

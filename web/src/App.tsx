@@ -13,16 +13,34 @@ import type {
 } from "./types";
 import { api, ApiError, clearStoredToken, getStoredToken, type ConnectionState } from "./lib/api";
 import { mirrorCache } from "./lib/cache";
+import {
+  disableFaceIdLock,
+  getLocalFaceIdPref,
+  registerFaceIdLock,
+  setCachedFaceIdCredIds,
+  setLocalFaceIdPref,
+} from "./lib/faceid";
+import {
+  disableSystemPush,
+  enableSystemPush,
+  getCurrentPushSubscription,
+} from "./lib/push";
 import { PairingView } from "./components/PairingView";
 import { HomeView } from "./components/HomeView";
 import { ChatView } from "./components/ChatView";
 import { NewChatSheet } from "./components/NewChatSheet";
 import { FloatingBubble, NotificationBellButton } from "./components/FloatingBubble";
+import { FaceIdLockScreen } from "./components/FaceIdLockScreen";
 
 export default function App() {
   const initialPairSecret = useMemo(() => {
     const sp = new URLSearchParams(window.location.search);
     return sp.get("pair") || "";
+  }, []);
+
+  const initialDeepLinkCid = useMemo(() => {
+    const sp = new URLSearchParams(window.location.search);
+    return sp.get("cid") || "";
   }, []);
 
   const [paired, setPaired] = useState<boolean>(() => Boolean(getStoredToken()));
@@ -33,7 +51,9 @@ export default function App() {
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
   const [viewMode, setViewMode] = useState<"projects" | "recent">("projects");
   const [newChatPresetProjectId, setNewChatPresetProjectId] = useState<string>("");
-  const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
+  const [activeConversationId, setActiveConversationId] = useState<string | null>(
+    () => initialDeepLinkCid || null
+  );
   const [selectedConversationCache, setSelectedConversationCache] =
     useState<ConversationItem | null>(null);
   const [newChatOpen, setNewChatOpen] = useState(false);
@@ -43,9 +63,22 @@ export default function App() {
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [connectionState, setConnectionState] = useState<ConnectionState>("connected");
+  const [pushEnabled, setPushEnabled] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [faceIdEnabled, setFaceIdEnabled] = useState<boolean>(() => getLocalFaceIdPref());
+  const [faceIdBusy, setFaceIdBusy] = useState(false);
+  const [appLocked, setAppLocked] = useState<boolean>(
+    () => Boolean(getStoredToken()) && getLocalFaceIdPref() && window.isSecureContext
+  );
   const [toast, setToast] = useState<string>("");
   const toastTimerRef = useRef<number | null>(null);
   const activeConversationIdRef = useRef<string | null>(null);
+  const hiddenAtRef = useRef<number>(0);
+  const faceIdEnabledRef = useRef<boolean>(faceIdEnabled);
+
+  useEffect(() => {
+    faceIdEnabledRef.current = faceIdEnabled;
+  }, [faceIdEnabled]);
 
   useEffect(() => {
     activeConversationIdRef.current = activeConversationId;
@@ -148,12 +181,124 @@ export default function App() {
       .catch(() => {});
 
     const onController = () => setUpdateAvailable(true);
+    const onSwMessage = (ev: MessageEvent) => {
+      if (ev.data?.type === "OPEN_CONVERSATION" && ev.data?.conversation_id) {
+        const cid = String(ev.data.conversation_id);
+        setNotificationsOpen(false);
+        setActiveConversationId(cid);
+      }
+    };
     navigator.serviceWorker.addEventListener("controllerchange", onController);
+    navigator.serviceWorker.addEventListener("message", onSwMessage);
     return () => {
       navigator.serviceWorker.removeEventListener("controllerchange", onController);
+      navigator.serviceWorker.removeEventListener("message", onSwMessage);
       void regRef;
     };
   }, []);
+
+  // Clean `?cid=` from URL bar once consumed
+  useEffect(() => {
+    if (initialDeepLinkCid) {
+      window.history.replaceState({}, "", "/");
+    }
+  }, [initialDeepLinkCid]);
+
+  // Sync Push & Face ID state from server after pairing
+  useEffect(() => {
+    if (!paired) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const sub = await getCurrentPushSubscription();
+        const pushCfg = await api.getPushConfig(sub?.endpoint);
+        if (!cancelled) {
+          setPushEnabled(Boolean(sub && pushCfg.subscribed));
+        }
+      } catch {
+        // ignore
+      }
+      if (window.isSecureContext) {
+        try {
+          const fid = await api.getFaceIdStatus();
+          if (!cancelled) {
+            setFaceIdEnabled(Boolean(fid.enabled));
+            setLocalFaceIdPref(Boolean(fid.enabled));
+            if (fid.enabled && Array.isArray(fid.credential_ids) && fid.credential_ids.length > 0) {
+              setCachedFaceIdCredIds(fid.credential_ids);
+            }
+            if (!fid.enabled) setAppLocked(false);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [paired]);
+
+  const handleTogglePush = useCallback(async () => {
+    setPushBusy(true);
+    try {
+      if (pushEnabled) {
+        const res = await disableSystemPush();
+        if (res.ok) setPushEnabled(false);
+        showToast(res.message);
+      } else {
+        const res = await enableSystemPush();
+        if (res.ok) setPushEnabled(true);
+        showToast(res.message);
+      }
+    } catch (err: unknown) {
+      showToast(err instanceof ApiError ? err.message : "系统推送设置失败");
+    } finally {
+      setPushBusy(false);
+    }
+  }, [pushEnabled, showToast]);
+
+  const handleTestPush = useCallback(async () => {
+    setPushBusy(true);
+    try {
+      const res = await api.sendTestPush();
+      showToast(
+        res.ok
+          ? "已发出测试推送，请留意 iPhone 顶部通知"
+          : `测试推送未送达：${res.error || "请确认已允许系统通知"}`
+      );
+    } catch (err: unknown) {
+      showToast(err instanceof ApiError ? err.message : "发送测试推送失败");
+    } finally {
+      setPushBusy(false);
+    }
+  }, [showToast]);
+
+  const handleToggleFaceId = useCallback(async () => {
+    setFaceIdBusy(true);
+    try {
+      if (faceIdEnabled) {
+        await disableFaceIdLock();
+        setFaceIdEnabled(false);
+        setAppLocked(false);
+        showToast("已关闭 Face ID 应用锁");
+      } else {
+        const res = await registerFaceIdLock();
+        if (res.ok) setFaceIdEnabled(true);
+        showToast(res.message);
+      }
+    } catch (err: unknown) {
+      showToast(
+        err instanceof ApiError
+          ? err.message
+          : err instanceof Error && err.name === "NotAllowedError"
+          ? "已取消 Face ID 绑定"
+          : "Face ID 设置失败，请确认使用 HTTPS 访问"
+      );
+    } finally {
+      setFaceIdBusy(false);
+    }
+  }, [faceIdEnabled, showToast]);
 
   const handleHardReload = useCallback(async () => {
     showToast("正在拉取最新版本并刷新…");
@@ -235,7 +380,9 @@ export default function App() {
         if (viewState.viewMode === "recent" || viewState.viewMode === "projects") {
           setViewMode(viewState.viewMode);
         }
-        setActiveConversationId(viewState.activeConversationId || null);
+        if (!initialDeepLinkCid) {
+          setActiveConversationId(viewState.activeConversationId || null);
+        }
       }
       // Background network sync (never blanks existing list)
       refreshHomeData(false);
@@ -338,6 +485,7 @@ export default function App() {
 
     function onVisibilityChange() {
       if (document.visibilityState === "hidden") {
+        hiddenAtRef.current = Date.now();
         if (closeEvents) {
           closeEvents();
           closeEvents = null;
@@ -345,6 +493,16 @@ export default function App() {
         return;
       }
       if (document.visibilityState === "visible") {
+        // Re-lock with Face ID if backgrounded for >= 15s (avoids locking during brief iOS Photo/File pickers)
+        if (
+          faceIdEnabledRef.current &&
+          window.isSecureContext &&
+          hiddenAtRef.current > 0 &&
+          Date.now() - hiddenAtRef.current >= 15_000
+        ) {
+          setAppLocked(true);
+        }
+        hiddenAtRef.current = 0;
         if (activeConversationIdRef.current) {
           markConversationReadNow(activeConversationIdRef.current);
         }
@@ -582,8 +740,18 @@ export default function App() {
           systemStatus={systemStatus}
           notificationBell={notificationBell}
           onUpdateConversation={handleUpdateConversation}
+          pushEnabled={pushEnabled}
+          pushBusy={pushBusy}
+          onTogglePush={handleTogglePush}
+          onTestPush={handleTestPush}
+          faceIdEnabled={faceIdEnabled}
+          faceIdBusy={faceIdBusy}
+          onToggleFaceId={handleToggleFaceId}
           onLogout={() => {
             clearStoredToken();
+            setLocalFaceIdPref(false);
+            setFaceIdEnabled(false);
+            setAppLocked(false);
             setPaired(false);
           }}
         />
@@ -630,6 +798,8 @@ export default function App() {
         onCreated={handleCreated}
         onToast={showToast}
       />
+
+      {appLocked && <FaceIdLockScreen onUnlocked={() => setAppLocked(false)} />}
 
       {/* Crisp Floating Toast */}
       <AnimatePresence>

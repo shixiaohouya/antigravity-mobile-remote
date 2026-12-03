@@ -2,6 +2,7 @@ import { useMemo, useState, type ReactNode } from "react";
 import { AnimatePresence, motion, useDragControls } from "framer-motion";
 import {
   Archive,
+  BellRing,
   ChevronDown,
   Clock,
   FileCode2,
@@ -14,6 +15,7 @@ import {
   Plus,
   RefreshCw,
   RotateCw,
+  ScanFace,
   Search,
   Server,
   Star,
@@ -47,6 +49,13 @@ interface HomeViewProps {
     conversationId: string,
     patch: { title?: string; pinned?: boolean; starred?: boolean; archived?: boolean }
   ) => Promise<void>;
+  pushEnabled: boolean;
+  pushBusy: boolean;
+  onTogglePush: () => Promise<void>;
+  onTestPush: () => Promise<void>;
+  faceIdEnabled: boolean;
+  faceIdBusy: boolean;
+  onToggleFaceId: () => Promise<void>;
   onLogout: () => void;
 }
 
@@ -66,6 +75,13 @@ export function HomeView({
   systemStatus,
   notificationBell,
   onUpdateConversation,
+  pushEnabled,
+  pushBusy,
+  onTogglePush,
+  onTestPush,
+  faceIdEnabled,
+  faceIdBusy,
+  onToggleFaceId,
   onLogout,
 }: HomeViewProps) {
   const [searchText, setSearchText] = useState("");
@@ -280,6 +296,74 @@ export function HomeView({
                   当前 Wi-Fi：{systemStatus.lan_url}
                 </div>
               )}
+
+              {/* System Push Notifications & Face ID Biometric Lock controls */}
+              <div className="pt-2 space-y-2 border-t border-[#0F172A]/8">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0 flex items-center gap-2">
+                    <BellRing className="w-4 h-4 text-[#0071E3] shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-[12.5px] font-semibold text-[#1D1D1F]">
+                        锁屏系统推送通知
+                      </div>
+                      <div className="text-[11px] text-[#636366] truncate">
+                        任务完成/审批直推 iPhone 横幅（需 HTTPS 主屏幕）
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {pushEnabled && (
+                      <button
+                        type="button"
+                        disabled={pushBusy}
+                        onClick={() => void onTestPush()}
+                        className="h-8 px-2.5 rounded-full bg-[#F2F5FA] text-[11.5px] font-semibold text-[#0058B3] active:scale-[0.96] cursor-pointer touch-manipulation"
+                      >
+                        测试
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={pushBusy}
+                      onClick={() => void onTogglePush()}
+                      className={`h-8 px-3 rounded-full text-[11.5px] font-semibold active:scale-[0.96] cursor-pointer touch-manipulation ${
+                        pushEnabled
+                          ? "bg-[#E6F7EC] text-[#177A35]"
+                          : "bg-[#0071E3] text-white"
+                      }`}
+                    >
+                      {pushBusy ? "处理中…" : pushEnabled ? "已开启" : "开启"}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0 flex items-center gap-2">
+                    <ScanFace className="w-4 h-4 text-[#0071E3] shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-[12.5px] font-semibold text-[#1D1D1F]">
+                        Face ID 应用锁
+                      </div>
+                      <div className="text-[11px] text-[#636366] truncate">
+                        重开或切后台返回自动刷脸解锁（需 HTTPS）
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={faceIdBusy}
+                    onClick={() => void onToggleFaceId()}
+                    className={`shrink-0 h-8 px-3 rounded-full text-[11.5px] font-semibold active:scale-[0.96] cursor-pointer touch-manipulation ${
+                      faceIdEnabled
+                        ? "bg-[#E6F7EC] text-[#177A35]"
+                        : "bg-[#F2F5FA] text-[#1D1D1F]"
+                    }`}
+                  >
+                    {faceIdBusy ? "验证中…" : faceIdEnabled ? "已开启" : "开启"}
+                  </button>
+                </div>
+              </div>
+
               <div className="pt-2 flex items-center justify-between gap-2 border-t border-[#0F172A]/8">
                 <button
                   type="button"

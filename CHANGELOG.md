@@ -2,6 +2,24 @@
 
 All notable changes to **Antigravity Mobile Remote** are documented in this file.
 
+## [v1.1.0] - 2026-12-03
+
+### New Features
+- **Native iOS Left-Edge Right-Swipe Back**: Edge gesture (`0–28px` from left screen edge) in `ChatView` with real-time follow translation and velocity threshold, cleanly isolated from code/table horizontal scrolling.
+- **AI `.md` Document & Code Block One-Tap Copy + Liquid Glass Reader**:
+  - Local `file://` Markdown/text links in AI replies now render as interactive chips with inline **Copy (`复制`)** and tap-to-read **Liquid Glass Document Viewer** (formatted Markdown / raw source toggle + one-tap copy full text).
+  - Every fenced code block gets a language header with an independent **Copy** button.
+  - Modified files in **FilesSheet** support online preview & one-tap copy, backed by a strictly sandboxed `GET /api/files/content` endpoint (blocks `.env`, keys, DBs, and out-of-scope paths).
+- **Zero-Latency iPhone Face ID App Lock (WebAuthn)**:
+  - Native iOS Face ID / Touch ID biometric lock (`authenticatorAttachment: "platform"`, `userVerification: "required"`, `transports: ["internal"]`).
+  - Cached local `credential_id` + Secure Enclave UV-bit check delivers instant 0ms network-free Face ID popup on cold start or after `15s` background grace (preventing false locks during iOS Photo/File pickers), with Mac 6-digit PIN emergency unlock fallback.
+- **Native iPhone Lock-Screen Push Notifications (Web Push / APNs)**:
+  - Zero-third-party VAPID keypair auto-generated locally (`server/data/webpush.json`, `0600`, gitignored).
+  - Sends real Apple APNs banner/lock-screen alerts on `Stop` (task completion/error) and `PreToolUse` (high-risk command approval), with tap-to-jump directly to the target conversation even when the PWA is closed.
+- **Invoke Desktop Antigravity Skills from Mobile**:
+  - New `GET /api/skills` endpoint automatically discovers project workspace (`.agents/skills`), user global (`~/.gemini/config/skills`), enabled plugin, and built-in skills.
+  - Dual mobile triggers: type `/` in the composer for instant fuzzy autocomplete, or tap the **Skills (`技能`)** button in Chat & New Task sheets to browse grouped desktop skills.
+
 ## [v1.0.0] - 2026-12-03
 
 ### Highlights

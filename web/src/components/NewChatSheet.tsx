@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, useDragControls } from "framer-motion";
-import { ImagePlus, Send, X, Paperclip } from "lucide-react";
-import type { ModelItem, ProjectItem, UploadedAttachment } from "../types";
+import { ImagePlus, Paperclip, Send, Sparkles, X } from "lucide-react";
+import type { ModelItem, ProjectItem, SkillItem, UploadedAttachment } from "../types";
 import { api, ApiError, withAuthToken } from "../lib/api";
 import { formatBytes } from "../lib/format";
+import { SkillPickerSheet } from "./SkillPickerSheet";
 
 interface NewChatSheetProps {
   open: boolean;
@@ -31,8 +32,12 @@ export function NewChatSheet({
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
   const [uploading, setUploading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [skills, setSkills] = useState<SkillItem[]>([]);
+  const [skillsLoading, setSkillsLoading] = useState(false);
+  const [skillPickerOpen, setSkillPickerOpen] = useState(false);
   const photoInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const promptRef = useRef<HTMLTextAreaElement>(null);
   const dragControls = useDragControls();
 
   useEffect(() => {
@@ -40,6 +45,57 @@ export function NewChatSheet({
       setProjectId(defaultProjectId || projects[0]?.id || "");
     }
   }, [open, defaultProjectId, projects]);
+
+  const loadSkills = useCallback(
+    async (refresh = false) => {
+      setSkillsLoading(true);
+      try {
+        const res = await api.listSkills({
+          project_id: projectId || undefined,
+          refresh,
+        });
+        setSkills(res.skills || []);
+      } catch {
+        // non-blocking
+      } finally {
+        setSkillsLoading(false);
+      }
+    },
+    [projectId]
+  );
+
+  useEffect(() => {
+    if (open) void loadSkills(false);
+  }, [open, loadSkills]);
+
+  const slashQuery = useMemo(() => {
+    const m = prompt.match(/(?:^|\s)\/([a-zA-Z0-9_-]*)$/);
+    return m ? m[1].toLowerCase() : null;
+  }, [prompt]);
+
+  const slashSuggestions = useMemo(() => {
+    if (slashQuery === null || skills.length === 0) return [];
+    return skills
+      .filter(
+        (s) =>
+          !slashQuery ||
+          s.name.toLowerCase().includes(slashQuery) ||
+          s.description.toLowerCase().includes(slashQuery)
+      )
+      .slice(0, 5);
+  }, [slashQuery, skills]);
+
+  function insertSkillCommand(skill: SkillItem) {
+    const cmd = `${skill.slash_command} `;
+    setPrompt((prev) => {
+      if (/(?:^|\s)\/[a-zA-Z0-9_-]*$/.test(prev)) {
+        return prev.replace(/(^|\s)\/[a-zA-Z0-9_-]*$/, `$1${cmd}`);
+      }
+      if (!prev.trim()) return cmd;
+      return prev.endsWith(" ") || prev.endsWith("\n") ? `${prev}${cmd}` : `${prev} ${cmd}`;
+    });
+    window.setTimeout(() => promptRef.current?.focus(), 40);
+  }
 
   async function handleFileSelect(files: FileList | File[] | null) {
     if (!files || files.length === 0) return;
@@ -104,8 +160,9 @@ export function NewChatSheet({
   }
 
   return (
-    <AnimatePresence>
-      {open && (
+    <>
+      <AnimatePresence>
+        {open && (
         <motion.div
           key="newchat-bg"
           initial={{ opacity: 0 }}
@@ -213,13 +270,41 @@ export function NewChatSheet({
                 指令内容
               </label>
               <textarea
+                ref={promptRef}
                 rows={4}
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
                 onPaste={handleTextareaPaste}
-                placeholder="直接输入或粘贴文字/截图，也可以点下方相册或文件…"
+                placeholder="输入指令（打 / 可联想电脑 Skill），或点下方相册/文件/技能…"
                 className="w-full p-3.5 rounded-2xl bg-white/88 border border-[#0F172A]/10 text-[16px] leading-relaxed text-[#1D1D1F] placeholder:text-[#636366] focus:outline-none focus:border-[#0071E3] focus:ring-2 focus:ring-[#0071E3]/15 resize-none"
               />
+              {slashSuggestions.length > 0 && (
+                <div className="mt-1.5 rounded-2xl bg-white/95 border border-[#0F172A]/8 shadow-[0_6px_20px_rgba(15,23,42,0.08)] overflow-hidden divide-y divide-[#0F172A]/6">
+                  {slashSuggestions.map((sk) => (
+                    <button
+                      key={`${sk.scope}-${sk.name}`}
+                      type="button"
+                      onPointerDown={(e) => e.preventDefault()}
+                      onClick={() => insertSkillCommand(sk)}
+                      className="w-full text-left px-3 py-2 hover:bg-[#E8F2FD]/60 flex items-center justify-between gap-2 cursor-pointer touch-manipulation"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-mono text-[12.5px] font-semibold text-[#0058B3] truncate">
+                          {sk.slash_command}
+                        </div>
+                        {sk.description && (
+                          <div className="text-[11px] text-[#636366] truncate">
+                            {sk.description}
+                          </div>
+                        )}
+                      </div>
+                      <span className="shrink-0 text-[10px] font-medium px-2 py-0.5 rounded-full bg-[#F2F5FA] text-[#515154]">
+                        {sk.scope_label}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
             {attachments.length > 0 && (
@@ -263,27 +348,36 @@ export function NewChatSheet({
               </div>
             )}
 
-            <div className="flex items-center justify-between gap-2 pt-1">
+            <div className="flex items-center justify-between gap-1.5 pt-1">
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
                   disabled={uploading}
                   onClick={() => photoInputRef.current?.click()}
                   aria-label="从相册选择图片"
-                  className="inline-flex items-center gap-1.5 h-11 px-3.5 rounded-full bg-white/88 border border-[#0F172A]/8 text-[13.5px] font-medium text-[#1D1D1F] active:scale-[0.97] cursor-pointer touch-manipulation shadow-xs"
+                  className="inline-flex items-center gap-1 h-11 px-3 rounded-full bg-white/88 border border-[#0F172A]/8 text-[13px] font-medium text-[#1D1D1F] active:scale-[0.97] cursor-pointer touch-manipulation shadow-xs"
                 >
                   <ImagePlus className="w-4 h-4 text-[#0071E3]" />
-                  {uploading ? "上传中…" : "相册"}
+                  {uploading ? "…" : "相册"}
                 </button>
                 <button
                   type="button"
                   disabled={uploading}
                   onClick={() => fileInputRef.current?.click()}
                   aria-label="选择本地文件"
-                  className="inline-flex items-center gap-1.5 h-11 px-3.5 rounded-full bg-white/88 border border-[#0F172A]/8 text-[13.5px] font-medium text-[#1D1D1F] active:scale-[0.97] cursor-pointer touch-manipulation shadow-xs"
+                  className="inline-flex items-center gap-1 h-11 px-3 rounded-full bg-white/88 border border-[#0F172A]/8 text-[13px] font-medium text-[#1D1D1F] active:scale-[0.97] cursor-pointer touch-manipulation shadow-xs"
                 >
-                  <Paperclip className="w-4 h-4 text-[#515154]" />
+                  <Paperclip className="w-3.5 h-3.5 text-[#515154]" />
                   文件
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSkillPickerOpen(true)}
+                  aria-label="调用电脑 Skill"
+                  className="inline-flex items-center gap-1 h-11 px-3 rounded-full bg-white/88 border border-[#0F172A]/8 text-[13px] font-medium text-[#1D1D1F] active:scale-[0.97] cursor-pointer touch-manipulation shadow-xs"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-[#0071E3]" />
+                  技能
                 </button>
                 <input
                   ref={photoInputRef}
@@ -306,7 +400,7 @@ export function NewChatSheet({
               <button
                 type="submit"
                 disabled={submitting || uploading || (!prompt.trim() && attachments.length === 0)}
-                className="inline-flex items-center gap-1.5 h-11 px-5 rounded-full bg-[#0071E3] hover:bg-[#0058B3] disabled:opacity-45 text-white text-[14px] font-semibold shadow-[0_6px_16px_rgba(0,113,227,0.28)] active:scale-[0.98] cursor-pointer touch-manipulation"
+                className="inline-flex items-center gap-1.5 h-11 px-4 rounded-full bg-[#0071E3] hover:bg-[#0058B3] disabled:opacity-45 text-white text-[13.5px] font-semibold shadow-[0_6px_16px_rgba(0,113,227,0.28)] active:scale-[0.98] cursor-pointer touch-manipulation shrink-0"
               >
                 <Send className="w-4 h-4" />
                 {submitting ? "发起中…" : "发给电脑"}
@@ -315,6 +409,15 @@ export function NewChatSheet({
           </form>
         </motion.div>
       )}
-    </AnimatePresence>
+      </AnimatePresence>
+      <SkillPickerSheet
+        open={skillPickerOpen}
+        skills={skills}
+        loading={skillsLoading}
+        onClose={() => setSkillPickerOpen(false)}
+        onRefresh={() => void loadSkills(true)}
+        onSelect={insertSkillCommand}
+      />
+    </>
   );
 }
