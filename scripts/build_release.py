@@ -77,7 +77,7 @@ def build_release(version: str, skip_build: bool = False) -> Path:
     # Top-level files
     for fname in (
         "README.md",
-        "README_zh-CN.md",
+        "README_EN.md",
         "LICENSE",
         "CHANGELOG.md",
         "install.sh",
