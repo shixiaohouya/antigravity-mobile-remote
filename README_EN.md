@@ -129,6 +129,17 @@ antigravity-mobile-remote/
 
 ---
 
+## 🗺️ Roadmap
+
+Feature requests and votes are welcome in [Issues](https://github.com/shixiaohouya/antigravity-mobile-remote/issues):
+
+- [x] **`v1.0.0`**: iOS 27 Liquid Glass PWA, desktop-parity project hub, native Photo & File dual picker, Wi-Fi ↔ 5G seamless auto-heal, and official-spec Antigravity Plugin
+- [x] **`v1.1.0`**: Native left-edge swipe back, AI `.md` doc & code-block one-tap copy + Liquid Glass reader, zero-latency Face ID lock, Apple APNs lock-screen push notifications, and desktop Skills invocation
+- [ ] **`v1.2.0` · Native iOS Gesture & Micro-Interaction Polish**: Two-stage swipe actions on conversation rows (pin/archive), pinch-to-zoom & drag-to-dismiss fullscreen image viewer, multi-detent half/full bottom sheets, rubber-band pull-to-refresh, Dynamic Island status capsule, and shimmer skeletons
+- [ ] **`v2.0.0` · Multi-Agent Remote Control**: Auto-detect locally installed CLIs to optionally control **Claude Code** (`--resume` streaming + native Hooks push/approval + Claude Skills) and **Codex CLI** (`codex exec resume` streaming) from the same iPhone PWA
+
+---
+
 ## 📈 Star History
 
 <a href="https://star-history.com/#shixiaohouya/antigravity-mobile-remote&Date">

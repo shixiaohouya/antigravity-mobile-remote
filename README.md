@@ -128,6 +128,17 @@ antigravity-mobile-remote/
 
 ---
 
+## 🗺️ 路线图（Roadmap）
+
+欢迎在 [Issues](https://github.com/shixiaohouya/antigravity-mobile-remote/issues) 提出建议或为最想要的功能投票：
+
+- [x] **`v1.0.0`**：iOS 27 液态玻璃 PWA、桌面同款项目竖排列表、相册/文件原生双选、Wi-Fi ↔ 5G 自动重连与官方规范插件闭环
+- [x] **`v1.1.0`**：左边缘右滑返回、AI `.md` 文档与代码块一键复制 + 在线阅读器、零延迟 Face ID 应用锁、苹果 APNs 锁屏系统推送、手机端 `/` 呼出电脑全部 Skill
+- [ ] **`v1.2.0` · iOS 原生手感与微交互精雕**：会话列表两段左滑置顶/归档、附件大图双指缩放与单指下滑关闭、底部抽屉半屏/全屏双档停靠、下拉阻尼刷新、灵动岛风格动态状态胶囊与冷载扫光骨架屏
+- [ ] **`v2.0.0` · 多引擎统一遥控（Multi-Agent）**：自动探测本机已安装工具，按需扩展支持 **Claude Code**（`--resume` 流式续聊 + 原生 Hooks 推送审批 + Claude Skills）与 **Codex CLI**（`codex exec resume` 流式输出），实现一台 iPhone 统管 Mac 多套 AI 编程助手
+
+---
+
 ## 📈 Star History
 
 <a href="https://star-history.com/#shixiaohouya/antigravity-mobile-remote&Date">
