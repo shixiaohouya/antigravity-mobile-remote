@@ -9,7 +9,7 @@
   <p><i>苹果 iOS 27 液态玻璃 PWA · 锁屏系统推送 · 秒弹 Face ID 锁 · 电脑 Skill 随手调用 · .md 文档一键复制</i></p>
 
   <p>
-    <a href="https://github.com/shixiaohouya/antigravity-mobile-remote/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/版本-v1.1.0-0071E3?style=flat-square" alt="版本 v1.1.0" /></a>
+    <a href="https://github.com/shixiaohouya/antigravity-mobile-remote/releases/tag/v1.2.0"><img src="https://img.shields.io/badge/版本-v1.2.0-0071E3?style=flat-square" alt="版本 v1.2.0" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/协议-MIT-1F9D45?style=flat-square" alt="MIT License" /></a>
     <img src="https://img.shields.io/badge/平台-macOS%20%2B%20iOS-1D1D1F?style=flat-square&logo=apple&logoColor=white" alt="macOS + iOS" />
     <img src="https://img.shields.io/badge/5G%20穿透-Cloudflare%20HTTP%2F2-F38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare HTTP/2" />
@@ -29,7 +29,7 @@
 
 | 核心能力 | 实打实的体验细节 |
 |---|---|
-| **iOS 27 液态玻璃原生 PWA** | React 19 + Tailwind v4 + Framer Motion 精雕：通透冰雾蓝白画布、独立悬浮磨砂顶栏胶囊与悬空输入岛、**左边缘原生跟手右滑返回**、`visualViewport` 键盘实时跟随、`16px` 禁缩放、`44px` 触控热区，`impeccable detect` 0 违例。 |
+| **iOS 27 液态玻璃原生 PWA** | React 19 + Tailwind v4 + Framer Motion 精雕：通透冰雾蓝白画布、独立悬浮磨砂顶栏胶囊与悬空输入岛、**左边缘右滑返回 / 两段左滑置顶归档 / 阻尼下拉刷新 / 双指看图缩放下滑关闭 / 半屏全屏双档抽屉 / 灵动岛状态胶囊 / 冷载扫光骨架屏**、`visualViewport` 键盘实时跟随、`16px` 禁缩放与 `44px` 触控热区，`impeccable detect` 0 违例。 |
 | **原生相册 + 文件 + 电脑 Skill 三合一** | 独立 **相册**（纯 `accept="image/*"` 直呼系统相册/拍照 + macOS `sips` HEIC 缩略图）+ **文件**（自动归档 `.mobile-inbox/`）+ **技能**（自动发现电脑工作区/全局/插件/内置全部 Antigravity Skill，支持打 `/` 实时联想与分类弹窗一键调用）。 |
 | **AI `.md` 文档 & 代码块一键复制** | 回复中的本地 `.md`/文本链接（含 Artifact）自动渲染为可点击文档胶囊，右侧直出 **「复制」** 一键复制全文，点文件名弹出液态玻璃阅读器（排版/源码切换）；正文每个代码块与文件改动抽屉同样支持一键复制。 |
 | **锁屏系统通知 + 秒弹 Face ID 锁** | 接入 iOS 16.4+ 原生 **Web Push（直走苹果 APNs，零三方中转）**，锁屏/后台也能收任务完成与审批横幅并点击直达会话；内置 WebAuthn **Face ID 生物锁**（本机安全隔区 0ms 瞬时唤起 + 15 秒切出宽限 + Mac 6 位 PIN 兜底）。 |
@@ -82,7 +82,7 @@ flowchart LR
 
 ### 方式一（最省心推荐）：下载预编译 Release 包 + 发一段话给 Antigravity 自动装
 
-1. 前往 [**Releases 最新版**](https://github.com/shixiaohouya/antigravity-mobile-remote/releases/latest) 下载 **`Antigravity-Mobile-Remote-v1.1.0.zip`**（已内置编译好的 `web/dist/`，**免装 Node.js / pnpm**）。
+1. 前往 [**Releases 最新版**](https://github.com/shixiaohouya/antigravity-mobile-remote/releases/latest) 下载 **`Antigravity-Mobile-Remote-v1.2.0.zip`**（已内置编译好的 `web/dist/`，**免装 Node.js / pnpm**）。
 2. 解压到你 Mac 上一个不会乱删的常驻目录（如 `~/Applications/Antigravity-Mobile-Remote`），**用 Antigravity 打开该文件夹**，直接把下面这段话发给它：
 
 ```text
@@ -134,7 +134,7 @@ antigravity-mobile-remote/
 
 - [x] **`v1.0.0`**：iOS 27 液态玻璃 PWA、桌面同款项目竖排列表、相册/文件原生双选、Wi-Fi ↔ 5G 自动重连与官方规范插件闭环
 - [x] **`v1.1.0`**：左边缘右滑返回、AI `.md` 文档与代码块一键复制 + 在线阅读器、零延迟 Face ID 应用锁、苹果 APNs 锁屏系统推送、手机端 `/` 呼出电脑全部 Skill
-- [ ] **`v1.2.0` · iOS 原生手感与微交互精雕**：会话列表两段左滑置顶/归档、附件大图双指缩放与单指下滑关闭、底部抽屉半屏/全屏双档停靠、下拉阻尼刷新、灵动岛风格动态状态胶囊与冷载扫光骨架屏
+- [x] **`v1.2.0` · iOS 原生手感与微交互精雕**：会话列表两段左滑置顶/归档、附件大图双指缩放与单指下滑关闭、底部抽屉半屏/全屏双档停靠、下拉阻尼刷新、灵动岛风格动态状态胶囊与冷载扫光骨架屏
 - [ ] **`v2.0.0` · 多引擎统一遥控（Multi-Agent）**：自动探测本机已安装工具，按需扩展支持 **Claude Code**（`--resume` 流式续聊 + 原生 Hooks 推送审批 + Claude Skills）与 **Codex CLI**（`codex exec resume` 流式输出），实现一台 iPhone 统管 Mac 多套 AI 编程助手
 
 ---

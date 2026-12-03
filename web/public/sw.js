@@ -1,5 +1,5 @@
 /* Service Worker for Antigravity Mobile PWA: instant app-shell boot + native iOS Web Push */
-const CACHE_NAME = "agy-mobile-shell-v12.1";
+const CACHE_NAME = "agy-mobile-shell-v12.2";
 const SHELL_URLS = ["/", "/manifest.webmanifest", "/icon.svg", "/apple-touch-icon.png"];
 
 self.addEventListener("install", (event) => {

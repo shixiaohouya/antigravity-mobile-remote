@@ -9,7 +9,7 @@
   <p><i>iOS 27 Liquid Glass PWA · APNs Lock-Screen Push · Instant Face ID Lock · Desktop Skills Invocation · One-Tap .md Copy</i></p>
 
   <p>
-    <a href="https://github.com/shixiaohouya/antigravity-mobile-remote/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/release-v1.1.0-0071E3?style=flat-square" alt="Release v1.1.0" /></a>
+    <a href="https://github.com/shixiaohouya/antigravity-mobile-remote/releases/tag/v1.2.0"><img src="https://img.shields.io/badge/release-v1.2.0-0071E3?style=flat-square" alt="Release v1.2.0" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-1F9D45?style=flat-square" alt="MIT License" /></a>
     <img src="https://img.shields.io/badge/platform-macOS%20%2B%20iOS-1D1D1F?style=flat-square&logo=apple&logoColor=white" alt="macOS + iOS" />
     <img src="https://img.shields.io/badge/5G%20tunnel-Cloudflare%20HTTP%2F2-F38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare HTTP/2" />
@@ -29,7 +29,7 @@ Long agent runs shouldn't chain you to your desk. **Antigravity Mobile Remote** 
 
 | Capability | What You Actually Get |
 |---|---|
-| **iOS 27 Liquid Glass PWA** | Built with React 19 + Tailwind v4 + Framer Motion: frosted detached top pills, floating composer dock, **native left-edge swipe-back gesture**, `visualViewport` keyboard tracking, `16px` zoom-free inputs, and `44px` tap targets. |
+| **iOS 27 Liquid Glass PWA** | Built with React 19 + Tailwind v4 + Framer Motion: frosted detached top pills, floating composer dock, **left-edge swipe back, two-stage swipe actions (pin/archive), rubber-band pull-to-refresh, pinch-to-zoom & drag-to-dismiss lightbox, half/full two-detent bottom sheets, Dynamic Island status capsule, and shimmer skeletons**, `visualViewport` keyboard tracking, `16px` zoom-free inputs, and `44px` tap targets. |
 | **Native Photo, File & Desktop Skills** | Dedicated **Photo** (`accept="image/*"`, native Photos/Camera + macOS `sips` HEIC thumbnails), **File** picker, and **Skills** launcher — auto-discovers workspace, global, plugin, and built-in Antigravity Skills with inline `/` autocomplete and grouped picker sheet. |
 | **AI `.md` Docs & Code One-Tap Copy** | Local `file://` Markdown/text links (including Artifacts) render as interactive chips with inline **Copy** and a Liquid Glass reader (formatted/raw toggle); every code block and modified file supports one-tap copy. |
 | **APNs Lock-Screen Push & Instant Face ID** | Native iOS 16.4+ **Web Push (Apple APNs via local VAPID, zero third-party relay)** delivers task completion & approval banners even when locked; **Face ID App Lock** via WebAuthn Secure Enclave pops up with 0ms network wait (+ 15s grace & Mac PIN fallback). |
@@ -82,7 +82,7 @@ flowchart LR
 
 ### Option A · Easiest: Download Release ZIP + 1-Click Antigravity Prompt (No Node.js Needed)
 
-1. Download **`Antigravity-Mobile-Remote-v1.1.0.zip`** from [**Releases**](https://github.com/shixiaohouya/antigravity-mobile-remote/releases/latest) (already includes pre-compiled `web/dist/`).
+1. Download **`Antigravity-Mobile-Remote-v1.2.0.zip`** from [**Releases**](https://github.com/shixiaohouya/antigravity-mobile-remote/releases/latest) (already includes pre-compiled `web/dist/`).
 2. Unzip it into a permanent folder (e.g. `~/Applications/Antigravity-Mobile-Remote`), open that folder in **Antigravity**, and send:
 
 ```text
@@ -135,7 +135,7 @@ Feature requests and votes are welcome in [Issues](https://github.com/shixiaohou
 
 - [x] **`v1.0.0`**: iOS 27 Liquid Glass PWA, desktop-parity project hub, native Photo & File dual picker, Wi-Fi ↔ 5G seamless auto-heal, and official-spec Antigravity Plugin
 - [x] **`v1.1.0`**: Native left-edge swipe back, AI `.md` doc & code-block one-tap copy + Liquid Glass reader, zero-latency Face ID lock, Apple APNs lock-screen push notifications, and desktop Skills invocation
-- [ ] **`v1.2.0` · Native iOS Gesture & Micro-Interaction Polish**: Two-stage swipe actions on conversation rows (pin/archive), pinch-to-zoom & drag-to-dismiss fullscreen image viewer, multi-detent half/full bottom sheets, rubber-band pull-to-refresh, Dynamic Island status capsule, and shimmer skeletons
+- [x] **`v1.2.0` · Native iOS Gesture & Micro-Interaction Polish**: Two-stage swipe actions on conversation rows (pin/archive), pinch-to-zoom & drag-to-dismiss fullscreen image viewer, multi-detent half/full bottom sheets, rubber-band pull-to-refresh, Dynamic Island status capsule, and shimmer skeletons
 - [ ] **`v2.0.0` · Multi-Agent Remote Control**: Auto-detect locally installed CLIs to optionally control **Claude Code** (`--resume` streaming + native Hooks push/approval + Claude Skills) and **Codex CLI** (`codex exec resume` streaming) from the same iPhone PWA
 
 ---

@@ -31,7 +31,12 @@ export function DocViewerSheet({
   const [error, setError] = useState("");
   const [rawMode, setRawMode] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [detent, setDetent] = useState<"half" | "full">("half");
   const dragControls = useDragControls();
+
+  useEffect(() => {
+    if (!open) setDetent("half");
+  }, [open]);
 
   useEffect(() => {
     if (!open || !path) return;
@@ -96,27 +101,41 @@ export function DocViewerSheet({
       {open && (
         <motion.div
           key="docviewer-sheet"
-          initial={{ y: "100%" }}
-          animate={{ y: 0 }}
+          initial={{ y: "100%", height: "72vh" }}
+          animate={{ y: 0, height: detent === "full" ? "93vh" : "72vh" }}
           exit={{ y: "100%" }}
-          transition={{ type: "spring", stiffness: 340, damping: 30 }}
+          transition={{ type: "spring", stiffness: 340, damping: 32 }}
           drag="y"
           dragControls={dragControls}
           dragListener={false}
-          dragConstraints={{ top: 0 }}
-          dragElastic={{ top: 0, bottom: 0.35 }}
+          dragConstraints={{ top: 0, bottom: 0 }}
+          dragElastic={{ top: 0.22, bottom: 0.35 }}
           onDragEnd={(_, info) => {
-            if (info.offset.y > 90 || info.velocity.y > 450) onClose();
+            if (info.offset.y < -55 || info.velocity.y < -350) {
+              setDetent("full");
+              return;
+            }
+            if (detent === "full") {
+              if (info.offset.y > 220 || info.velocity.y > 620) onClose();
+              else if (info.offset.y > 65 || info.velocity.y > 300) setDetent("half");
+            } else if (info.offset.y > 90 || info.velocity.y > 420) {
+              onClose();
+            }
           }}
-          className="fixed inset-x-0 bottom-0 z-50 h-[86vh] flex flex-col rounded-t-[28px] lg-sheet safe-bottom"
+          className="fixed inset-x-0 bottom-0 z-50 flex flex-col rounded-t-[28px] lg-sheet safe-bottom"
         >
           <div
             onPointerDown={(e) => dragControls.start(e)}
             className="shrink-0 rounded-t-[28px] border-b border-[#0F172A]/8 touch-none select-none cursor-grab active:cursor-grabbing"
           >
-            <div className="flex justify-center pt-2.5 pb-1">
-              <span className="w-10 h-1 rounded-full bg-[#1D1D1F]/20" aria-hidden="true" />
-            </div>
+            <button
+              type="button"
+              onClick={() => setDetent((d) => (d === "full" ? "half" : "full"))}
+              aria-label={detent === "full" ? "切换至半屏视图" : "展开至全屏视图"}
+              className="w-full flex justify-center pt-2.5 pb-1.5 cursor-pointer"
+            >
+              <span className="w-10 h-1 rounded-full bg-[#1D1D1F]/22" aria-hidden="true" />
+            </button>
             <div className="flex items-center justify-between gap-2 px-4 pb-2.5">
               <div className="min-w-0 flex items-center gap-2">
                 <FileText className="w-4 h-4 text-[#0071E3] shrink-0" />

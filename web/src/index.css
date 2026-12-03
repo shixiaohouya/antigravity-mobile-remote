@@ -377,6 +377,27 @@ body {
   margin: 0.85em 0;
 }
 
+/* Diagonal Shimmer Skeleton (cold-load only when IndexedDB misses) */
+@keyframes agy-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.agy-skeleton {
+  background: linear-gradient(
+    105deg,
+    rgba(220, 230, 244, 0.72) 25%,
+    rgba(244, 248, 255, 0.95) 50%,
+    rgba(220, 230, 244, 0.72) 75%
+  );
+  background-size: 220% 100%;
+  animation: agy-shimmer 1.45s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

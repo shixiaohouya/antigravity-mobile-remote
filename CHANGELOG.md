@@ -2,6 +2,16 @@
 
 All notable changes to **Antigravity Mobile Remote** are documented in this file.
 
+## [v1.2.0] - 2026-12-03
+
+### Native iOS Gestures & Micro-Interaction Polish
+- **Pinch-to-Zoom & Drag-to-Dismiss Image Lightbox (`ImageLightbox.tsx`)**: Fullscreen attachment viewer supporting midpoint two-finger zoom (`0.62×`–`4.5×` with rubber-band spring back below `1×`), double-tap `1× ↔ 2.2×` zoom, pan while zoomed, single-finger downward drag-to-dismiss with dynamic backdrop fade/scale shrink, and `Esc` close.
+- **Two-Stage Swipe Actions & Layout Animation (`SwipeableRow.tsx`)**: Native iOS left-swipe gestures across all Home conversation rows (Pinned/Starred, Project-grouped, and Recent views) — light swipe reveals **Pin / Archive**, full swipe past threshold arms full-width red **"松手归档"** with haptic feedback, plus single-open-row locking and Framer Motion `layout="position"` spring reflow.
+- **Rubber-Band Pull-to-Refresh**: Damped top pull-to-refresh gesture on the Home conversation list with Liquid Glass status pill and smooth spring rebound.
+- **Dynamic Island Status Capsule (`DynamicIslandToast.tsx`)**: Elastic dark top pill centered below `safe-top` (never obstructing the top-right notification bell) with semantic success/error/warning/sync icons and instant reconnect toast feedback.
+- **Half / Full Two-Detent Bottom Sheets**: Upgraded **DocViewerSheet**, **SkillPickerSheet**, **FilesSheet**, and **NewChatSheet** to support drag-up full-screen expansion, drag-down half-screen snap, quick-flick dismiss, and one-tap handle detent toggle.
+- **Cold-Load Shimmer Skeletons & SW `v12.2`**: Added diagonal shimmer `.agy-skeleton` placeholders (strictly on IndexedDB cache miss, honoring `prefers-reduced-motion`) for both Home and Chat views, and bumped Service Worker shell cache to `agy-mobile-shell-v12.2`.
+
 ## [v1.1.0] - 2026-12-03
 
 ### New Features

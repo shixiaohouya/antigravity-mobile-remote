@@ -1,7 +1,8 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { AnimatePresence, motion, useDragControls } from "framer-motion";
 import {
   Archive,
+  ArrowDown,
   BellRing,
   ChevronDown,
   Clock,
@@ -29,6 +30,7 @@ import type {
 } from "../types";
 import { api, detectConnectionKind, type ConnectionState } from "../lib/api";
 import { formatRelativeTime } from "../lib/format";
+import { SwipeableRow } from "./SwipeableRow";
 
 interface HomeViewProps {
   conversations: ConversationItem[];
@@ -96,8 +98,73 @@ export function HomeView({
   const [renameValue, setRenameValue] = useState("");
   const [confirmArchive, setConfirmArchive] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+  const [openSwipeKey, setOpenSwipeKey] = useState<string | null>(null);
+  const [pullY, setPullY] = useState(0);
+  const [pullActive, setPullActive] = useState(false);
+  const [pullRefreshing, setPullRefreshing] = useState(false);
+  const listScrollRef = useRef<HTMLElement>(null);
+  const pullTrackRef = useRef<{ tracking: boolean; startY: number; startX: number; lastPull: number }>({
+    tracking: false,
+    startY: 0,
+    startX: 0,
+    lastPull: 0,
+  });
   const actionDragControls = useDragControls();
   const conn = detectConnectionKind();
+
+  function handlePullStart(e: React.TouchEvent<HTMLElement>) {
+    if (e.touches.length !== 1 || pullRefreshing) return;
+    const scroller = listScrollRef.current;
+    if (!scroller || scroller.scrollTop > 2) return;
+    const t = e.touches[0];
+    pullTrackRef.current = { tracking: true, startY: t.clientY, startX: t.clientX, lastPull: 0 };
+  }
+
+  function handlePullMove(e: React.TouchEvent<HTMLElement>) {
+    const st = pullTrackRef.current;
+    if (!st.tracking || e.touches.length !== 1) return;
+    const scroller = listScrollRef.current;
+    if (!scroller || scroller.scrollTop > 2) {
+      st.tracking = false;
+      setPullActive(false);
+      setPullY(0);
+      return;
+    }
+    const t = e.touches[0];
+    const dy = t.clientY - st.startY;
+    const dx = Math.abs(t.clientX - st.startX);
+    if (dy <= 0 || dx > dy * 1.1) {
+      if (st.lastPull === 0) st.tracking = false;
+      return;
+    }
+    // Apple rubber-band diminishing resistance curve
+    const damped = Math.min(96, (dy * 0.46) / (1 + dy / 260));
+    st.lastPull = damped;
+    setPullActive(true);
+    setPullY(damped);
+  }
+
+  async function handlePullEnd() {
+    const st = pullTrackRef.current;
+    if (!st.tracking) return;
+    const pulled = st.lastPull;
+    st.tracking = false;
+    st.lastPull = 0;
+    setPullActive(false);
+
+    if (pulled >= 56) {
+      setPullRefreshing(true);
+      setPullY(46);
+      try {
+        await onRefresh();
+      } finally {
+        setPullRefreshing(false);
+        setPullY(0);
+      }
+    } else {
+      setPullY(0);
+    }
+  }
 
   // Deduplicated pinned & starred priority conversations shown right at the top of HomeView
   const priorityConversations = useMemo(() => {
@@ -461,8 +528,49 @@ export function HomeView({
         </div>
       </header>
 
-      {/* Scrollable Main Area */}
-      <main className="flex-1 min-w-0 w-full overflow-y-auto overflow-x-hidden touch-pan-y px-3.5 py-2.5 space-y-3 safe-bottom">
+      {/* Scrollable Main Area with Rubber-Band Pull-to-Refresh */}
+      <main
+        ref={listScrollRef}
+        onTouchStart={handlePullStart}
+        onTouchMove={handlePullMove}
+        onTouchEnd={() => void handlePullEnd()}
+        onTouchCancel={() => void handlePullEnd()}
+        onScroll={() => {
+          if (openSwipeKey) setOpenSwipeKey(null);
+        }}
+        className="flex-1 min-w-0 w-full overflow-y-auto overflow-x-hidden touch-pan-y px-3.5 py-2.5 safe-bottom relative"
+      >
+        {/* Pull-to-Refresh Liquid Glass Pill Indicator */}
+        {(pullY > 6 || pullRefreshing) && (
+          <div
+            style={{
+              height: `${Math.round(pullY)}px`,
+              transition: pullActive ? "none" : "height 240ms cubic-bezier(0.22, 1, 0.36, 1)",
+            }}
+            className="flex items-center justify-center overflow-hidden"
+          >
+            <div className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full lg-pill text-[12px] font-medium text-[#515154]">
+              {pullRefreshing ? (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5 text-[#0071E3] animate-spin" />
+                  正在同步最新会话…
+                </>
+              ) : pullY >= 56 ? (
+                <>
+                  <ArrowDown className="w-3.5 h-3.5 text-[#0071E3] rotate-180 transition-transform" />
+                  松手立即刷新
+                </>
+              ) : (
+                <>
+                  <ArrowDown className="w-3.5 h-3.5 text-[#636366] transition-transform" />
+                  下拉增量刷新
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        <div className="space-y-3">
         {/* Priority Pinned & Starred Conversations Strip (1-tap jump to active focus threads) */}
         {priorityConversations.length > 0 && !searchText.trim() && (
           <section className="lg-card rounded-[22px] overflow-hidden">
@@ -471,55 +579,63 @@ export function HomeView({
                 <Pin className="w-3.5 h-3.5 text-[#0071E3]" />
                 置顶与星标（{priorityConversations.length}）
               </span>
-              <span className="text-[11.5px] text-[#515154]">点 ··· 可管理</span>
+              <span className="text-[11.5px] text-[#515154]">左滑或点 ··· 管理</span>
             </div>
             <div className="divide-y divide-[#0F172A]/6">
               {priorityConversations.map((conv) => {
                 const isRunning = conv.run_state === "RUN_STATE_RUNNING";
+                const rKey = `prio-${conv.id}`;
                 return (
-                  <div
-                    key={`prio-${conv.id}`}
-                    className="flex items-center gap-1.5 pr-1.5 active:bg-[#0071E3]/5 transition-colors"
+                  <SwipeableRow
+                    key={rKey}
+                    rowKey={rKey}
+                    pinned={Boolean(conv.pinned)}
+                    isOpen={openSwipeKey === rKey}
+                    onOpenChange={setOpenSwipeKey}
+                    onTogglePin={() => void onUpdateConversation(conv.id, { pinned: !conv.pinned })}
+                    onArchive={() => void onUpdateConversation(conv.id, { archived: true })}
                   >
-                    <button
-                      type="button"
-                      onClick={() => onOpenConversation(conv)}
-                      className="flex-1 min-w-0 text-left px-4 py-2.5 cursor-pointer touch-manipulation"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                          {isRunning && (
-                            <span className="w-2 h-2 rounded-full bg-[#1F9D45] animate-pulse shrink-0" />
-                          )}
-                          {conv.pinned && (
-                            <Pin className="w-3.5 h-3.5 text-[#0071E3] shrink-0" />
-                          )}
-                          {conv.starred && (
-                            <Star className="w-3.5 h-3.5 text-[#D98200] fill-[#D98200] shrink-0" />
-                          )}
-                          <span className="text-[14.5px] font-semibold text-[#1D1D1F] truncate">
-                            {conv.title}
+                    <div className="flex items-center gap-1.5 pr-1.5 active:bg-[#0071E3]/5 transition-colors">
+                      <button
+                        type="button"
+                        onClick={() => onOpenConversation(conv)}
+                        className="flex-1 min-w-0 text-left px-4 py-2.5 cursor-pointer touch-manipulation"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                            {isRunning && (
+                              <span className="w-2 h-2 rounded-full bg-[#1F9D45] animate-pulse shrink-0" />
+                            )}
+                            {conv.pinned && (
+                              <Pin className="w-3.5 h-3.5 text-[#0071E3] shrink-0" />
+                            )}
+                            {conv.starred && (
+                              <Star className="w-3.5 h-3.5 text-[#D98200] fill-[#D98200] shrink-0" />
+                            )}
+                            <span className="text-[14.5px] font-semibold text-[#1D1D1F] truncate">
+                              {conv.title}
+                            </span>
+                          </div>
+                          <span className="text-[11.5px] tabular-nums text-[#636366] shrink-0">
+                            {formatRelativeTime(conv.updated_at)}
                           </span>
                         </div>
-                        <span className="text-[11.5px] tabular-nums text-[#636366] shrink-0">
-                          {formatRelativeTime(conv.updated_at)}
-                        </span>
-                      </div>
-                      {conv.project_name && (
-                        <div className="mt-0.5 text-[11.5px] text-[#636366] truncate">
-                          {conv.project_name}
-                        </div>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => openActionMenu(conv, e)}
-                      aria-label={`管理会话 ${conv.title}`}
-                      className="w-9 h-9 rounded-full flex items-center justify-center text-[#636366] hover:bg-[#0F172A]/6 shrink-0 cursor-pointer touch-manipulation"
-                    >
-                      <MoreHorizontal className="w-4 h-4" />
-                    </button>
-                  </div>
+                        {conv.project_name && (
+                          <div className="mt-0.5 text-[11.5px] text-[#636366] truncate">
+                            {conv.project_name}
+                          </div>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => openActionMenu(conv, e)}
+                        aria-label={`管理会话 ${conv.title}`}
+                        className="w-9 h-9 rounded-full flex items-center justify-center text-[#636366] hover:bg-[#0F172A]/6 shrink-0 cursor-pointer touch-manipulation"
+                      >
+                        <MoreHorizontal className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </SwipeableRow>
                 );
               })}
             </div>
@@ -528,6 +644,22 @@ export function HomeView({
 
         {viewMode === "projects" ? (
           filteredGroups.length === 0 ? (
+            !searchText && syncing ? (
+              <div className="space-y-3" aria-label="正在加载项目列表">
+                {[0, 1, 2].map((i) => (
+                  <div key={i} className="lg-card rounded-[22px] p-4 space-y-3">
+                    <div className="flex items-center gap-2">
+                      <div className="w-5 h-5 rounded-md agy-skeleton" />
+                      <div className="h-4 w-36 rounded-full agy-skeleton" />
+                    </div>
+                    <div className="space-y-2.5 pt-1">
+                      <div className="h-3.5 w-3/4 rounded-full agy-skeleton" />
+                      <div className="h-3 w-1/2 rounded-full agy-skeleton" />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
             <div className="mt-14 text-center px-6">
               <div className="w-13 h-13 mx-auto rounded-[18px] lg-pill flex items-center justify-center text-[#0071E3] mb-3">
                 <FolderOpen className="w-5 h-5" />
@@ -539,6 +671,7 @@ export function HomeView({
                 {searchText ? "换个关键词试试" : "也可以点右上角「新建」直接发指令给电脑"}
               </p>
             </div>
+            )
           ) : (
             filteredGroups.map((group) => {
               const key = group.project_id || "__ungrouped__";
@@ -617,9 +750,22 @@ export function HomeView({
                               : null;
                           const modCount = conv.modified_files?.length || 0;
 
+                          const rKey = `grp-${key}-${conv.id}`;
                           return (
+                            <SwipeableRow
+                              key={rKey}
+                              rowKey={rKey}
+                              pinned={Boolean(conv.pinned)}
+                              isOpen={openSwipeKey === rKey}
+                              onOpenChange={setOpenSwipeKey}
+                              onTogglePin={() =>
+                                void onUpdateConversation(conv.id, { pinned: !conv.pinned })
+                              }
+                              onArchive={() =>
+                                void onUpdateConversation(conv.id, { archived: true })
+                              }
+                            >
                             <div
-                              key={conv.id}
                               className="flex items-center gap-1 pr-1.5 active:bg-[#0071E3]/5 transition-colors"
                             >
                               <button
@@ -687,6 +833,7 @@ export function HomeView({
                                 <MoreHorizontal className="w-4 h-4" />
                               </button>
                             </div>
+                            </SwipeableRow>
                           );
                         })}
                       </div>
@@ -713,6 +860,17 @@ export function HomeView({
             })
           )
         ) : filteredFlat.length === 0 ? (
+          !searchText && syncing ? (
+            <div className="space-y-3" aria-label="正在加载会话列表">
+              {[0, 1, 2, 3].map((i) => (
+                <div key={i} className="lg-card rounded-[22px] p-4 space-y-2.5">
+                  <div className="h-3.5 w-24 rounded-full agy-skeleton" />
+                  <div className="h-4 w-4/5 rounded-full agy-skeleton" />
+                  <div className="h-3 w-3/5 rounded-full agy-skeleton" />
+                </div>
+              ))}
+            </div>
+          ) : (
           <div className="mt-14 text-center px-6">
             <div className="w-13 h-13 mx-auto rounded-[18px] lg-pill flex items-center justify-center text-[#0071E3] mb-3">
               <FolderOpen className="w-5 h-5" />
@@ -721,6 +879,7 @@ export function HomeView({
               {searchText ? "没有匹配的会话" : "正在同步桌面端会话…"}
             </p>
           </div>
+          )
         ) : (
           filteredFlat.map((conv) => {
             const isRunning = conv.run_state === "RUN_STATE_RUNNING";
@@ -729,11 +888,21 @@ export function HomeView({
                 ? Math.round(conv.context.context_used_percent)
                 : null;
             const modCount = conv.modified_files?.length || 0;
+            const rKey = `flat-${conv.id}`;
 
             return (
+              <SwipeableRow
+                key={rKey}
+                rowKey={rKey}
+                pinned={Boolean(conv.pinned)}
+                isOpen={openSwipeKey === rKey}
+                onOpenChange={setOpenSwipeKey}
+                onTogglePin={() => void onUpdateConversation(conv.id, { pinned: !conv.pinned })}
+                onArchive={() => void onUpdateConversation(conv.id, { archived: true })}
+                roundedClass="rounded-[22px] lg-card"
+              >
               <div
-                key={conv.id}
-                className="w-full lg-card rounded-[22px] flex items-start gap-1 pr-1.5"
+                className="w-full flex items-start gap-1 pr-1.5"
               >
                 <button
                   type="button"
@@ -804,9 +973,11 @@ export function HomeView({
                   <MoreHorizontal className="w-4 h-4" />
                 </button>
               </div>
+              </SwipeableRow>
             );
           })
         )}
+        </div>
       </main>
 
       {/* Conversation Quick Action Sheet (Pin / Star / Rename / Archive) */}

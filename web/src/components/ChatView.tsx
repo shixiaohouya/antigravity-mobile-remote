@@ -39,6 +39,7 @@ import { ContextPopover } from "./ContextPopover";
 import { FilesSheet } from "./FilesSheet";
 import { DocViewerSheet } from "./DocViewerSheet";
 import { SkillPickerSheet } from "./SkillPickerSheet";
+import { ImageLightbox } from "./ImageLightbox";
 
 interface ChatViewProps {
   conversation: ConversationItem;
@@ -1048,9 +1049,31 @@ export function ChatView({
         className="flex-1 min-w-0 w-full overflow-y-auto overflow-x-hidden touch-pan-y px-3.5 pt-2.5 pb-5 space-y-3.5"
       >
         {turns.length === 0 ? (
-          <div className="mt-16 text-center text-[13.5px] text-[#636366]">
-            {syncing ? "正在拉取会话内容…" : "暂无消息记录，在下方输入即可指挥桌面端运行"}
-          </div>
+          pendingMessages.length > 0 ? null : syncing ? (
+            <div className="space-y-3.5 pt-2" aria-label="正在加载会话内容">
+              <div className="flex justify-end">
+                <div className="w-3/5 max-w-[240px] rounded-[22px] rounded-tr-[6px] bg-[#E8F2FD]/70 p-3.5 space-y-2">
+                  <div className="h-3.5 w-full rounded-full agy-skeleton" />
+                  <div className="h-3.5 w-2/3 rounded-full agy-skeleton" />
+                </div>
+              </div>
+              <div className="lg-card rounded-[24px] p-4 space-y-2.5">
+                <div className="h-5 w-28 rounded-full agy-skeleton" />
+                <div className="h-3.5 w-full rounded-full agy-skeleton" />
+                <div className="h-3.5 w-11/12 rounded-full agy-skeleton" />
+                <div className="h-3.5 w-3/4 rounded-full agy-skeleton" />
+              </div>
+              <div className="flex justify-end">
+                <div className="w-2/5 max-w-[180px] rounded-[22px] rounded-tr-[6px] bg-[#E8F2FD]/70 p-3.5">
+                  <div className="h-3.5 w-4/5 rounded-full agy-skeleton" />
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="mt-16 text-center text-[13.5px] text-[#636366]">
+              暂无消息记录，在下方输入即可指挥桌面端运行
+            </div>
+          )
         ) : (
           turns.map((turn) => {
             if (turn.kind === "user") {
@@ -1642,28 +1665,8 @@ export function ChatView({
         onSelect={insertSkillCommand}
       />
 
-      {/* Fullscreen Image Lightbox */}
-      {lightboxUrl && (
-        <div
-          onClick={() => setLightboxUrl("")}
-          className="fixed inset-0 z-50 bg-black/90 flex items-center justify-center p-4 safe-top safe-bottom"
-        >
-          <button
-            type="button"
-            onClick={() => setLightboxUrl("")}
-            aria-label="关闭大图预览"
-            className="fixed top-4 right-4 w-11 h-11 rounded-full bg-white/18 backdrop-blur-md border border-white/25 text-white flex items-center justify-center cursor-pointer touch-manipulation safe-top"
-          >
-            <X className="w-5 h-5" />
-          </button>
-          <img
-            src={lightboxUrl}
-            alt="原图预览"
-            onClick={(e) => e.stopPropagation()}
-            className="max-w-full max-h-full object-contain rounded-xl"
-          />
-        </div>
-      )}
+      {/* Fullscreen Image Lightbox (Pinch-to-Zoom + Double-Tap + Drag-to-Dismiss) */}
+      <ImageLightbox url={lightboxUrl} onClose={() => setLightboxUrl("")} />
     </div>
   );
 }

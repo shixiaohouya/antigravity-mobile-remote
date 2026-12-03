@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
 import type {
   AgentNotification,
   ContextMetrics,
@@ -31,6 +30,7 @@ import { ChatView } from "./components/ChatView";
 import { NewChatSheet } from "./components/NewChatSheet";
 import { FloatingBubble, NotificationBellButton } from "./components/FloatingBubble";
 import { FaceIdLockScreen } from "./components/FaceIdLockScreen";
+import { DynamicIslandToast } from "./components/DynamicIslandToast";
 
 export default function App() {
   const initialPairSecret = useMemo(() => {
@@ -471,6 +471,7 @@ export default function App() {
         onReconnected: () => {
           if (!cancelled) {
             setConnectionState("connected");
+            showToast("网络已恢复连接");
             refreshHomeData(false);
           }
         },
@@ -532,7 +533,7 @@ export default function App() {
       window.removeEventListener("online", onForegroundWake);
       window.removeEventListener("offline", onOffline);
     };
-  }, [paired, refreshHomeData, markConversationReadNow]);
+  }, [paired, refreshHomeData, markConversationReadNow, showToast]);
 
   // Persist current view position so iOS killing background PWA restores the exact screen
   useEffect(() => {
@@ -801,23 +802,8 @@ export default function App() {
 
       {appLocked && <FaceIdLockScreen onUnlocked={() => setAppLocked(false)} />}
 
-      {/* Crisp Floating Toast */}
-      <AnimatePresence>
-        {toast && (
-          <motion.div
-            key="agy-toast"
-            initial={{ opacity: 0, y: -12, scale: 0.96 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: -8, scale: 0.96 }}
-            transition={{ duration: 0.18 }}
-            className="fixed top-4 inset-x-4 z-50 flex justify-center pointer-events-none safe-top"
-          >
-            <div className="px-4 py-2.5 rounded-full bg-[#1D1D1F]/88 backdrop-blur-xl border border-white/15 text-white text-[13px] font-medium shadow-[0_10px_28px_rgba(15,23,42,0.22)]">
-              {toast}
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {/* Apple Dynamic Island Style Elastic Status Capsule */}
+      <DynamicIslandToast message={toast} />
     </div>
   );
 }

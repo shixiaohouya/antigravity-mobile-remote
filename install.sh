@@ -24,7 +24,7 @@ for arg in "$@"; do
 done
 
 echo "================================================================"
-echo "Antigravity Mobile Remote (v1.1.0 · iOS 27 Liquid Glass) Setup"
+echo "Antigravity Mobile Remote (v1.2.0 · iOS 27 Liquid Glass) Setup"
 echo "Directory: $ROOT_DIR"
 echo "================================================================"
 
