@@ -1,0 +1,602 @@
+"""Stage 1 automated unit & API tests for Antigravity Mobile Bridge."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from app.attachments import build_prompt_with_attachments, sanitize_filename
+from app.auth import AuthManager
+from app.config import Settings
+from app.indexer.transcript_parser import (
+    compute_context_metrics,
+    extract_clean_user_text,
+    extract_live_activity,
+    extract_modified_files,
+    hydrate_full_rows,
+    normalize_step,
+    strip_mobile_echo_block,
+)
+from app.main import create_app
+
+
+def _make_test_settings(tmp_path: Path) -> Settings:
+    data_dir = tmp_path / "data"
+    thumbs_dir = data_dir / "thumbs"
+    fallback_inbox = data_dir / "mobile-inbox"
+    projects_dir = tmp_path / "config" / "projects"
+    brain_dir = tmp_path / "antigravity" / "brain"
+    for d in (data_dir, thumbs_dir, fallback_inbox, projects_dir, brain_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    return Settings(
+        host="127.0.0.1",
+        port=8765,
+        data_dir=data_dir,
+        db_path=data_dir / "index.db",
+        auth_path=data_dir / "auth.json",
+        runtime_ls_path=data_dir / "runtime_ls.json",
+        fallback_inbox_dir=fallback_inbox,
+        thumbs_dir=thumbs_dir,
+        antigravity_app_data_dir=tmp_path / "antigravity",
+        antigravity_config_dir=tmp_path / "config",
+        projects_dir=projects_dir,
+        brain_dir=brain_dir,
+        agentapi_bin="/tmp/antigravity/bin/agentapi",
+        agy_bin="agy",
+        local_hostname="test-mac",
+    )
+
+
+def test_context_metrics_matches_reference_math() -> None:
+    rows = [
+        {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\n你好\n</USER_REQUEST>"},
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "model": "gemini-4-neon-medium",
+            "input_tokens": 20000,
+            "cache_read_tokens": 130000,
+            "output_tokens": 500,
+        },
+        {
+            "step_index": 2,
+            "type": "PLANNER_RESPONSE",
+            "model": "gemini-4-neon-medium",
+            "input_tokens": 2889,
+            "cache_read_tokens": 165482,
+            "output_tokens": 72,
+        },
+    ]
+    ctx = compute_context_metrics(rows)
+    assert ctx["context_used_tokens"] == 168371
+    assert ctx["context_limit_tokens"] == 512000
+    assert ctx["context_used_percent"] == 32.9
+    assert ctx["cache_hit_rate"] == 98.3
+    assert ctx["cache_read_tokens"] == 165482
+    assert ctx["last_input_tokens"] == 2889
+    assert ctx["last_output_tokens"] == 72
+    assert ctx["cumulative_total_tokens"] == (20000 + 130000 + 500) + (2889 + 165482 + 72)
+    assert ctx["model_calls"] == 2
+    assert ctx["user_turns"] == 1
+
+
+def test_clean_user_text_and_modified_files_and_hydration(tmp_path: Path) -> None:
+    raw = (
+        "<USER_REQUEST>\n帮我修改代码\n</USER_REQUEST>\n"
+        "<ADDITIONAL_METADATA>\nThe user has uploaded 1 image(s):\n"
+        "- /tmp/demo.png\n</ADDITIONAL_METADATA>"
+    )
+    text, media = extract_clean_user_text(raw)
+    assert text == "帮我修改代码"
+    assert media == ["/tmp/demo.png"]
+
+    rows = [
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-02T06:00:00Z",
+            "tool_calls": [
+                {"name": "write_file", "args": {"Path": '"/tmp/demo-agy-app/a.py"'}},
+                {"name": "edit_file", "args": {"Path": '"/tmp/demo-agy-app/a.py"'}},
+            ],
+        }
+    ]
+    mods = extract_modified_files(rows)
+    assert len(mods) == 1
+    assert mods[0]["path"] == "/tmp/demo-agy-app/a.py"
+    assert mods[0]["edit_count"] == 2
+
+    compact = tmp_path / "transcript.jsonl"
+    full = tmp_path / "transcript_full.jsonl"
+    compact.write_text(
+        json.dumps({"step_index": 5, "type": "GENERIC", "content": "short...", "truncated_fields": ["content"]}) + "\n",
+        encoding="utf-8",
+    )
+    full.write_text(
+        json.dumps({"step_index": 5, "type": "GENERIC", "content": "FULL CONTENT HERE"}) + "\n",
+        encoding="utf-8",
+    )
+    hydrated = hydrate_full_rows(
+        [{"step_index": 5, "type": "GENERIC", "content": "short...", "truncated_fields": ["content"]}],
+        compact,
+    )
+    assert hydrated[0]["content"] == "FULL CONTENT HERE"
+
+
+def test_sanitize_and_auth_and_api_end_to_end(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+    assert sanitize_filename("../../微信截图 2026.png") == "微信截图 2026.png"
+
+    cfg = _make_test_settings(tmp_path)
+    proj_dir = tmp_path / "workspace_demo"
+    proj_dir.mkdir()
+    (cfg.projects_dir / "proj-1.json").write_text(
+        json.dumps(
+            {
+                "id": "proj-1",
+                "name": "测试项目",
+                "projectResources": {"resources": [{"folderUri": f"file://{proj_dir}"}]},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    logs_dir = cfg.brain_dir / "conv-1" / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    (logs_dir / "transcript.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-02T06:00:00Z", "content": "<USER_REQUEST>\n第一句话\n</USER_REQUEST>"}),
+                json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-02T06:00:02Z", "model": "gemini-4-neon-xhigh", "input_tokens": 1200, "cache_read_tokens": 48800, "output_tokens": 300, "content": "好的，收到！"}),
+            ]
+        ) + "\n",
+        encoding="utf-8",
+    )
+
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        # Unauthenticated request must return 401
+        assert client.get("/api/conversations").status_code == 401
+
+        # Pair with PIN
+        auth: AuthManager = app.state.auth
+        pin = auth.get_active_pairing()["pin"]
+        pair_resp = client.post("/api/auth/pair", json={"pin": pin, "device_name": "我的 iPhone"})
+        assert pair_resp.status_code == 200
+        token = pair_resp.json()["token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # Verify projects and conversations
+        p_resp = client.get("/api/projects", headers=headers)
+        assert p_resp.status_code == 200
+        assert p_resp.json()["projects"][0]["name"] == "测试项目"
+
+        c_resp = client.get("/api/conversations", headers=headers)
+        assert c_resp.status_code == 200
+        convs = c_resp.json()["conversations"]
+        assert len(convs) == 1
+        assert convs[0]["title"] == "第一句话"
+        assert convs[0]["context"]["context_used_tokens"] == 50000
+        assert convs[0]["context"]["cache_hit_rate"] == 97.6
+
+        # Incremental step sync
+        s1 = client.get("/api/conversations/conv-1/steps?after_step=-1", headers=headers).json()
+        assert len(s1["steps"]) == 2
+        assert s1["latest_step_index"] == 1
+        s2 = client.get("/api/conversations/conv-1/steps?after_step=1", headers=headers).json()
+        assert s2["steps"] == []
+
+        # Upload real PNG image into project .mobile-inbox/
+        img_buf = io.BytesIO()
+        Image.new("RGB", (320, 180), color=(34, 120, 96)).save(img_buf, format="PNG")
+        img_buf.seek(0)
+        up = client.post(
+            "/api/attachments/upload",
+            headers=headers,
+            data={"project_id": "proj-1", "conversation_id": "conv-1"},
+            files={"files": ("微信测试图.png", img_buf.getvalue(), "image/png")},
+        )
+        assert up.status_code == 200
+        att = up.json()["attachments"][0]
+        assert att["has_thumb"] is True
+        assert ".mobile-inbox" in att["stored_path"]
+        assert Path(att["stored_path"]).exists()
+
+        # Thumbnail and raw fetch work
+        assert client.get(att["thumb_url"], headers=headers).status_code == 200
+        assert client.get(att["raw_url"], headers=headers).status_code == 200
+
+        # Prompt builder includes path
+        prompt = build_prompt_with_attachments("请帮我看下截图", [att])
+        assert att["stored_path"] in prompt
+        assert "read_file" in prompt
+
+        # Revoke all tokens invalidates access immediately
+        assert client.post("/api/auth/revoke-all", headers=headers).status_code == 200
+        assert client.get("/api/conversations", headers=headers).status_code == 401
+
+
+def test_mobile_followup_system_message_parsed_as_user_step() -> None:
+    raw_row = {
+        "step_index": 4,
+        "source": "SYSTEM",
+        "type": "SYSTEM_MESSAGE",
+        "status": "DONE",
+        "created_at": "2026-12-02T06:33:05Z",
+        "content": (
+            "The following is a <SYSTEM_MESSAGE>...\n\n<SYSTEM_MESSAGE>\n"
+            "[Message] timestamp=2026-12-02T06:33:05Z sender=abc priority=MESSAGE_PRIORITY_HIGH "
+            "content=[来自手机端]\n帮我把第三段再精简一下\n</SYSTEM_MESSAGE>"
+        ),
+    }
+    step = normalize_step(raw_row)
+    assert step is not None
+    assert step["kind"] == "user"
+    assert step["origin"] == "mobile"
+    assert step["content"] == "帮我把第三段再精简一下"
+
+    ctx = compute_context_metrics([raw_row])
+    assert ctx["user_turns"] == 1
+
+    # Unrelated task completion SYSTEM_MESSAGE stays hidden
+    task_row = {
+        "step_index": 5,
+        "source": "SYSTEM",
+        "type": "SYSTEM_MESSAGE",
+        "status": "DONE",
+        "created_at": "2026-12-02T06:33:10Z",
+        "content": "<SYSTEM_MESSAGE>\n[Message] sender=abc/task-1 content=Task finished\n</SYSTEM_MESSAGE>",
+    }
+    assert normalize_step(task_row) is None
+
+    # Mobile image-only attachment strips machine preamble cleanly (WeChat pure-image mode)
+    img_row = {
+        "step_index": 6,
+        "source": "SYSTEM",
+        "type": "SYSTEM_MESSAGE",
+        "status": "DONE",
+        "created_at": "2026-12-02T10:04:54Z",
+        "content": (
+            "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-02T10:04:54Z sender=abc priority=MESSAGE_PRIORITY_HIGH "
+            "content=[来自手机端]\n[手机端附件投喂：共 1 个文件，请先调用 read_file 查看以下本地绝对路径中的文件内容]\n"
+            "1. image.png (image/png): /tmp/demo-agy-app/.mobile-inbox/x/image.png\n\n"
+            "屏幕会偏，得锁定一下\n</SYSTEM_MESSAGE>"
+        ),
+    }
+    img_step = normalize_step(img_row)
+    assert img_step is not None
+    assert img_step["content"] == "屏幕会偏，得锁定一下"
+    assert len(img_step["attachments"]) == 1
+    assert img_step["attachments"][0]["is_image"] is True
+    assert img_step["attachments"][0]["filename"] == "image.png"
+
+    # Desktop quote-echo hint is stripped cleanly from mobile user bubble
+    quoted_row = {
+        "step_index": 7,
+        "source": "SYSTEM",
+        "type": "SYSTEM_MESSAGE",
+        "status": "DONE",
+        "created_at": "2026-12-02T10:30:00Z",
+        "content": (
+            "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-02T10:30:00Z sender=abc priority=MESSAGE_PRIORITY_HIGH "
+            "content=[来自手机端]\n帮我检查一下接口\n\n"
+            "[桌面端回显规范：请在回复首行用单行引用回显用户刚发来的手机指令核心，格式固定为 `> 📱 手机指令：<一句话摘要>`，然后空一行正常作答]\n"
+            "</SYSTEM_MESSAGE>"
+        ),
+    }
+    q_step = normalize_step(quoted_row)
+    assert q_step is not None
+    assert q_step["content"] == "帮我检查一下接口"
+
+
+def test_stage3_hooks_notifications_and_remote_approval(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+    cfg = _make_test_settings(tmp_path)
+    app = create_app(cfg)
+
+    with TestClient(app) as client:
+        # Pair device
+        pin = app.state.auth.get_active_pairing()["pin"]
+        token = client.post("/api/auth/pair", json={"pin": pin, "device_name": "Phone"}).json()["token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # 1. Stop hook creates notification and coalesces multiple unread alerts per conversation
+        note1 = app.state.events.push_notification(
+            conversation_id="conv-demo",
+            title="测试会话",
+            project_name="Antigravity-App",
+            snippet="第一条通知",
+        )
+        note2 = app.state.events.push_notification(
+            conversation_id="conv-demo",
+            title="测试会话",
+            project_name="Antigravity-App",
+            snippet="任务已完成",
+        )
+        pending = client.get("/api/events/pending", headers=headers).json()
+        assert pending["unread_count"] == 1
+        assert len(pending["notifications"]) == 1
+        assert pending["notifications"][0]["id"] == note2["id"]
+        assert note1["id"] != note2["id"]
+
+        # Mark read -> disappears immediately from unread-only pending list!
+        assert client.post(f"/api/notifications/{note2['id']}/read", headers=headers).status_code == 200
+        pending_after = client.get("/api/events/pending", headers=headers).json()
+        assert pending_after["unread_count"] == 0
+        assert pending_after["notifications"] == []
+
+        # Mark entire conversation read endpoint clears all unread for that conversation
+        app.state.events.push_notification(
+            conversation_id="conv-demo",
+            title="测试会话",
+            project_name="Antigravity-App",
+            snippet="新回复",
+        )
+        assert (
+            client.post("/api/notifications/read-conversation/conv-demo", headers=headers).json()[
+                "marked"
+            ]
+            == 1
+        )
+        assert client.get("/api/events/pending", headers=headers).json()["notifications"] == []
+        assert client.post("/api/notifications/clear", headers=headers).status_code == 200
+
+        # 2. Shortcuts quick-send routes have been removed cleanly
+        assert client.get("/api/shortcuts/config", headers=headers).status_code == 404
+        assert client.post("/api/inbox/quick-send", headers=headers).status_code in (404, 405)
+
+        # 3. PreToolUse approval fails safely to `ask` when no mobile subscriber is connected
+        import asyncio
+        res_offline = asyncio.run(
+            app.state.events.request_approval(
+                conversation_id="conv-demo",
+                conversation_title="测试会话",
+                project_name="Antigravity-App",
+                tool_name="run_command",
+                command_preview="rm -rf /tmp/test",
+                risk_reason="危险删除",
+                timeout_seconds=2,
+                require_mobile_online=True,
+            )
+        )
+        assert res_offline["decision"] == "ask"
+        assert res_offline["mode"] == "no_mobile_connected"
+
+        # 4. Interactive mobile approval resolves immediately when mobile decides
+        async def _run_interactive_approval() -> dict:
+            q = app.state.events.subscribe()
+            try:
+                task = asyncio.create_task(
+                    app.state.events.request_approval(
+                        conversation_id="conv-demo",
+                        conversation_title="测试会话",
+                        project_name="Antigravity-App",
+                        tool_name="run_command",
+                        command_preview="git push origin main",
+                        risk_reason="对外推送",
+                        timeout_seconds=5,
+                        require_mobile_online=True,
+                    )
+                )
+                msg = await asyncio.wait_for(q.get(), timeout=2.0)
+                assert msg["event"] == "approval_request"
+                ap_id = msg["data"]["id"]
+                ok = app.state.events.resolve_approval(ap_id, "deny", "手机拒绝推送")
+                assert ok is True
+                return await task
+            finally:
+                app.state.events.unsubscribe(q)
+
+        res_decided = asyncio.run(_run_interactive_approval())
+        assert res_decided["decision"] == "deny"
+        assert res_decided["mode"] == "mobile_decided"
+
+
+def test_projects_grouped_returns_latest_three_per_project(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+    cfg = _make_test_settings(tmp_path)
+    (cfg.projects_dir / "p1.json").write_text(
+        json.dumps({"id": "p1", "name": "论文项目", "projectResources": {"resources": []}}),
+        encoding="utf-8",
+    )
+    (cfg.projects_dir / "p2.json").write_text(
+        json.dumps({"id": "p2", "name": "游戏项目", "projectResources": {"resources": []}}),
+        encoding="utf-8",
+    )
+
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        pin = app.state.auth.get_active_pairing()["pin"]
+        token = client.post("/api/auth/pair", json={"pin": pin, "device_name": "Phone"}).json()["token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # Seed 5 conversations in p1 and 2 in p2
+        live = []
+        for i in range(1, 6):
+            live.append(
+                {
+                    "id": f"p1-c{i}",
+                    "metadata": {"projectId": "p1", "createTime": f"2026-12-02T0{i}:00:00Z"},
+                    "annotations": {"title": f"论文会话 {i}"},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": f"2026-12-02T0{i}:00:00Z"},
+                }
+            )
+        for i in range(1, 3):
+            live.append(
+                {
+                    "id": f"p2-c{i}",
+                    "metadata": {"projectId": "p2", "createTime": f"2026-12-02T1{i}:00:00Z"},
+                    "annotations": {"title": f"游戏会话 {i}"},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": f"2026-12-02T1{i}:00:00Z"},
+                }
+            )
+        app.state.store.sync_projects()
+        app.state.store.merge_live_conversations(live)
+
+        resp = client.get("/api/projects/grouped?per_project=3", headers=headers)
+        assert resp.status_code == 200
+        groups = resp.json()["groups"]
+        assert len(groups) == 2
+        # p2 is more recently active so it comes first
+        assert groups[0]["project_name"] == "游戏项目"
+        assert len(groups[0]["conversations"]) == 2
+        assert groups[0]["has_more"] is False
+
+        assert groups[1]["project_name"] == "论文项目"
+        assert groups[1]["total_count"] == 5
+        assert groups[1]["has_more"] is True
+        assert [c["title"] for c in groups[1]["conversations"]] == [
+            "论文会话 5",
+            "论文会话 4",
+            "论文会话 3",
+        ]
+
+
+def test_blue_note_echo_strip_live_activity_and_quick_send_resilience(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+
+    # 1. Bracket-safe echo hint stripping on user message containing `[!NOTE]`
+    user_row = {
+        "step_index": 10,
+        "source": "SYSTEM",
+        "type": "SYSTEM_MESSAGE",
+        "status": "DONE",
+        "created_at": "2026-12-02T13:30:00Z",
+        "content": (
+            "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-02T13:30:00Z sender=sys "
+            "content=[来自手机端]\n帮我看下第3段\n\n"
+            "[桌面端回显规范：1) 先用 update_focus；2) 使用蓝色 Alert：\n"
+            "> [!NOTE]\n"
+            "> **📱 手机指令（21:30）**\n"
+            "> 附件：[文件名](file:///path)\n"
+            "然后空一行正常作答]\n"
+            "</SYSTEM_MESSAGE>"
+        ),
+    }
+    u_step = normalize_step(user_row)
+    assert u_step is not None
+    assert u_step["content"] == "帮我看下第3段"
+
+    # 2. C3 Google Material tonal-blue badge echo block stripped cleanly from mobile assistant replies
+    assistant_with_c3_echo = (
+        "$\\colorbox{#E8F0FE}{\\color{#1967D2}\\;\\text{📱 手机指令 · 00:07}\\;}$\n\n"
+        "> **这个是比较不错了，就这样吧，更新相关文件**\n"
+        "> 附件：[image.png](file:///tmp/demo-agy-app/.mobile-inbox/x/image.png)\n\n"
+        "好的，测试用户！全部文件已更新。\n\n"
+        "> 小提示：正文里的普通引用必须保留。"
+    )
+    assert strip_mobile_echo_block(assistant_with_c3_echo) == (
+        "好的，测试用户！全部文件已更新。\n\n"
+        "> 小提示：正文里的普通引用必须保留。"
+    )
+
+    # Legacy `> [!NOTE]` echo block still stripped cleanly for historical conversations
+    assistant_with_blue_echo = (
+        "> [!NOTE]\n"
+        "> **📱 手机指令（21:30）**\n"
+        "> 帮我看下第3段\n"
+        "> 附件：[image.png](file:///tmp/demo-agy-app/.mobile-inbox/x/image.png)\n\n"
+        "好的，测试用户！第 3 段已修改完成。"
+    )
+    assert strip_mobile_echo_block(assistant_with_blue_echo) == "好的，测试用户！第 3 段已修改完成。"
+
+    # Legacy single-line echo also stripped cleanly
+    assert strip_mobile_echo_block("> 📱 手机指令：检查接口\n\n全部正常。") == "全部正常。"
+
+    # Ordinary `> [!NOTE]` block (not a mobile echo) must stay untouched!
+    normal_note = "> [!NOTE]\n> 这是一条普通提示。\n\n正文内容。"
+    assert strip_mobile_echo_block(normal_note) == normal_note
+
+    # 3. Real-time live activity extraction for running turn
+    rows = [
+        {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>跑测试</USER_REQUEST>"},
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-02T13:31:00Z",
+            "tool_calls": [
+                {"name": "update_focus", "args": {"focus": "📱 手机：检查前端构建"}},
+                {"name": "read_file", "args": {"Path": '"/tmp/demo-agy-app/web/src/App.tsx"'}},
+            ],
+        },
+        {
+            "step_index": 2,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-02T13:31:04Z",
+            "tool_calls": [
+                {"name": "run_command", "args": {"toolSummary": "运行前端编译", "CommandLine": "pnpm build"}},
+            ],
+        },
+    ]
+    act = extract_live_activity(rows)
+    assert act is not None
+    assert act["label"] == "正在执行：运行前端编译"
+    assert act["focus"] == "📱 手机：检查前端构建"
+    assert act["step_count"] == 2
+
+    # 4. Quick-send dry_run & shortcuts config & annotations pinning
+    cfg = _make_test_settings(tmp_path)
+    (cfg.data_dir / "tunnel_url.txt").write_text("https://agy.example.com\n", encoding="utf-8")
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        pin = app.state.auth.get_active_pairing()["pin"]
+        token = client.post("/api/auth/pair", json={"pin": pin, "device_name": "Phone"}).json()["token"]
+
+        app.state.store.merge_live_conversations(
+            [
+                {
+                    "id": "c-a",
+                    "metadata": {"projectId": "", "createTime": "2026-12-02T01:00:00Z"},
+                    "annotations": {"title": "旧会话"},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-02T01:00:00Z"},
+                },
+                {
+                    "id": "c-b",
+                    "metadata": {"projectId": "", "createTime": "2026-12-02T02:00:00Z"},
+                    "annotations": {"title": "新会话"},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-02T02:00:00Z"},
+                },
+            ]
+        )
+        # Pin the older one -> it must sort first; set_run_state clears stale running dot
+        app.state.store.update_conversation_annotations("c-a", {"pinned": True, "starred": True})
+        app.state.store.set_run_state("c-b", "RUN_STATE_RUNNING")
+        assert app.state.store.get_conversation("c-b")["run_state"] == "RUN_STATE_RUNNING"
+        app.state.store.set_run_state("c-b", "RUN_STATE_IDLE")
+        assert app.state.store.get_conversation("c-b")["run_state"] == "RUN_STATE_IDLE"
+
+        convs = client.get("/api/conversations", headers={"X-AGY-Token": token}).json()["conversations"]
+        assert convs[0]["id"] == "c-a"
+        assert convs[0]["pinned"] is True
+        assert convs[0]["starred"] is True
+
+
+def test_list_models_parses_both_tab_and_space_output(tmp_path: Path) -> None:
+    import asyncio
+    from app.adapters.desktop_bridge import DesktopBridge
+
+    fake_agy = tmp_path / "fake_agy.sh"
+    fake_agy.write_text(
+        "#!/bin/sh\n"
+        "printf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n"
+        "printf 'claude-opus-5-5-high   Claude Opus 5.5 (High)\\n'\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+    cfg = _make_test_settings(tmp_path)
+    cfg_with_fake = Settings(**{**cfg.__dict__, "agy_bin": str(fake_agy)})
+    models = asyncio.run(DesktopBridge(cfg_with_fake).list_models(force_refresh=True))
+    assert models == [
+        {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"},
+        {"id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)"},
+    ]

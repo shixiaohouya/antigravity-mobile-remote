@@ -1,0 +1,41 @@
+# =====================================================================
+# Antigravity Mobile Remote — Strict Privacy & Runtime Isolation Rules
+# =====================================================================
+
+# Private runtime state, tokens, pairing keys, SQLite index & thumbnails
+server/data/*
+!server/data/tunnel.env.example
+*.env
+!*.env.example
+
+# Machine-local plugin files rendered by ./install.sh (templates *.example are tracked)
+plugin/hooks.json
+plugin/sidecars/mobile-bridge/sidecar.json
+plugin/skills/mobile-remote/SKILL.md
+
+# Local attachments & personal workspace artifacts
+.mobile-inbox/
+release/
+design-proposals/
+.agents/
+PROJECT_ARCHIVE.md
+docs/永久固定域名运维指南.md
+.privacy-blocklist.txt
+
+# Python environments & caches
+server/.venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Frontend dependencies & build outputs (dist/ is packaged into GitHub Releases zip)
+web/node_modules/
+web/dist/
+web/tsconfig.tsbuildinfo
+
+# macOS / Editor junk
+.DS_Store
+*.bak.*
+*.swp
+*.tmp

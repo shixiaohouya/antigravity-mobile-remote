@@ -1,0 +1,161 @@
+"""Multi-modal attachment ingestion (images, PDFs, Office docs, text) for mobile uploads."""
+
+from __future__ import annotations
+
+import mimetypes
+import re
+import subprocess
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import HTTPException, UploadFile
+from PIL import Image, ImageOps
+
+from app.config import Settings
+
+MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024  # 50 MB per file
+
+ALLOWED_EXTENSIONS = {
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif", ".avif", ".bmp",
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    ".txt", ".md", ".csv", ".json", ".yaml", ".yml", ".xml", ".html", ".py", ".js", ".ts", ".tsx",
+    ".zip", ".tar", ".gz",
+    ".mp3", ".wav", ".m4a", ".mp4", ".mov",
+}
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".heif", ".avif"}
+
+_UNSAFE_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def sanitize_filename(original_name: str) -> str:
+    """Keep readable Chinese/ASCII characters while stripping path traversal and control chars."""
+    base = Path(original_name or "attachment.bin").name
+    cleaned = _UNSAFE_CHARS_RE.sub("_", base).strip().strip(".")
+    if not cleaned:
+        cleaned = "attachment.bin"
+    if len(cleaned) > 120:
+        stem = Path(cleaned).stem[:90]
+        suffix = Path(cleaned).suffix[:20]
+        cleaned = f"{stem}{suffix}"
+    return cleaned
+
+
+def _generate_thumbnail(src_path: Path, thumb_path: Path) -> bool:
+    thumb_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with Image.open(src_path) as img:
+            img = ImageOps.exif_transpose(img)
+            if img.mode not in ("RGB", "L"):
+                img = img.convert("RGB")
+            img.thumbnail((480, 480), Image.Resampling.LANCZOS)
+            img.save(thumb_path, format="JPEG", quality=78, optimize=True)
+        return True
+    except Exception:
+        # macOS native sips fallback handles iPhone HEIC/HEIF photos with zero extra pip deps
+        if src_path.suffix.lower() in (".heic", ".heif") and Path("/usr/bin/sips").exists():
+            try:
+                subprocess.run(
+                    [
+                        "/usr/bin/sips",
+                        "-s", "format", "jpeg",
+                        "-s", "formatOptions", "78",
+                        "-Z", "480",
+                        str(src_path),
+                        "--out", str(thumb_path),
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=8,
+                )
+                return thumb_path.exists() and thumb_path.stat().st_size > 0
+            except Exception:
+                return False
+        return False
+
+
+async def save_uploaded_file(
+    upload: UploadFile,
+    *,
+    settings: Settings,
+    project_folder: Optional[str] = None,
+    project_id: str = "",
+    conversation_id: str = "",
+) -> dict[str, Any]:
+    """Persist an uploaded file into `<project>/.mobile-inbox/` (or fallback inbox) with thumbnail."""
+    safe_name = sanitize_filename(upload.filename or "upload.bin")
+    ext = Path(safe_name).suffix.lower()
+    if ext and ext not in ALLOWED_EXTENSIONS:
+        raise HTTPException(status_code=400, detail=f"不支持的文件类型: {ext}")
+
+    content = await upload.read()
+    size = len(content)
+    if size == 0:
+        raise HTTPException(status_code=400, detail=f"文件 {safe_name} 为空")
+    if size > MAX_FILE_SIZE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"文件 {safe_name} 超过 50MB 限制（当前 {size / 1024 / 1024:.1f}MB）",
+        )
+
+    att_id = uuid.uuid4().hex[:16]
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    batch_folder = f"{stamp}_{att_id[:6]}"
+
+    if project_folder and Path(project_folder).exists() and Path(project_folder).is_dir():
+        target_dir = Path(project_folder) / ".mobile-inbox" / batch_folder
+    else:
+        target_dir = settings.fallback_inbox_dir / batch_folder
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    stored_path = target_dir / safe_name
+    stored_path.write_bytes(content)
+
+    mime_type = (
+        upload.content_type
+        or mimetypes.guess_type(safe_name)[0]
+        or "application/octet-stream"
+    )
+
+    thumb_path_str = ""
+    if ext in IMAGE_EXTENSIONS or mime_type.startswith("image/"):
+        thumb_file = settings.thumbs_dir / f"{att_id}.jpg"
+        if _generate_thumbnail(stored_path, thumb_file):
+            thumb_path_str = str(thumb_file)
+
+    return {
+        "id": att_id,
+        "conversation_id": conversation_id,
+        "project_id": project_id,
+        "filename": safe_name,
+        "stored_path": str(stored_path),
+        "thumb_path": thumb_path_str,
+        "mime_type": mime_type,
+        "size_bytes": size,
+        "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
+
+
+def build_prompt_with_attachments(
+    user_text: str,
+    attachments: list[dict[str, Any]],
+) -> str:
+    """Assemble prompt text instructing Antigravity to inspect uploaded attachments via read_file."""
+    clean_text = (user_text or "").strip()
+    if not attachments:
+        return clean_text
+
+    lines = [
+        f"[手机端附件投喂：共 {len(attachments)} 个文件，请先调用 read_file 查看以下本地绝对路径中的文件内容]"
+    ]
+    for idx, att in enumerate(attachments, start=1):
+        lines.append(
+            f"{idx}. {att['filename']} ({att.get('mime_type', 'file')}): {att['stored_path']}"
+        )
+    header = "\n".join(lines)
+    if clean_text:
+        return f"{header}\n\n{clean_text}"
+    return f"{header}\n\n请先查看上述附件并简要说明你看到的核心内容，等待我下一步指令。"

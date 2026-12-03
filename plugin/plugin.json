@@ -1,0 +1,22 @@
+{
+  "name": "antigravity-mobile-bridge",
+  "displayName": "手机端遥控台",
+  "version": "1.0.0",
+  "description": "个人专属 Antigravity 手机遥控桥接插件（零常驻规则占用）：随桌面端托管本地网关与 5G 穿透隧道、任务完成实时推手机顶栏未读铃铛、高危命令手机端远程审批。",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "shixiaohouya"
+  },
+  "license": "MIT",
+  "keywords": [
+    "mobile",
+    "remote-control",
+    "pwa",
+    "sidecar",
+    "hooks"
+  ],
+  "suggestedPrompts": [
+    "/mobile-remote 查看当前手机遥控台状态、刷新 6 位配对码与公网链接",
+    "/mobile-remote 核验当前公网隧道与本地 8789 网关健康状态"
+  ]
+}

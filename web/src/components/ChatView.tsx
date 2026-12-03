@@ -1,0 +1,1415 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  AlertCircle,
+  ArrowDown,
+  ArrowUp,
+  Brain,
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  Copy,
+  FileCode2,
+  ImagePlus,
+  Paperclip,
+  Pencil,
+  Pin,
+  RefreshCw,
+  RotateCw,
+  Star,
+  Wrench,
+  X,
+} from "lucide-react";
+import type {
+  ContextMetrics,
+  ConversationItem,
+  LiveActivity,
+  ModifiedFile,
+  StepAttachment,
+  TranscriptStep,
+  UploadedAttachment,
+} from "../types";
+import { api, ApiError, detectConnectionKind, withAuthToken, type ConnectionState } from "../lib/api";
+import { mirrorCache } from "../lib/cache";
+import { formatBytes, prettifyModel } from "../lib/format";
+import { MarkdownBlock } from "./MarkdownBlock";
+import { ContextPopover } from "./ContextPopover";
+import { FilesSheet } from "./FilesSheet";
+
+interface ChatViewProps {
+  conversation: ConversationItem;
+  connectionState: ConnectionState;
+  onBack: () => void;
+  onHardReload: () => Promise<void>;
+  updateAvailable: boolean;
+  notificationBell?: ReactNode;
+  onUpdateConversation: (
+    conversationId: string,
+    patch: { title?: string; pinned?: boolean; starred?: boolean; archived?: boolean }
+  ) => Promise<void>;
+  onToast: (msg: string) => void;
+  onAuthExpired: () => void;
+  onMetaUpdated: (
+    conversationId: string,
+    patch: { run_state?: string; context?: ContextMetrics; modified_files?: ModifiedFile[] }
+  ) => void;
+}
+
+interface OptimisticMessage {
+  clientId: string;
+  content: string;
+  attachments: UploadedAttachment[];
+  status: "sending" | "delivered" | "failed";
+  errorText?: string;
+  baselineStepIndex: number;
+}
+
+interface MergedTurn {
+  id: string;
+  kind: "user" | "assistant" | "system";
+  origin?: "mobile" | "desktop";
+  content: string;
+  media: string[];
+  attachments: StepAttachment[];
+  thinkingParts: string[];
+  toolCalls: { name: string; summary: string }[];
+  model?: string | null;
+  createdAt: string;
+}
+
+function summarizeToolCall(name: string, args: Record<string, unknown>): string {
+  const path = (args.Path || args.path) as string | undefined;
+  const cmd = (args.CommandLine || args.command) as string | undefined;
+  const summary = args.toolSummary as string | undefined;
+  const focus = args.focus as string | undefined;
+  if (summary) return `${name} · ${summary}`;
+  if (focus) return `${name} · ${focus}`;
+  if (path) {
+    const base = path.split("/").pop() || path;
+    return `${name} · ${base}`;
+  }
+  if (cmd) return `${name} · ${cmd.slice(0, 48)}`;
+  return name;
+}
+
+/** Merge raw transcript steps into clean readable User / Assistant conversation turns. */
+function buildDisplayTurns(steps: TranscriptStep[]): MergedTurn[] {
+  const turns: MergedTurn[] = [];
+  let pendingThinking: string[] = [];
+  let pendingTools: { name: string; summary: string }[] = [];
+  let pendingModel: string | null = null;
+  let pendingCreatedAt = "";
+
+  function flushPendingAssistantOnly() {
+    if (pendingThinking.length === 0 && pendingTools.length === 0) return;
+    turns.push({
+      id: `trace-${turns.length}-${pendingCreatedAt}`,
+      kind: "assistant",
+      content: "",
+      media: [],
+      attachments: [],
+      thinkingParts: pendingThinking,
+      toolCalls: pendingTools,
+      model: pendingModel,
+      createdAt: pendingCreatedAt,
+    });
+    pendingThinking = [];
+    pendingTools = [];
+    pendingModel = null;
+    pendingCreatedAt = "";
+  }
+
+  for (const s of steps) {
+    if (s.kind === "user") {
+      flushPendingAssistantOnly();
+      const fallbackAtts: StepAttachment[] = (s.media || []).map((mp) => ({
+        filename: mp.split("/").pop() || "file",
+        mime_type: /\.(png|jpe?g|webp|gif|bmp|heic)$/i.test(mp) ? "image/png" : "application/octet-stream",
+        path: mp,
+        is_image: /\.(png|jpe?g|webp|gif|bmp|heic)$/i.test(mp),
+      }));
+      turns.push({
+        id: `u-${s.step_index}`,
+        kind: "user",
+        origin: s.origin,
+        content: s.content,
+        media: s.media || [],
+        attachments: s.attachments && s.attachments.length > 0 ? s.attachments : fallbackAtts,
+        thinkingParts: [],
+        toolCalls: [],
+        createdAt: s.created_at,
+      });
+      continue;
+    }
+
+    if (s.kind === "assistant") {
+      if (s.model) pendingModel = s.model;
+      if (!pendingCreatedAt) pendingCreatedAt = s.created_at;
+      if (s.thinking?.trim()) pendingThinking.push(s.thinking.trim());
+      if (s.tool_calls?.length) {
+        for (const tc of s.tool_calls) {
+          pendingTools.push({
+            name: tc.name,
+            summary: summarizeToolCall(tc.name, tc.args || {}),
+          });
+        }
+      }
+      if (s.content?.trim()) {
+        turns.push({
+          id: `a-${s.step_index}`,
+          kind: "assistant",
+          content: s.content.trim(),
+          media: [],
+          attachments: [],
+          thinkingParts: pendingThinking,
+          toolCalls: pendingTools,
+          model: s.model || pendingModel,
+          createdAt: s.created_at,
+        });
+        pendingThinking = [];
+        pendingTools = [];
+        pendingModel = null;
+        pendingCreatedAt = "";
+      }
+      continue;
+    }
+
+    if (s.kind === "system" && s.subtype === "error_message" && s.content?.trim()) {
+      flushPendingAssistantOnly();
+      turns.push({
+        id: `sys-${s.step_index}`,
+        kind: "system",
+        content: s.content.trim(),
+        media: [],
+        attachments: [],
+        thinkingParts: [],
+        toolCalls: [],
+        createdAt: s.created_at,
+      });
+    }
+  }
+
+  flushPendingAssistantOnly();
+  return turns;
+}
+
+export function ChatView({
+  conversation,
+  connectionState,
+  onBack,
+  onHardReload,
+  updateAvailable,
+  notificationBell,
+  onUpdateConversation,
+  onToast,
+  onAuthExpired,
+  onMetaUpdated,
+}: ChatViewProps) {
+  const [steps, setSteps] = useState<TranscriptStep[]>([]);
+  const [latestStepIndex, setLatestStepIndex] = useState<number>(-1);
+  const [runState, setRunState] = useState<string>(conversation.run_state);
+  const [streamState, setStreamState] = useState<ConnectionState>("connected");
+  const [liveActivity, setLiveActivity] = useState<LiveActivity | null>(null);
+  const [runningSec, setRunningSec] = useState<number>(0);
+  const [pendingMessages, setPendingMessages] = useState<OptimisticMessage[]>([]);
+  const [context, setContext] = useState<ContextMetrics | null>(
+    (conversation.context as ContextMetrics) || null
+  );
+  const [modifiedFiles, setModifiedFiles] = useState<ModifiedFile[]>(
+    conversation.modified_files || []
+  );
+  const [draft, setDraft] = useState("");
+  const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [contextOpen, setContextOpen] = useState(false);
+  const [filesOpen, setFilesOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [renameDraft, setRenameDraft] = useState(conversation.title);
+  const [lightboxUrl, setLightboxUrl] = useState<string>("");
+  const [expandedTraces, setExpandedTraces] = useState<Record<string, boolean>>({});
+  const [copiedId, setCopiedId] = useState<string>("");
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [composerFocused, setComposerFocused] = useState(false);
+
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const photoInputRef = useRef<HTMLInputElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const blurTimerRef = useRef<number | null>(null);
+  const latestStepRef = useRef<number>(-1);
+  const stepsRef = useRef<TranscriptStep[]>([]);
+  const draftRef = useRef<string>("");
+  const nearBottomRef = useRef<boolean>(true);
+  const openingSnapRef = useRef<boolean>(true);
+  const conn = detectConnectionKind();
+
+  useEffect(() => {
+    latestStepRef.current = latestStepIndex;
+  }, [latestStepIndex]);
+
+  useEffect(() => {
+    stepsRef.current = steps;
+  }, [steps]);
+
+  useEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
+
+  useEffect(() => {
+    setRenameDraft(conversation.title);
+  }, [conversation.title]);
+
+  useEffect(() => {
+    setPendingMessages([]);
+    setLiveActivity(null);
+    setRenaming(false);
+    setMenuOpen(false);
+  }, [conversation.id]);
+
+  // Live elapsed seconds ticker while Desktop Agent is executing
+  useEffect(() => {
+    if (runState !== "RUN_STATE_RUNNING") {
+      setRunningSec(0);
+      return;
+    }
+    const t = window.setInterval(() => setRunningSec((s) => s + 1), 1000);
+    return () => window.clearInterval(t);
+  }, [runState]);
+
+  const scrollToBottom = useCallback((smooth = false) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTo({
+      top: el.scrollHeight,
+      behavior: smooth ? "smooth" : "auto",
+    });
+  }, []);
+
+  const mergeIncoming = useCallback(
+    (incoming: {
+      steps: TranscriptStep[];
+      latest_step_index: number;
+      run_state: string;
+      context: ContextMetrics;
+      modified_files: ModifiedFile[];
+      live_activity?: LiveActivity | null;
+    }) => {
+      let nextSteps = stepsRef.current;
+      if (incoming.steps.length > 0) {
+        const byIndex = new Map<number, TranscriptStep>();
+        for (const s of nextSteps) byIndex.set(s.step_index, s);
+        for (const s of incoming.steps) byIndex.set(s.step_index, s);
+        nextSteps = Array.from(byIndex.values()).sort((a, b) => a.step_index - b.step_index);
+        setSteps(nextSteps);
+
+        // Retire any optimistic bubbles once the real user step lands in transcript.jsonl
+        const maxIncomingUserIdx = incoming.steps
+          .filter((s) => s.kind === "user")
+          .reduce((mx, s) => Math.max(mx, s.step_index), -1);
+        if (maxIncomingUserIdx >= 0) {
+          setPendingMessages((prev) =>
+            prev.filter((pm) => pm.status === "failed" || pm.baselineStepIndex >= maxIncomingUserIdx)
+          );
+        }
+      }
+
+      const nextLatest = Math.max(latestStepRef.current, incoming.latest_step_index);
+      latestStepRef.current = nextLatest;
+      setLatestStepIndex(nextLatest);
+      setRunState(incoming.run_state);
+      if (incoming.run_state === "RUN_STATE_RUNNING") {
+        if (incoming.live_activity !== undefined) {
+          setLiveActivity(incoming.live_activity || null);
+        }
+      } else {
+        setLiveActivity(null);
+      }
+      if (incoming.context) setContext(incoming.context);
+      if (incoming.modified_files) setModifiedFiles(incoming.modified_files);
+
+      onMetaUpdated(conversation.id, {
+        run_state: incoming.run_state,
+        context: incoming.context,
+        modified_files: incoming.modified_files,
+      });
+
+      mirrorCache.saveThread({
+        conversationId: conversation.id,
+        steps: nextSteps,
+        latestStepIndex: nextLatest,
+        runState: incoming.run_state,
+        context: incoming.context,
+        modifiedFiles: incoming.modified_files || [],
+        draft: draftRef.current,
+        scrollTop: scrollRef.current?.scrollTop || 0,
+        updatedAt: Date.now(),
+      });
+
+      if (incoming.steps.length > 0 && nearBottomRef.current) {
+        requestAnimationFrame(() => scrollToBottom(true));
+      }
+    },
+    [conversation.id, onMetaUpdated, scrollToBottom]
+  );
+
+  const syncIncremental = useCallback(
+    async (forceFull = false) => {
+      setSyncing(true);
+      try {
+        const cursor = forceFull ? -1 : latestStepRef.current;
+        const payload = await api.getSteps(conversation.id, cursor, true);
+        if (forceFull) {
+          stepsRef.current = [];
+          latestStepRef.current = -1;
+        }
+        mergeIncoming(payload);
+      } catch (err: unknown) {
+        if (err instanceof ApiError && err.status === 401) {
+          onAuthExpired();
+        }
+      } finally {
+        setSyncing(false);
+      }
+    },
+    [conversation.id, mergeIncoming, onAuthExpired]
+  );
+
+  const snapToBottom = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    requestAnimationFrame(() => {
+      if (scrollRef.current) {
+        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+      }
+    });
+  }, []);
+
+  // Step 1: Hydrate INSTANTLY from IndexedDB (<50ms), jump straight to latest message, then pull delta + open SSE
+  useEffect(() => {
+    let cancelled = false;
+    let closeSse: (() => void) | null = null;
+    openingSnapRef.current = true;
+    nearBottomRef.current = true;
+    setShowScrollBottom(false);
+
+    async function boot() {
+      const cached = await mirrorCache.getThread(conversation.id);
+      if (cancelled) return;
+      if (cached && cached.steps.length > 0) {
+        stepsRef.current = cached.steps;
+        latestStepRef.current = cached.latestStepIndex;
+        setSteps(cached.steps);
+        setLatestStepIndex(cached.latestStepIndex);
+        setRunState(cached.runState);
+        if (cached.context) setContext(cached.context);
+        setModifiedFiles(cached.modifiedFiles || []);
+        if (cached.draft) setDraft(cached.draft);
+        // Always jump directly to the newest conversation record upon opening
+        snapToBottom();
+        window.setTimeout(() => {
+          if (!cancelled && openingSnapRef.current) snapToBottom();
+        }, 120);
+      }
+
+      // Immediately pull delta steps only (?after_step=N)
+      await syncIncremental(false);
+      if (cancelled) return;
+
+      if (openingSnapRef.current) {
+        snapToBottom();
+        window.setTimeout(() => {
+          if (!cancelled && openingSnapRef.current) snapToBottom();
+        }, 160);
+      }
+
+      // Attach live SSE stream with Wi-Fi <-> 5G heartbeat watchdog & seamless catch-up
+      closeSse = api.openStepsStream(
+        conversation.id,
+        () => latestStepRef.current,
+        (payload) => {
+          if (!cancelled) mergeIncoming(payload);
+        },
+        {
+          onStateChange: (st) => {
+            if (!cancelled) setStreamState(st);
+          },
+          onReconnected: () => {
+            if (!cancelled) syncIncremental(false);
+          },
+        }
+      );
+    }
+
+    boot();
+
+    // Zero-power-drain background guard: close SSE immediately on hide; instant delta-sync + reconnect on return
+    function handleVisibility() {
+      if (document.visibilityState === "hidden") {
+        if (closeSse) {
+          closeSse();
+          closeSse = null;
+        }
+        return;
+      }
+      if (document.visibilityState === "visible") {
+        syncIncremental(false);
+        if (closeSse) closeSse();
+        closeSse = api.openStepsStream(
+          conversation.id,
+          () => latestStepRef.current,
+          (payload) => {
+            if (!cancelled) mergeIncoming(payload);
+          },
+          {
+            onStateChange: (st) => {
+              if (!cancelled) setStreamState(st);
+            },
+            onReconnected: () => {
+              if (!cancelled) syncIncremental(false);
+            },
+          }
+        );
+      }
+    }
+
+    function handlePageShowOrOnline() {
+      if (document.visibilityState === "visible") {
+        handleVisibility();
+      }
+    }
+
+    document.addEventListener("visibilitychange", handleVisibility);
+    window.addEventListener("pageshow", handlePageShowOrOnline);
+    window.addEventListener("online", handlePageShowOrOnline);
+
+    return () => {
+      cancelled = true;
+      if (closeSse) closeSse();
+      document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener("pageshow", handlePageShowOrOnline);
+      window.removeEventListener("online", handlePageShowOrOnline);
+      // Persist draft + scroll position on exit
+      mirrorCache.saveThread({
+        conversationId: conversation.id,
+        steps: stepsRef.current,
+        latestStepIndex: latestStepRef.current,
+        runState,
+        context,
+        modifiedFiles,
+        draft: draftRef.current,
+        scrollTop: scrollRef.current?.scrollTop || 0,
+        updatedAt: Date.now(),
+      });
+    };
+  }, [conversation.id]);
+
+  // Persist draft edits smoothly
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      mirrorCache.saveThread({
+        conversationId: conversation.id,
+        steps: stepsRef.current,
+        latestStepIndex: latestStepRef.current,
+        runState,
+        context,
+        modifiedFiles,
+        draft,
+        scrollTop: scrollRef.current?.scrollTop || 0,
+        updatedAt: Date.now(),
+      });
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [draft, conversation.id]);
+
+  // Auto-grow textarea cleanly up to 132px
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 132)}px`;
+  }, [draft, composerFocused]);
+
+  useEffect(() => {
+    return () => {
+      if (blurTimerRef.current) window.clearTimeout(blurTimerRef.current);
+    };
+  }, []);
+
+  // Keep latest message visible right above the raised composer when iOS keyboard opens
+  useEffect(() => {
+    if (!composerFocused || !nearBottomRef.current) return;
+    const t1 = window.setTimeout(() => snapToBottom(), 90);
+    const t2 = window.setTimeout(() => snapToBottom(), 280);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [composerFocused, snapToBottom]);
+
+  const turns = useMemo(() => buildDisplayTurns(steps), [steps]);
+
+  function handleScroll() {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distFromBottom > 120) {
+      openingSnapRef.current = false;
+    }
+    nearBottomRef.current = distFromBottom < 90;
+    setShowScrollBottom(distFromBottom > 220);
+  }
+
+  async function handleFileSelect(files: FileList | File[] | null) {
+    if (!files || files.length === 0) return;
+    setUploading(true);
+    try {
+      const uploaded = await api.uploadFiles(Array.from(files), {
+        project_id: conversation.project_id || undefined,
+        conversation_id: conversation.id,
+      });
+      setAttachments((prev) => [...prev, ...uploaded]);
+      onToast(`已上传 ${uploaded.length} 个附件`);
+    } catch (err: unknown) {
+      onToast(err instanceof ApiError ? err.message : "附件上传失败");
+    } finally {
+      setUploading(false);
+      if (photoInputRef.current) photoInputRef.current.value = "";
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  }
+
+  function handleTextareaPaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const files: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind === "file") {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      onToast("检测到粘贴图片，正在上传…");
+      handleFileSelect(files);
+    }
+  }
+
+  async function dispatchOptimisticMessage(pm: OptimisticMessage) {
+    setSending(true);
+    try {
+      await api.sendMessage(conversation.id, {
+        content: pm.content,
+        attachment_ids: pm.attachments.map((a) => a.id),
+      });
+      setPendingMessages((prev) =>
+        prev.map((item) =>
+          item.clientId === pm.clientId
+            ? { ...item, status: "delivered", errorText: undefined }
+            : item
+        )
+      );
+      setRunState("RUN_STATE_RUNNING");
+      setRunningSec(0);
+      nearBottomRef.current = true;
+      window.setTimeout(() => syncIncremental(false), 450);
+      window.setTimeout(() => syncIncremental(false), 1500);
+    } catch (err: unknown) {
+      const msg = err instanceof ApiError ? err.message : "发送失败，请检查桌面端状态";
+      setPendingMessages((prev) =>
+        prev.map((item) =>
+          item.clientId === pm.clientId ? { ...item, status: "failed", errorText: msg } : item
+        )
+      );
+      onToast(msg);
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function handleSend() {
+    const text = draft.trim();
+    if (!text && attachments.length === 0) return;
+    const optimistic: OptimisticMessage = {
+      clientId: `opt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      content: text,
+      attachments: [...attachments],
+      status: "sending",
+      baselineStepIndex: latestStepRef.current,
+    };
+    // Instant WeChat-grade optimistic bubble (<16ms visual response)
+    setPendingMessages((prev) => [...prev, optimistic]);
+    setDraft("");
+    setAttachments([]);
+    setComposerFocused(false);
+    textareaRef.current?.blur();
+    nearBottomRef.current = true;
+    requestAnimationFrame(() => snapToBottom());
+    await dispatchOptimisticMessage(optimistic);
+  }
+
+  async function handleRetryOptimistic(clientId: string) {
+    const target = pendingMessages.find((m) => m.clientId === clientId);
+    if (!target) return;
+    const retried: OptimisticMessage = {
+      ...target,
+      status: "sending",
+      errorText: undefined,
+      baselineStepIndex: latestStepRef.current,
+    };
+    setPendingMessages((prev) => prev.map((m) => (m.clientId === clientId ? retried : m)));
+    await dispatchOptimisticMessage(retried);
+  }
+
+  async function handleSaveRename() {
+    const nextTitle = renameDraft.trim();
+    if (!nextTitle || nextTitle === conversation.title) {
+      setRenaming(false);
+      return;
+    }
+    await onUpdateConversation(conversation.id, { title: nextTitle });
+    setRenaming(false);
+  }
+
+  async function handleCompact() {
+    try {
+      await api.compactConversation(conversation.id);
+      setRunState("RUN_STATE_RUNNING");
+      onToast("已向桌面端发送 /compact 压缩指令");
+    } catch (err: unknown) {
+      onToast(err instanceof ApiError ? err.message : "发送压缩指令失败");
+    }
+  }
+
+  async function handleCopyReply(id: string, text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      onToast("已复制，可直接去微信粘贴");
+      window.setTimeout(() => setCopiedId(""), 1600);
+    } catch {
+      onToast("复制失败，请长按正文选择复制");
+    }
+  }
+
+  const usedPct = Math.round(Number(context?.context_used_percent || 0));
+  const isRunning = runState === "RUN_STATE_RUNNING";
+  const isReconnecting = connectionState === "reconnecting" || streamState === "reconnecting";
+
+  return (
+    <div className="h-full flex flex-col lg-canvas relative">
+      {/* Translucent Floating Liquid Glass Top Header */}
+      <header className="shrink-0 bg-gradient-to-b from-[#F2F5FA]/94 via-[#F2F5FA]/78 to-transparent backdrop-blur-md safe-top px-3 pb-2.5 z-30">
+        <div className="flex items-center justify-between gap-1.5">
+          <button
+            type="button"
+            onClick={onBack}
+            className="inline-flex items-center gap-0.5 h-11 pl-1.5 pr-2.5 rounded-full lg-pill text-[13.5px] font-medium text-[#1D1D1F] active:scale-[0.95] transition-transform shrink-0 cursor-pointer touch-manipulation"
+          >
+            <ChevronLeft className="w-4 h-4 text-[#0071E3]" />
+            列表
+          </button>
+
+          <div className="min-w-0 flex-1 px-0.5">
+            <div className="text-[11.5px] font-medium text-[#636366] truncate">
+              {conversation.project_name || "桌面端会话"}
+            </div>
+            <div className="text-[14.5px] font-semibold tracking-tight text-[#1D1D1F] truncate leading-tight">
+              {conversation.title}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {notificationBell}
+            <button
+              type="button"
+              onClick={() => setMenuOpen((v) => !v)}
+              className={`inline-flex items-center gap-1 h-11 px-2.5 rounded-full lg-pill text-[12px] font-medium whitespace-nowrap active:scale-[0.96] transition-transform cursor-pointer touch-manipulation ${
+                isReconnecting ? "text-[#A85800]" : "text-[#167936]"
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  isReconnecting ? "bg-[#D9822B] animate-pulse" : "bg-[#1F9D45]"
+                }`}
+              />
+              {isReconnecting ? "重连中" : conn.shortLabel}
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                if ("serviceWorker" in navigator) {
+                  navigator.serviceWorker
+                    .getRegistration()
+                    .then((r) => r?.update())
+                    .catch(() => {});
+                }
+                await syncIncremental(false);
+                onToast("已同步最新对话");
+              }}
+              aria-label="刷新当前对话"
+              className="w-11 h-11 rounded-full lg-pill flex items-center justify-center text-[#515154] active:scale-[0.94] transition-transform cursor-pointer touch-manipulation"
+            >
+              <RefreshCw className={`w-4 h-4 ${syncing ? "animate-spin text-[#0071E3]" : ""}`} />
+            </button>
+          </div>
+        </div>
+
+        {/* Collapsible quick action strip right inside ChatView */}
+        <div className="collapse-grid" data-open={menuOpen ? "true" : "false"}>
+          <div>
+            <div className="mt-2.5 p-3 rounded-[22px] lg-dock space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12px] text-[#515154] truncate">
+                  {isReconnecting
+                    ? "正在无感重连（Wi-Fi / 5G 自动切换）…"
+                    : "Wi-Fi 与 5G 无感自动切换 · 无需划掉 App"}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onHardReload();
+                  }}
+                  className="shrink-0 inline-flex items-center gap-1.5 h-9 px-3.5 rounded-full bg-[#0071E3] text-white text-[12px] font-semibold shadow-[0_4px_12px_rgba(0,113,227,0.26)] active:scale-[0.97] cursor-pointer touch-manipulation"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                  更新并重载 App
+                </button>
+              </div>
+
+              {/* 1-tap Pin / Star / Rename right inside the chat */}
+              <div className="pt-2.5 border-t border-[#0F172A]/8 flex items-center gap-1.5 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateConversation(conversation.id, { pinned: !conversation.pinned })
+                  }
+                  className={`inline-flex items-center gap-1 h-9 px-3 rounded-full text-[12px] font-medium cursor-pointer touch-manipulation ${
+                    conversation.pinned
+                      ? "bg-[#E8F2FD] text-[#0058B3]"
+                      : "bg-[#F2F5FA] text-[#515154]"
+                  }`}
+                >
+                  <Pin className="w-3.5 h-3.5" />
+                  {conversation.pinned ? "已置顶" : "置顶"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateConversation(conversation.id, { starred: !conversation.starred })
+                  }
+                  className={`inline-flex items-center gap-1 h-9 px-3 rounded-full text-[12px] font-medium cursor-pointer touch-manipulation ${
+                    conversation.starred
+                      ? "bg-[#FFF5DC] text-[#9A5B00]"
+                      : "bg-[#F2F5FA] text-[#515154]"
+                  }`}
+                >
+                  <Star className="w-3.5 h-3.5" />
+                  {conversation.starred ? "已星标" : "星标"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRenameDraft(conversation.title);
+                    setRenaming((v) => !v);
+                  }}
+                  className="inline-flex items-center gap-1 h-9 px-3 rounded-full bg-[#F2F5FA] text-[12px] font-medium text-[#515154] cursor-pointer touch-manipulation"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  重命名
+                </button>
+              </div>
+
+              {renaming && (
+                <div className="flex items-center gap-1.5 pt-1">
+                  <input
+                    type="text"
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    placeholder="输入新的会话标题…"
+                    className="flex-1 min-w-0 h-11 px-3.5 rounded-2xl bg-[#F2F5FA] border border-[#0F172A]/10 text-[16px] text-[#1D1D1F] focus:outline-none focus:border-[#0071E3]"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleSaveRename}
+                    className="shrink-0 h-11 px-4 rounded-full bg-[#0071E3] text-white text-[13px] font-semibold shadow-[0_4px_12px_rgba(0,113,227,0.26)] cursor-pointer touch-manipulation"
+                  >
+                    保存
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {updateAvailable && (
+          <button
+            type="button"
+            onClick={() => onHardReload()}
+            className="mt-2 w-full h-10 px-3.5 rounded-full bg-[#0071E3] text-white text-[12.5px] font-semibold shadow-[0_6px_16px_rgba(0,113,227,0.26)] flex items-center justify-center gap-1.5 active:scale-[0.98] cursor-pointer touch-manipulation"
+          >
+            <RotateCw className="w-3.5 h-3.5" />
+            检测到新版本，点此立即更新
+          </button>
+        )}
+      </header>
+
+      {/* Main Message Stream */}
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        className="flex-1 min-w-0 w-full overflow-y-auto overflow-x-hidden touch-pan-y px-3.5 pt-2.5 pb-5 space-y-3.5"
+      >
+        {turns.length === 0 ? (
+          <div className="mt-16 text-center text-[13.5px] text-[#636366]">
+            {syncing ? "正在拉取会话内容…" : "暂无消息记录，在下方输入即可指挥桌面端运行"}
+          </div>
+        ) : (
+          turns.map((turn) => {
+            if (turn.kind === "user") {
+              const imgAtts = turn.attachments.filter((a) => a.is_image);
+              const fileAtts = turn.attachments.filter((a) => !a.is_image);
+              const hasText = Boolean(turn.content.trim());
+
+              return (
+                <div
+                  key={turn.id}
+                  className="flex flex-col items-end gap-1.5 min-w-0 max-w-full"
+                >
+                  {/* Pure rounded photo bubble */}
+                  {imgAtts.length > 0 && (
+                    <div
+                      className={
+                        imgAtts.length === 1
+                          ? "max-w-[220px]"
+                          : "grid grid-cols-2 gap-1.5 max-w-[260px]"
+                      }
+                    >
+                      {imgAtts.map((img, idx) => {
+                        const thumbSrc = withAuthToken(
+                          `/api/media/file?path=${encodeURIComponent(img.path)}&thumb=1`
+                        );
+                        const fullSrc = withAuthToken(
+                          `/api/media/file?path=${encodeURIComponent(img.path)}&thumb=0`
+                        );
+                        return (
+                          <button
+                            key={idx}
+                            type="button"
+                            onClick={() => setLightboxUrl(fullSrc)}
+                            className="block rounded-[22px] overflow-hidden border-2 border-white bg-white shadow-[0_6px_20px_rgba(15,23,42,0.10)] active:scale-[0.98] transition-transform cursor-pointer"
+                          >
+                            <img
+                              src={thumbSrc}
+                              alt={img.filename}
+                              loading="lazy"
+                              onLoad={() => {
+                                if (openingSnapRef.current || nearBottomRef.current) {
+                                  snapToBottom();
+                                }
+                              }}
+                              className={
+                                imgAtts.length === 1
+                                  ? "block max-h-[260px] w-auto object-cover"
+                                  : "block w-full aspect-square object-cover"
+                              }
+                            />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Clean non-image file pills (PDF / Word / Zip) */}
+                  {fileAtts.length > 0 && (
+                    <div className="flex flex-wrap justify-end gap-1.5 max-w-[88%]">
+                      {fileAtts.map((f, idx) => (
+                        <span
+                          key={idx}
+                          className="inline-flex items-center gap-1.5 text-[12.5px] font-medium px-3 py-1.5 rounded-full lg-pill text-[#1D1D1F] max-w-full truncate"
+                        >
+                          <Paperclip className="w-3.5 h-3.5 text-[#0071E3] shrink-0" />
+                          <span className="truncate">{f.filename}</span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Frosted Apple sky-blue user bubble */}
+                  {hasText && (
+                    <div className="max-w-[86%] min-w-0 overflow-hidden rounded-[22px] rounded-tr-[6px] lg-user-bubble px-4 py-2.5 text-[15px] leading-relaxed text-[#1D1D1F] whitespace-pre-wrap [overflow-wrap:anywhere] break-words">
+                      {turn.content}
+                    </div>
+                  )}
+                </div>
+              );
+            }
+
+            if (turn.kind === "system") {
+              return (
+                <div
+                  key={turn.id}
+                  className="rounded-[20px] bg-[#FDECEB]/90 backdrop-blur-md border border-[#E0312B]/20 px-4 py-2.5 text-[13px] text-[#C42520]"
+                >
+                  {turn.content}
+                </div>
+              );
+            }
+
+            const hasTrace = turn.thinkingParts.length > 0 || turn.toolCalls.length > 0;
+            const traceOpen = Boolean(expandedTraces[turn.id]);
+
+            return (
+              <div
+                key={turn.id}
+                className="min-w-0 max-w-full overflow-x-hidden lg-card rounded-[24px] px-4 py-3.5"
+              >
+                {/* Collapsible thinking & tools disclosure */}
+                {hasTrace && (
+                  <div className={turn.content ? "mb-2.5" : ""}>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedTraces((prev) => ({ ...prev, [turn.id]: !prev[turn.id] }))
+                      }
+                      className="inline-flex items-center gap-1.5 text-[12px] font-medium px-3 py-1.5 rounded-full bg-[#F2F5FA] text-[#515154] hover:bg-[#E8F2FD] hover:text-[#0058B3] transition-colors cursor-pointer touch-manipulation"
+                    >
+                      {turn.toolCalls.length > 0 ? (
+                        <Wrench className="w-3.5 h-3.5 text-[#0071E3]" />
+                      ) : (
+                        <Brain className="w-3.5 h-3.5 text-[#0071E3]" />
+                      )}
+                      <span>
+                        {turn.toolCalls.length > 0
+                          ? `执行了 ${turn.toolCalls.length} 个步骤`
+                          : "查看思考过程"}
+                      </span>
+                      <ChevronDown
+                        className={`w-3.5 h-3.5 transition-transform duration-200 ${
+                          traceOpen ? "rotate-180" : ""
+                        }`}
+                      />
+                    </button>
+
+                    <div className="collapse-grid" data-open={traceOpen ? "true" : "false"}>
+                      <div>
+                        <div className="mt-2 p-3 rounded-[16px] bg-[#F2F5FA]/88 border border-[#0F172A]/6 space-y-2 text-[12px] text-[#515154]">
+                          {turn.toolCalls.length > 0 && (
+                            <div className="space-y-1">
+                              {turn.toolCalls.map((tc, i) => (
+                                <div
+                                  key={i}
+                                  className="font-mono text-[11.5px] text-[#0058B3] truncate"
+                                >
+                                  • {tc.summary}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          {turn.thinkingParts.length > 0 && (
+                            <div className="text-[12px] leading-relaxed text-[#515154] whitespace-pre-wrap">
+                              {turn.thinkingParts.join("\n\n")}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Assistant Markdown Body */}
+                {turn.content && <MarkdownBlock content={turn.content} />}
+
+                {/* Footer bar with quick Copy button */}
+                {turn.content && (
+                  <div className="mt-3 pt-2.5 border-t border-[#0F172A]/6 flex items-center justify-between gap-2">
+                    <span className="text-[11.5px] font-medium text-[#636366]">
+                      {prettifyModel(turn.model)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyReply(turn.id, turn.content)}
+                      className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full bg-[#F2F5FA] hover:bg-[#E8F2FD] text-[12px] font-medium text-[#515154] active:scale-[0.96] transition-transform cursor-pointer touch-manipulation"
+                    >
+                      {copiedId === turn.id ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-[#1F9D45]" />
+                          已复制
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" />
+                          复制回复
+                        </>
+                      )}
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
+
+        {/* Optimistic instant user bubbles (<16ms feedback before transcript sync) */}
+        {pendingMessages.map((pm) => {
+          const imgAtts = pm.attachments.filter((a) => a.has_thumb);
+          const fileAtts = pm.attachments.filter((a) => !a.has_thumb);
+          return (
+            <div
+              key={pm.clientId}
+              className="flex flex-col items-end gap-1.5 min-w-0 max-w-full"
+            >
+              {imgAtts.length > 0 && (
+                <div
+                  className={
+                    imgAtts.length === 1
+                      ? "max-w-[220px]"
+                      : "grid grid-cols-2 gap-1.5 max-w-[260px]"
+                  }
+                >
+                  {imgAtts.map((img) => (
+                    <div
+                      key={img.id}
+                      className="rounded-[22px] overflow-hidden border-2 border-white bg-white shadow-[0_6px_20px_rgba(15,23,42,0.10)] opacity-95"
+                    >
+                      <img
+                        src={withAuthToken(img.thumb_url)}
+                        alt={img.filename}
+                        className={
+                          imgAtts.length === 1
+                            ? "block max-h-[240px] w-auto object-cover"
+                            : "block w-full aspect-square object-cover"
+                        }
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {fileAtts.length > 0 && (
+                <div className="flex flex-wrap justify-end gap-1.5 max-w-[88%]">
+                  {fileAtts.map((f) => (
+                    <span
+                      key={f.id}
+                      className="inline-flex items-center gap-1.5 text-[12.5px] font-medium px-3 py-1.5 rounded-full lg-pill text-[#1D1D1F] max-w-full truncate"
+                    >
+                      <Paperclip className="w-3.5 h-3.5 text-[#0071E3] shrink-0" />
+                      <span className="truncate">{f.filename}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {pm.content && (
+                <div
+                  className={`max-w-[86%] min-w-0 overflow-hidden rounded-[22px] rounded-tr-[6px] px-4 py-2.5 text-[15px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] break-words ${
+                    pm.status === "failed"
+                      ? "bg-[#FDECEB]/95 border border-[#E0312B]/25 text-[#1D1D1F]"
+                      : "lg-user-bubble text-[#1D1D1F]"
+                  }`}
+                >
+                  {pm.content}
+                </div>
+              )}
+
+              <div className="flex items-center gap-2 text-[11.5px] px-1">
+                {pm.status === "sending" && (
+                  <span className="text-[#636366]">正在发往 Mac…</span>
+                )}
+                {pm.status === "delivered" && (
+                  <span className="text-[#167936] font-medium">✓ 已送达 Mac，等待桌面端响应</span>
+                )}
+                {pm.status === "failed" && (
+                  <>
+                    <span className="inline-flex items-center gap-1 text-[#C42520]">
+                      <AlertCircle className="w-3.5 h-3.5" />
+                      发送失败
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleRetryOptimistic(pm.clientId)}
+                      className="font-semibold text-[#0058B3] underline cursor-pointer touch-manipulation"
+                    >
+                      重试
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPendingMessages((prev) =>
+                          prev.filter((item) => item.clientId !== pm.clientId)
+                        )
+                      }
+                      className="text-[#636366] cursor-pointer touch-manipulation"
+                    >
+                      移除
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          );
+        })}
+
+        {/* Floating Liquid Glass Live Running Indicator */}
+        {isRunning && (
+          <div className="lg-pill rounded-[22px] px-4 py-2.5 space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <div className="inline-flex items-center gap-2 min-w-0">
+                <span className="w-2 h-2 rounded-full bg-[#1F9D45] animate-pulse shrink-0" />
+                <span className="text-[13px] font-semibold text-[#1D1D1F] truncate">
+                  {liveActivity?.label || "Mac 桌面端正在思考与执行中…"}
+                </span>
+              </div>
+              <span className="text-[11.5px] font-medium tabular-nums text-[#0058B3] shrink-0">
+                {liveActivity && liveActivity.step_count > 0
+                  ? `第 ${liveActivity.step_count} 步`
+                  : "运行中"}
+                {runningSec > 0 ? ` · ${runningSec}s` : ""}
+              </span>
+            </div>
+            {liveActivity?.focus && liveActivity.focus !== liveActivity.label && (
+              <div className="text-[11.5px] text-[#636366] pl-4 truncate">
+                {liveActivity.focus}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Floating Modified Files Pill */}
+        {modifiedFiles.length > 0 && (
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={() => setFilesOpen(true)}
+              className="inline-flex items-center gap-1.5 h-10 px-4 rounded-full lg-pill text-[13px] font-medium text-[#1D1D1F] active:scale-[0.97] transition-transform cursor-pointer touch-manipulation"
+            >
+              <FileCode2 className="w-4 h-4 text-[#0071E3]" />
+              {modifiedFiles.length} 个文件改动
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Centered Liquid Glass Scroll-to-bottom Pill */}
+      {showScrollBottom && (
+        <button
+          type="button"
+          onClick={() => scrollToBottom(true)}
+          aria-label="回到最新消息"
+          className="fixed left-1/2 -translate-x-1/2 bottom-[136px] z-20 h-9 px-4 rounded-full lg-pill inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[#1D1D1F] active:scale-[0.96] transition-transform cursor-pointer touch-manipulation"
+          style={{ marginBottom: "env(safe-area-inset-bottom)" }}
+        >
+          <ArrowDown className="w-3.5 h-3.5 text-[#0071E3]" />
+          最新消息
+        </button>
+      )}
+
+      {/* Detached Floating Apple Liquid Glass Bottom Composer Island */}
+      <footer
+        className={`shrink-0 px-3 pt-1.5 z-20 ${
+          composerFocused ? "pb-2" : "pb-1 safe-bottom"
+        }`}
+      >
+        <div className="lg-dock rounded-[26px] p-2.5">
+          {/* Staged attachments strip */}
+          {attachments.length > 0 && (
+            <div className="flex gap-2 overflow-x-auto pb-2 mb-1.5 border-b border-[#0F172A]/8 no-scrollbar">
+              {attachments.map((att) => (
+                <div
+                  key={att.id}
+                  className="relative shrink-0 flex items-center gap-2 bg-[#F2F5FA] border border-[#0F172A]/6 rounded-2xl p-1.5 pr-7"
+                >
+                  {att.has_thumb ? (
+                    <img
+                      src={withAuthToken(att.thumb_url)}
+                      alt={att.filename}
+                      className="w-10 h-10 rounded-xl object-cover"
+                    />
+                  ) : (
+                    <div className="w-10 h-10 rounded-xl bg-white flex items-center justify-center text-[#0071E3]">
+                      <Paperclip className="w-4 h-4" />
+                    </div>
+                  )}
+                  <div className="max-w-[110px]">
+                    <div className="text-[11.5px] font-medium text-[#1D1D1F] truncate">
+                      {att.filename}
+                    </div>
+                    <div className="text-[10.5px] tabular-nums text-[#636366]">
+                      {formatBytes(att.size_bytes)}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setAttachments((prev) => prev.filter((x) => x.id !== att.id))
+                    }
+                    aria-label="删除附件"
+                    className="absolute right-1.5 top-1.5 w-5 h-5 rounded-full bg-white shadow-xs text-[#515154] flex items-center justify-center cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Input Row: when iOS 27 keyboard opens, Send button lifts into Row 1 above the floating ^ v ✓ bar with 0px extra height */}
+          <div className="flex items-end gap-2">
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onPaste={handleTextareaPaste}
+              onFocus={() => {
+                if (blurTimerRef.current) window.clearTimeout(blurTimerRef.current);
+                setComposerFocused(true);
+              }}
+              onBlur={() => {
+                if (blurTimerRef.current) window.clearTimeout(blurTimerRef.current);
+                blurTimerRef.current = window.setTimeout(() => setComposerFocused(false), 180);
+              }}
+              placeholder="发消息给 Mac 桌面端…"
+              className="flex-1 min-w-0 px-2 py-1 text-[16px] leading-snug text-[#1D1D1F] placeholder:text-[#636366] bg-transparent focus:outline-none resize-none max-h-[132px]"
+            />
+            {composerFocused && (
+              <button
+                type="button"
+                disabled={sending || uploading || (!draft.trim() && attachments.length === 0)}
+                onPointerDown={(e) => e.preventDefault()}
+                onClick={handleSend}
+                aria-label="发送给桌面端"
+                className="shrink-0 w-11 h-11 rounded-full bg-[#0071E3] disabled:bg-[#D1D5DB] disabled:shadow-none shadow-[0_6px_16px_rgba(0,113,227,0.32)] text-white flex items-center justify-center active:scale-[0.93] transition-[transform,background-color] duration-150 cursor-pointer touch-manipulation"
+              >
+                <ArrowUp className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+
+          {/* Bottom Controls Row: fades into a clean cradle for iOS 27's floating ^ v ✓ bar while typing (0px height growth) */}
+          <div
+            aria-hidden={composerFocused}
+            className={`mt-1.5 flex items-center justify-between gap-2 transition-opacity duration-150 ${
+              composerFocused ? "opacity-0 pointer-events-none select-none" : "opacity-100"
+            }`}
+          >
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                tabIndex={composerFocused ? -1 : 0}
+                disabled={uploading}
+                onClick={() => photoInputRef.current?.click()}
+                aria-label="从相册选择图片"
+                className="inline-flex items-center gap-1.5 h-11 px-3 rounded-full bg-[#F2F5FA] hover:bg-[#E8F2FD] text-[13px] font-medium text-[#1D1D1F] active:scale-[0.96] transition-transform cursor-pointer touch-manipulation"
+              >
+                <ImagePlus className="w-4 h-4 text-[#0071E3]" />
+                {uploading ? "上传中" : "相册"}
+              </button>
+              <button
+                type="button"
+                tabIndex={composerFocused ? -1 : 0}
+                disabled={uploading}
+                onClick={() => fileInputRef.current?.click()}
+                aria-label="选择本地文件"
+                className="inline-flex items-center gap-1.5 h-11 px-3 rounded-full bg-[#F2F5FA] hover:bg-[#E8F2FD] text-[13px] font-medium text-[#1D1D1F] active:scale-[0.96] transition-transform cursor-pointer touch-manipulation"
+              >
+                <Paperclip className="w-4 h-4 text-[#515154]" />
+                文件
+              </button>
+              <input
+                ref={photoInputRef}
+                type="file"
+                multiple
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => handleFileSelect(e.target.files)}
+              />
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.md,.csv,.json,.yaml,.yml,.xml,.html,.py,.js,.ts,.tsx,.zip,.tar,.gz,.mp3,.wav,.m4a,.mp4,.mov"
+                className="hidden"
+                onChange={(e) => handleFileSelect(e.target.files)}
+              />
+            </div>
+
+            <div className="flex items-center gap-2">
+              {/* Context Pill */}
+              <button
+                type="button"
+                tabIndex={composerFocused ? -1 : 0}
+                onClick={() => setContextOpen((v) => !v)}
+                className={`inline-flex items-center gap-1.5 h-11 px-3.5 rounded-full text-[13px] font-semibold tabular-nums transition-colors cursor-pointer touch-manipulation ${
+                  contextOpen
+                    ? "bg-[#1D1D1F] text-white"
+                    : usedPct >= 80
+                    ? "bg-[#FDECEB] text-[#C42520]"
+                    : "bg-[#F2F5FA] text-[#1D1D1F]"
+                }`}
+              >
+                <span className="text-[11.5px] font-normal opacity-80">上下文</span>
+                {usedPct}%
+              </button>
+
+              {/* Apple Electric Blue Circular Send CTA (idle state) */}
+              <button
+                type="button"
+                tabIndex={composerFocused ? -1 : 0}
+                disabled={sending || uploading || (!draft.trim() && attachments.length === 0)}
+                onClick={handleSend}
+                aria-label="发送给桌面端"
+                className="w-11 h-11 rounded-full bg-[#0071E3] disabled:bg-[#D1D5DB] disabled:shadow-none shadow-[0_6px_16px_rgba(0,113,227,0.32)] text-white flex items-center justify-center active:scale-[0.93] transition-[transform,background-color] duration-150 cursor-pointer touch-manipulation"
+              >
+                <ArrowUp className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </footer>
+
+      {/* Context Popover */}
+      <ContextPopover
+        open={contextOpen}
+        onClose={() => setContextOpen(false)}
+        context={context}
+        onCompact={handleCompact}
+      />
+
+      {/* Modified Files & Git Diff Sheet */}
+      <FilesSheet
+        open={filesOpen}
+        onClose={() => setFilesOpen(false)}
+        conversationId={conversation.id}
+        initialFiles={modifiedFiles}
+      />
+
+      {/* Fullscreen Image Lightbox */}
+      {lightboxUrl && (
+        <div
+          onClick={() => setLightboxUrl("")}
+          className="fixed inset-0 z-50 bg-black/90 flex items-center justify-center p-4 safe-top safe-bottom"
+        >
+          <button
+            type="button"
+            onClick={() => setLightboxUrl("")}
+            aria-label="关闭大图预览"
+            className="fixed top-4 right-4 w-11 h-11 rounded-full bg-white/18 backdrop-blur-md border border-white/25 text-white flex items-center justify-center cursor-pointer touch-manipulation safe-top"
+          >
+            <X className="w-5 h-5" />
+          </button>
+          <img
+            src={lightboxUrl}
+            alt="原图预览"
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-full max-h-full object-contain rounded-xl"
+          />
+        </div>
+      )}
+    </div>
+  );
+}

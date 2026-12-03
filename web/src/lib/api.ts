@@ -1,0 +1,584 @@
+/**
+ * Typed HTTP + SSE client for Antigravity Mobile Bridge with smart image compression
+ * for fast 5G uploads from iPhone WeChat / WeCom / Photos.
+ */
+
+import type {
+  AgentNotification,
+  ConversationItem,
+  FilesDiffPayload,
+  ModelItem,
+  PendingApprovalItem,
+  ProjectConversationGroup,
+  ProjectItem,
+  StepsPayload,
+  SystemStatus,
+  UploadedAttachment,
+} from "../types";
+
+const TOKEN_STORAGE_KEY = "agy_mobile_device_token_v1";
+const DEVICE_NAME_KEY = "agy_mobile_device_name_v1";
+
+export function getStoredToken(): string {
+  try {
+    return localStorage.getItem(TOKEN_STORAGE_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setStoredToken(token: string, deviceName?: string): void {
+  try {
+    localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    if (deviceName) localStorage.setItem(DEVICE_NAME_KEY, deviceName);
+  } catch {
+    // ignore
+  }
+}
+
+export function clearStoredToken(): void {
+  try {
+    localStorage.removeItem(TOKEN_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function getStoredDeviceName(): string {
+  try {
+    return localStorage.getItem(DEVICE_NAME_KEY) || "iPhone";
+  } catch {
+    return "iPhone";
+  }
+}
+
+export function detectConnectionKind(): {
+  kind: "lan" | "remote";
+  label: string;
+  shortLabel: string;
+} {
+  const host = window.location.hostname.toLowerCase();
+  const isLan =
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host.endsWith(".local") ||
+    /^192\.168\./.test(host) ||
+    /^10\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host);
+  return isLan
+    ? { kind: "lan", label: "局域网", shortLabel: "局域网" }
+    : { kind: "remote", label: "在线", shortLabel: "在线" };
+}
+
+export type ConnectionState = "connected" | "reconnecting";
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const token = getStoredToken();
+  const headers = new Headers(init.headers || {});
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  if (!(init.body instanceof FormData) && !headers.has("Content-Type") && init.body) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  let resp: Response;
+  try {
+    resp = await fetch(path, {
+      ...init,
+      headers,
+      cache: "no-store",
+    });
+  } catch (netErr: unknown) {
+    // Seamless Wi-Fi <-> 5G handoff retry: silently retry once after 650ms on transient network drop
+    if (netErr instanceof TypeError) {
+      await new Promise((r) => window.setTimeout(r, 650));
+      try {
+        resp = await fetch(path, {
+          ...init,
+          headers,
+          cache: "no-store",
+        });
+      } catch {
+        throw new ApiError(0, "网络切换中，连接暂时中断，请稍候再试");
+      }
+    } else {
+      throw netErr;
+    }
+  }
+
+  if (resp.status === 401) {
+    clearStoredToken();
+    throw new ApiError(401, "设备凭证已失效，请重新配对");
+  }
+
+  if (!resp.ok) {
+    let detail = `请求失败 (${resp.status})`;
+    try {
+      const data = await resp.json();
+      if (data?.detail) detail = String(data.detail);
+    } catch {
+      // ignore
+    }
+    throw new ApiError(resp.status, detail);
+  }
+  return (await resp.json()) as T;
+}
+
+/**
+ * Compress huge camera / WeChat photos (>1.4MB) to max 1920px JPEG (q=0.86)
+ * so 5G uploads finish in ~1s while keeping screenshot text crisp for OCR.
+ */
+async function maybeCompressImage(file: File): Promise<File> {
+  if (!file.type.startsWith("image/") || file.type === "image/gif" || file.size <= 1.4 * 1024 * 1024) {
+    return file;
+  }
+  try {
+    const bitmap = await createImageBitmap(file);
+    const maxDim = 1920;
+    const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
+    const w = Math.max(1, Math.round(bitmap.width * scale));
+    const h = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return file;
+    ctx.drawImage(bitmap, 0, 0, w, h);
+    bitmap.close();
+
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, "image/jpeg", 0.86)
+    );
+    if (!blob || blob.size >= file.size) return file;
+    const newName = file.name.replace(/\.[^.]+$/, "") + ".jpg";
+    return new File([blob], newName, { type: "image/jpeg", lastModified: Date.now() });
+  } catch {
+    return file;
+  }
+}
+
+export function withAuthToken(url: string): string {
+  const token = getStoredToken();
+  if (!url || !token) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}token=${encodeURIComponent(token)}`;
+}
+
+export const api = {
+  async pair(payload: { pin?: string; qr_secret?: string; device_name: string }) {
+    const resp = await fetch("/api/auth/pair", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) {
+      let detail = "配对失败";
+      try {
+        const j = await resp.json();
+        if (j?.detail) detail = String(j.detail);
+      } catch {
+        // ignore
+      }
+      throw new ApiError(resp.status, detail);
+    }
+    const data = (await resp.json()) as {
+      device_id: string;
+      name: string;
+      token: string;
+      created_at: number;
+    };
+    setStoredToken(data.token, data.name);
+    return data;
+  },
+
+  me: () => apiFetch<{ device: { device_id: string; name: string } }>("/api/auth/me"),
+
+  systemStatus: () => apiFetch<SystemStatus>("/api/system/status"),
+
+  listProjects: () => apiFetch<{ projects: ProjectItem[] }>("/api/projects"),
+
+  listProjectsGrouped: (params?: { per_project?: number; q?: string; refresh?: boolean }) => {
+    const sp = new URLSearchParams();
+    sp.set("per_project", String(params?.per_project ?? 3));
+    if (params?.q) sp.set("q", params.q);
+    if (params?.refresh) sp.set("refresh", "true");
+    return apiFetch<{ groups: ProjectConversationGroup[]; project_count: number }>(
+      `/api/projects/grouped?${sp.toString()}`
+    );
+  },
+
+  listModels: () => apiFetch<{ models: ModelItem[] }>("/api/models"),
+
+  listConversations: (params?: {
+    project_id?: string;
+    q?: string;
+    refresh?: boolean;
+    limit?: number;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params?.project_id) sp.set("project_id", params.project_id);
+    if (params?.q) sp.set("q", params.q);
+    if (params?.refresh) sp.set("refresh", "true");
+    sp.set("limit", String(params?.limit ?? 80));
+    return apiFetch<{ conversations: ConversationItem[]; count: number }>(
+      `/api/conversations?${sp.toString()}`
+    );
+  },
+
+  getConversation: (id: string) =>
+    apiFetch<{ conversation: ConversationItem }>(`/api/conversations/${encodeURIComponent(id)}`),
+
+  updateConversation: (
+    conversationId: string,
+    patch: { title?: string; pinned?: boolean; starred?: boolean; archived?: boolean }
+  ) =>
+    apiFetch<{ conversation: ConversationItem }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      }
+    ),
+
+  getSteps: (id: string, afterStep = -1, includeFull = false) =>
+    apiFetch<StepsPayload>(
+      `/api/conversations/${encodeURIComponent(id)}/steps?after_step=${afterStep}&limit=250&include_full=${includeFull}`
+    ),
+
+  createConversation: (payload: {
+    project_id?: string;
+    title?: string;
+    model?: string;
+    prompt: string;
+    attachment_ids?: string[];
+  }) =>
+    apiFetch<{ conversation: ConversationItem }>("/api/conversations", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  sendMessage: (
+    conversationId: string,
+    payload: { content: string; attachment_ids?: string[] }
+  ) =>
+    apiFetch<{ ok: boolean; conversation_id: string }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/messages`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  compactConversation: (conversationId: string) =>
+    apiFetch<{ ok: boolean }>(`/api/conversations/${encodeURIComponent(conversationId)}/compact`, {
+      method: "POST",
+    }),
+
+  getFilesDiff: (conversationId: string) =>
+    apiFetch<FilesDiffPayload>(`/api/conversations/${encodeURIComponent(conversationId)}/files`),
+
+  async uploadFiles(
+    rawFiles: File[],
+    opts: { project_id?: string; conversation_id?: string } = {}
+  ): Promise<UploadedAttachment[]> {
+    const fd = new FormData();
+    if (opts.project_id) fd.append("project_id", opts.project_id);
+    if (opts.conversation_id) fd.append("conversation_id", opts.conversation_id);
+    for (const raw of rawFiles) {
+      const prepared = await maybeCompressImage(raw);
+      fd.append("files", prepared, prepared.name);
+    }
+    const res = await apiFetch<{ attachments: UploadedAttachment[] }>("/api/attachments/upload", {
+      method: "POST",
+      body: fd,
+    });
+    return res.attachments;
+  },
+
+  openStepsStream(
+    conversationId: string,
+    getAfterStep: () => number,
+    onUpdate: (payload: StepsPayload) => void,
+    opts?: {
+      onStateChange?: (state: ConnectionState) => void;
+      onReconnected?: () => void;
+    }
+  ): () => void {
+    let closed = false;
+    let es: EventSource | null = null;
+    let reconnectTimer: number | null = null;
+    let lastBeat = Date.now();
+    let hasConnectedOnce = false;
+
+    const connect = () => {
+      if (closed) return;
+      if (es) {
+        es.close();
+        es = null;
+      }
+      const afterStep = getAfterStep();
+      const url = withAuthToken(
+        `/api/conversations/${encodeURIComponent(conversationId)}/stream?after_step=${afterStep}`
+      );
+      const nextEs = new EventSource(url);
+      es = nextEs;
+      lastBeat = Date.now();
+
+      const markAlive = () => {
+        lastBeat = Date.now();
+        opts?.onStateChange?.("connected");
+      };
+
+      nextEs.onopen = () => {
+        if (closed) return;
+        markAlive();
+        if (hasConnectedOnce) {
+          opts?.onReconnected?.();
+        }
+        hasConnectedOnce = true;
+      };
+
+      nextEs.addEventListener("ping", () => {
+        if (!closed) markAlive();
+      });
+
+      nextEs.addEventListener("update", (ev) => {
+        if (closed) return;
+        markAlive();
+        try {
+          const parsed = JSON.parse((ev as MessageEvent).data) as StepsPayload;
+          onUpdate(parsed);
+        } catch {
+          // ignore malformed chunk
+        }
+      });
+
+      nextEs.onerror = () => {
+        if (closed) return;
+        opts?.onStateChange?.("reconnecting");
+        nextEs.close();
+        if (es === nextEs) es = null;
+        if (reconnectTimer) window.clearTimeout(reconnectTimer);
+        reconnectTimer = window.setTimeout(() => {
+          if (!closed && document.visibilityState === "visible") {
+            connect();
+          }
+        }, 1200);
+      };
+    };
+
+    connect();
+
+    // Heartbeat watchdog: detect silent half-open TCP stalls when iPhone switches Wi-Fi <-> 5G
+    const watchdog = window.setInterval(() => {
+      if (closed || document.visibilityState !== "visible") return;
+      if (Date.now() - lastBeat > 19_000) {
+        opts?.onStateChange?.("reconnecting");
+        connect();
+      }
+    }, 4000);
+
+    const netInfo = (
+      navigator as Navigator & {
+        connection?: EventTarget;
+      }
+    ).connection;
+    const onNetChange = () => {
+      if (closed || document.visibilityState !== "visible") return;
+      opts?.onStateChange?.("reconnecting");
+      connect();
+    };
+    netInfo?.addEventListener?.("change", onNetChange);
+
+    return () => {
+      closed = true;
+      window.clearInterval(watchdog);
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      netInfo?.removeEventListener?.("change", onNetChange);
+      if (es) es.close();
+    };
+  },
+
+  getPendingEvents: () =>
+    apiFetch<{
+      notifications: AgentNotification[];
+      unread_count: number;
+      approvals: PendingApprovalItem[];
+      online_clients: number;
+    }>("/api/events/pending"),
+
+  decideApproval: (approvalId: string, decision: "allow" | "deny", reason?: string) =>
+    apiFetch<{ ok: boolean }>(`/api/approvals/${encodeURIComponent(approvalId)}/decide`, {
+      method: "POST",
+      body: JSON.stringify({ decision, reason }),
+    }),
+
+  markNotificationRead: (notificationId: string) =>
+    apiFetch<{ ok: boolean }>(`/api/notifications/${encodeURIComponent(notificationId)}/read`, {
+      method: "POST",
+    }),
+
+  markConversationNotificationsRead: (conversationId: string) =>
+    apiFetch<{ ok: boolean; marked: number }>(
+      `/api/notifications/read-conversation/${encodeURIComponent(conversationId)}`,
+      {
+        method: "POST",
+      }
+    ),
+
+  clearNotifications: () =>
+    apiFetch<{ ok: boolean }>("/api/notifications/clear", { method: "POST" }),
+
+  openGlobalEventsStream(handlers: {
+    onInit?: (data: {
+      notifications: AgentNotification[];
+      approvals: PendingApprovalItem[];
+    }) => void;
+    onNotification?: (item: AgentNotification) => void;
+    onNotificationsRead?: (data: { ids: string[]; conversation_id: string }) => void;
+    onApprovalRequest?: (item: PendingApprovalItem) => void;
+    onApprovalResolved?: (data: { id: string; decision: string }) => void;
+    onCleared?: () => void;
+    onStateChange?: (state: ConnectionState) => void;
+    onReconnected?: () => void;
+  }): () => void {
+    let closed = false;
+    let es: EventSource | null = null;
+    let reconnectTimer: number | null = null;
+    let lastBeat = Date.now();
+    let hasConnectedOnce = false;
+
+    const connect = () => {
+      if (closed) return;
+      if (es) {
+        es.close();
+        es = null;
+      }
+      const url = withAuthToken("/api/events/stream");
+      const nextEs = new EventSource(url);
+      es = nextEs;
+      lastBeat = Date.now();
+
+      const markAlive = () => {
+        lastBeat = Date.now();
+        handlers.onStateChange?.("connected");
+      };
+
+      nextEs.onopen = () => {
+        if (closed) return;
+        markAlive();
+        if (hasConnectedOnce) {
+          handlers.onReconnected?.();
+        }
+        hasConnectedOnce = true;
+      };
+
+      nextEs.addEventListener("ping", () => {
+        if (!closed) markAlive();
+      });
+
+      nextEs.addEventListener("init", (ev) => {
+        if (closed) return;
+        markAlive();
+        try {
+          handlers.onInit?.(JSON.parse((ev as MessageEvent).data));
+        } catch {
+          // ignore
+        }
+      });
+      nextEs.addEventListener("notification", (ev) => {
+        if (closed) return;
+        markAlive();
+        try {
+          handlers.onNotification?.(JSON.parse((ev as MessageEvent).data));
+        } catch {
+          // ignore
+        }
+      });
+      nextEs.addEventListener("notifications_read", (ev) => {
+        if (closed) return;
+        markAlive();
+        try {
+          handlers.onNotificationsRead?.(JSON.parse((ev as MessageEvent).data));
+        } catch {
+          // ignore
+        }
+      });
+      nextEs.addEventListener("approval_request", (ev) => {
+        if (closed) return;
+        markAlive();
+        try {
+          handlers.onApprovalRequest?.(JSON.parse((ev as MessageEvent).data));
+        } catch {
+          // ignore
+        }
+      });
+      nextEs.addEventListener("approval_resolved", (ev) => {
+        if (closed) return;
+        markAlive();
+        try {
+          handlers.onApprovalResolved?.(JSON.parse((ev as MessageEvent).data));
+        } catch {
+          // ignore
+        }
+      });
+      nextEs.addEventListener("notifications_cleared", () => {
+        if (closed) return;
+        markAlive();
+        handlers.onCleared?.();
+      });
+
+      nextEs.onerror = () => {
+        if (closed) return;
+        handlers.onStateChange?.("reconnecting");
+        nextEs.close();
+        if (es === nextEs) es = null;
+        if (reconnectTimer) window.clearTimeout(reconnectTimer);
+        reconnectTimer = window.setTimeout(() => {
+          if (!closed && document.visibilityState === "visible") {
+            connect();
+          }
+        }, 1200);
+      };
+    };
+
+    connect();
+
+    const watchdog = window.setInterval(() => {
+      if (closed || document.visibilityState !== "visible") return;
+      if (Date.now() - lastBeat > 19_000) {
+        handlers.onStateChange?.("reconnecting");
+        connect();
+      }
+    }, 4000);
+
+    const netInfo = (
+      navigator as Navigator & {
+        connection?: EventTarget;
+      }
+    ).connection;
+    const onNetChange = () => {
+      if (closed || document.visibilityState !== "visible") return;
+      handlers.onStateChange?.("reconnecting");
+      connect();
+    };
+    netInfo?.addEventListener?.("change", onNetChange);
+
+    return () => {
+      closed = true;
+      window.clearInterval(watchdog);
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      netInfo?.removeEventListener?.("change", onNetChange);
+      if (es) es.close();
+    };
+  },
+};

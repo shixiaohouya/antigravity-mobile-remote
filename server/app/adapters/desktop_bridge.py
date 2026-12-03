@@ -1,0 +1,293 @@
+"""Official Antigravity Desktop bridge via ConversationService HTTP+JSON and agentapi."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+
+import httpx
+
+from app.config import Settings, clean_local_env
+
+
+class DesktopBridgeError(RuntimeError):
+    """Raised when an Antigravity Desktop bridge operation fails."""
+
+
+class DesktopBridge:
+    """Controls the live Antigravity Desktop App via documented official interfaces.
+
+    - Reads/creates/updates conversations via Connect HTTP+JSON ConversationService
+      with `trust_env=False` (completely immune to macOS proxy / TUN hijacking).
+    - Sends follow-up messages to existing desktop conversations via official `agentapi`.
+    - Lists available models via official `agy models` (cached).
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._models_cache: list[dict[str, str]] = []
+        self._models_cache_ts: float = 0.0
+
+    def _ls_headers_and_base(self) -> tuple[str, dict[str, str]]:
+        addr, csrf = self.settings.get_ls_credentials()
+        if not addr or not csrf:
+            raise DesktopBridgeError(
+                "未检测到运行中的 Antigravity 桌面端连接凭证（ANTIGRAVITY_LS_ADDRESS / CSRF）。"
+                "请通过 Antigravity Sidecar 或注入环境变量启动网关。"
+            )
+        base_url = f"http://{addr}"
+        headers = {
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": csrf,
+        }
+        return base_url, headers
+
+    async def _call_conversation_service(
+        self, method: str, payload: dict[str, Any], timeout: float = 15.0
+    ) -> dict[str, Any]:
+        base_url, headers = self._ls_headers_and_base()
+        url = f"{base_url}/product.v1.ConversationService/{method}"
+        # trust_env=False guarantees local loopback requests bypass HTTP_PROXY / TUN
+        async with httpx.AsyncClient(trust_env=False, timeout=timeout) as client:
+            try:
+                resp = await client.post(url, headers=headers, json=payload)
+            except httpx.HTTPError as exc:
+                raise DesktopBridgeError(f"无法连接 Antigravity 桌面端 ({url}): {exc}") from exc
+
+        if resp.status_code != 200:
+            raise DesktopBridgeError(
+                f"ConversationService/{method} 返回 HTTP {resp.status_code}: {resp.text[:300]}"
+            )
+        try:
+            return resp.json()
+        except Exception as exc:
+            raise DesktopBridgeError(f"ConversationService/{method} JSON 解析失败: {exc}") from exc
+
+    async def check_ls_status(self) -> dict[str, Any]:
+        addr, csrf = self.settings.get_ls_credentials()
+        agentapi_exists = Path(self.settings.agentapi_bin).exists() or bool(
+            os.access(self.settings.agentapi_bin, os.X_OK)
+        )
+        status: dict[str, Any] = {
+            "ls_configured": bool(addr and csrf),
+            "ls_address": addr or "",
+            "ls_reachable": False,
+            "agentapi_bin": self.settings.agentapi_bin,
+            "agentapi_available": agentapi_exists,
+            "error": "",
+        }
+        if not addr or not csrf:
+            return status
+        try:
+            await self._call_conversation_service("ListConversations", {"pageSize": 1}, timeout=4.0)
+            status["ls_reachable"] = True
+        except Exception as exc:
+            status["error"] = str(exc)
+        return status
+
+    async def list_conversations_live(
+        self, *, page_size: int = 100, max_pages: int = 5, include_archived: bool = False
+    ) -> list[dict[str, Any]]:
+        all_items: list[dict[str, Any]] = []
+        page_token = ""
+        for _ in range(max_pages):
+            body: dict[str, Any] = {
+                "pageSize": min(max(page_size, 1), 100),
+                "includeArchived": include_archived,
+            }
+            if page_token:
+                body["pageToken"] = page_token
+            data = await self._call_conversation_service("ListConversations", body)
+            items = data.get("conversations") or []
+            if isinstance(items, list):
+                all_items.extend(items)
+            page_token = str(data.get("nextPageToken") or "")
+            if not page_token or not items:
+                break
+        return all_items
+
+    async def get_conversation_live(self, conversation_id: str) -> dict[str, Any]:
+        return await self._call_conversation_service(
+            "GetConversation", {"conversationId": conversation_id}
+        )
+
+    async def create_conversation(
+        self,
+        *,
+        prompt_text: str,
+        project_id: Optional[str] = None,
+        title: Optional[str] = None,
+        model: Optional[str] = None,
+        tags: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """Create a new desktop conversation and immediately submit initial prompt."""
+        body: dict[str, Any] = {}
+        if project_id:
+            body["projectId"] = project_id
+        if title:
+            body["title"] = title
+        if model:
+            body["model"] = model
+        if tags:
+            body["tags"] = tags
+        if prompt_text.strip():
+            body["prompt"] = [{"text": prompt_text}]
+
+        res = await self._call_conversation_service("CreateConversation", body, timeout=20.0)
+        return res.get("conversation") or res
+
+    async def update_conversation(
+        self, conversation_id: str, annotations: dict[str, Any]
+    ) -> dict[str, Any]:
+        return await self._call_conversation_service(
+            "UpdateConversation",
+            {"conversationId": conversation_id, "annotations": annotations},
+        )
+
+    async def send_message(
+        self,
+        conversation_id: str,
+        prompt_text: str,
+        *,
+        title: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Send a message to an existing desktop conversation via official `agentapi send-message`."""
+        if not prompt_text.strip():
+            raise DesktopBridgeError("发送内容不能为空")
+
+        addr, csrf = self.settings.get_ls_credentials()
+        extra_env: dict[str, str] = {}
+        if addr:
+            extra_env["ANTIGRAVITY_LS_ADDRESS"] = addr
+        if csrf:
+            extra_env["ANTIGRAVITY_CSRF_TOKEN"] = csrf
+
+        cmd = [self.settings.agentapi_bin, "send-message"]
+        cmd.append(f"--title={title or 'MobileBridge'}")
+        now_hhmm = datetime.now().strftime("%H:%M")
+        quote_hint = (
+            "\n\n[桌面端回显规范：1) 若本轮需调用多步工具，先用 update_focus 标注 `📱 手机：<简短动作>` 方便电脑端实时看见进度；"
+            f"2) 最终回复最顶部必须使用 Google Material 轻雾蓝胶囊徽章（C3）完整回显用户刚发来的手机原话（手机端会自动隐藏此块，绝不重复），固定格式为：\n"
+            f"$\\colorbox{{#E8F0FE}}{{\\color{{#1967D2}}\\;\\text{{📱 手机指令 · {now_hhmm}}}\\;}}$\n\n"
+            "> **<用户手机发来的完整原话（若多行则每行前加 `>`，各自加粗或正文直出均可）>**\n"
+            "> 附件：[文件名](file:///本地绝对路径)（仅当本次带有附件时附上此行）\n"
+            "然后空一行正常作答]"
+        )
+        body = prompt_text.strip()
+        if not body.startswith("[来自手机端]"):
+            body = f"[来自手机端]\n{body}"
+        if "[桌面端回显规范：" not in body and not body.endswith("/compact"):
+            body = f"{body}{quote_hint}"
+        cmd.extend([conversation_id, body])
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=clean_local_env(extra_env),
+        )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=20.0)
+        except asyncio.TimeoutError:
+            proc.kill()
+            raise DesktopBridgeError("调用 agentapi send-message 超时（20s）")
+
+        stdout_s = stdout_b.decode("utf-8", errors="replace").strip()
+        stderr_s = stderr_b.decode("utf-8", errors="replace").strip()
+        if proc.returncode != 0:
+            raise DesktopBridgeError(
+                f"agentapi send-message 失败 (code={proc.returncode}): {stderr_s or stdout_s}"
+            )
+        return {
+            "ok": True,
+            "conversation_id": conversation_id,
+            "stdout": stdout_s,
+            "stderr": stderr_s,
+        }
+
+    async def list_models(self, force_refresh: bool = False) -> list[dict[str, str]]:
+        """List available Antigravity models via `agy models` (cached for 30 minutes)."""
+        now = time.time()
+        if not force_refresh and self._models_cache and (now - self._models_cache_ts) < 1800:
+            return list(self._models_cache)
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self.settings.agy_bin,
+                "models",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=clean_local_env(),
+            )
+        except OSError:
+            return list(self._models_cache)
+
+        try:
+            stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=20.0)
+        except asyncio.TimeoutError:
+            proc.kill()
+            return list(self._models_cache)
+
+        raw = stdout_b.decode("utf-8", errors="replace")
+        ansi_re = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+        # When stdout is a TTY, `agy models` pads with >=2 spaces; when piped, it uses a single `\t`.
+        models: list[dict[str, str]] = []
+        line_re = re.compile(r"^([a-z0-9][a-z0-9\-_.]+)(?:\t+|\s{2,})(.+)$")
+        for line in raw.splitlines():
+            clean_line = ansi_re.sub("", line.split("\r")[-1]).strip()
+            m = line_re.match(clean_line)
+            if m:
+                models.append({"id": m.group(1).strip(), "label": m.group(2).strip()})
+
+        if models:
+            self._models_cache = models
+            self._models_cache_ts = now
+        return list(self._models_cache)
+
+    async def get_git_diff_summary(self, folder_path: str) -> dict[str, Any]:
+        """Collect lightweight git status + unified diff summary when folder is a Git repo."""
+        folder = Path(folder_path)
+        if not folder_path or not folder.exists() or not (folder / ".git").exists():
+            return {"is_git": False, "status": [], "diff": ""}
+
+        async def _run_git(*args: str) -> str:
+            proc = await asyncio.create_subprocess_exec(
+                "git",
+                "-C",
+                str(folder),
+                *args,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=clean_local_env(),
+            )
+            try:
+                out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+                return out_b.decode("utf-8", errors="replace") if proc.returncode == 0 else ""
+            except asyncio.TimeoutError:
+                proc.kill()
+                return ""
+
+        status_raw = await _run_git("status", "--porcelain")
+        diff_raw = await _run_git("diff", "--stat", "--patch", "-U2")
+        status_items = []
+        for line in status_raw.splitlines():
+            if len(line) >= 4:
+                status_items.append({"code": line[:2].strip(), "file": line[3:].strip()})
+
+        # Cap diff payload to keep 5G responses fast
+        max_diff = 32_000
+        truncated = len(diff_raw) > max_diff
+        return {
+            "is_git": True,
+            "folder": str(folder),
+            "status": status_items,
+            "diff": diff_raw[:max_diff],
+            "diff_truncated": truncated,
+        }

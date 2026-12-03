@@ -1,0 +1,871 @@
+import { useMemo, useState, type ReactNode } from "react";
+import { AnimatePresence, motion, useDragControls } from "framer-motion";
+import {
+  Archive,
+  ChevronDown,
+  Clock,
+  FileCode2,
+  FolderOpen,
+  Layers,
+  LogOut,
+  MoreHorizontal,
+  Pencil,
+  Pin,
+  Plus,
+  RefreshCw,
+  RotateCw,
+  Search,
+  Server,
+  Star,
+  X,
+} from "lucide-react";
+import type {
+  ConversationItem,
+  ProjectConversationGroup,
+  ProjectItem,
+  SystemStatus,
+} from "../types";
+import { api, detectConnectionKind, type ConnectionState } from "../lib/api";
+import { formatRelativeTime } from "../lib/format";
+
+interface HomeViewProps {
+  conversations: ConversationItem[];
+  projectGroups: ProjectConversationGroup[];
+  projects: ProjectItem[];
+  viewMode: "projects" | "recent";
+  onChangeViewMode: (mode: "projects" | "recent") => void;
+  onOpenConversation: (conversation: ConversationItem) => void;
+  onOpenNewChat: (presetProjectId?: string) => void;
+  onRefresh: () => Promise<void>;
+  onHardReload: () => Promise<void>;
+  updateAvailable: boolean;
+  syncing: boolean;
+  connectionState: ConnectionState;
+  systemStatus: SystemStatus | null;
+  notificationBell?: ReactNode;
+  onUpdateConversation: (
+    conversationId: string,
+    patch: { title?: string; pinned?: boolean; starred?: boolean; archived?: boolean }
+  ) => Promise<void>;
+  onLogout: () => void;
+}
+
+export function HomeView({
+  conversations,
+  projectGroups,
+  projects,
+  viewMode,
+  onChangeViewMode,
+  onOpenConversation,
+  onOpenNewChat,
+  onRefresh,
+  onHardReload,
+  updateAvailable,
+  syncing,
+  connectionState,
+  systemStatus,
+  notificationBell,
+  onUpdateConversation,
+  onLogout,
+}: HomeViewProps) {
+  const [searchText, setSearchText] = useState("");
+  const [infoOpen, setInfoOpen] = useState(false);
+  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
+  const [expandedAllByProject, setExpandedAllByProject] = useState<
+    Record<string, ConversationItem[]>
+  >({});
+  const [loadingMoreKey, setLoadingMoreKey] = useState<string>("");
+  const [actionConv, setActionConv] = useState<ConversationItem | null>(null);
+  const [renamingInSheet, setRenamingInSheet] = useState(false);
+  const [renameValue, setRenameValue] = useState("");
+  const [confirmArchive, setConfirmArchive] = useState(false);
+  const [busyAction, setBusyAction] = useState(false);
+  const actionDragControls = useDragControls();
+  const conn = detectConnectionKind();
+
+  // Deduplicated pinned & starred priority conversations shown right at the top of HomeView
+  const priorityConversations = useMemo(() => {
+    const byId = new Map<string, ConversationItem>();
+    for (const c of conversations) {
+      if (!c.archived && (c.pinned || c.starred)) byId.set(c.id, c);
+    }
+    for (const g of projectGroups) {
+      for (const c of g.conversations) {
+        if (!c.archived && (c.pinned || c.starred)) byId.set(c.id, c);
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      if (a.starred !== b.starred) return a.starred ? -1 : 1;
+      return (b.updated_at || "").localeCompare(a.updated_at || "");
+    });
+  }, [conversations, projectGroups]);
+
+  function openActionMenu(conv: ConversationItem, e: React.MouseEvent) {
+    e.stopPropagation();
+    setActionConv(conv);
+    setRenamingInSheet(false);
+    setRenameValue(conv.title);
+    setConfirmArchive(false);
+  }
+
+  async function runAction(patch: {
+    title?: string;
+    pinned?: boolean;
+    starred?: boolean;
+    archived?: boolean;
+  }) {
+    if (!actionConv) return;
+    setBusyAction(true);
+    try {
+      await onUpdateConversation(actionConv.id, patch);
+      setActionConv(null);
+      setRenamingInSheet(false);
+      setConfirmArchive(false);
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  const runningCount = useMemo(() => {
+    if (projectGroups.length > 0) {
+      return projectGroups.reduce((acc, g) => acc + g.running_count, 0);
+    }
+    return conversations.filter((c) => c.run_state === "RUN_STATE_RUNNING").length;
+  }, [projectGroups, conversations]);
+
+  const filteredGroups = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
+    if (!q) return projectGroups;
+    const out: ProjectConversationGroup[] = [];
+    for (const g of projectGroups) {
+      const nameHit = g.project_name.toLowerCase().includes(q);
+      const sourceList = expandedAllByProject[g.project_id || "__ungrouped__"] || g.conversations;
+      const matchedConvs = nameHit
+        ? sourceList
+        : sourceList.filter(
+            (c) =>
+              c.title.toLowerCase().includes(q) ||
+              c.summary.toLowerCase().includes(q)
+          );
+      if (nameHit || matchedConvs.length > 0) {
+        out.push({
+          ...g,
+          conversations: matchedConvs,
+        });
+      }
+    }
+    return out;
+  }, [projectGroups, searchText, expandedAllByProject]);
+
+  const filteredFlat = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
+    if (!q) return conversations;
+    return conversations.filter(
+      (c) =>
+        c.title.toLowerCase().includes(q) ||
+        c.summary.toLowerCase().includes(q) ||
+        c.project_name.toLowerCase().includes(q)
+    );
+  }, [conversations, searchText]);
+
+  async function handleToggleExpandMore(group: ProjectConversationGroup) {
+    const key = group.project_id || "__ungrouped__";
+    if (expandedAllByProject[key]) {
+      setExpandedAllByProject((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      return;
+    }
+    if (!group.project_id) {
+      // Ungrouped bucket: filter from full conversation list
+      const projectIds = new Set(projects.map((p) => p.id));
+      const ungrouped = conversations.filter((c) => !projectIds.has(c.project_id));
+      setExpandedAllByProject((prev) => ({
+        ...prev,
+        [key]: ungrouped.length > 0 ? ungrouped : group.conversations,
+      }));
+      return;
+    }
+    setLoadingMoreKey(key);
+    try {
+      const res = await api.listConversations({ project_id: group.project_id, limit: 60 });
+      setExpandedAllByProject((prev) => ({ ...prev, [key]: res.conversations }));
+    } catch {
+      // keep existing 3 items on transient error
+    } finally {
+      setLoadingMoreKey("");
+    }
+  }
+
+  return (
+    <div className="h-full flex flex-col lg-canvas">
+      {/* Translucent Floating Liquid Glass Top Header */}
+      <header className="shrink-0 bg-gradient-to-b from-[#F2F5FA]/95 via-[#F2F5FA]/80 to-transparent backdrop-blur-md safe-top px-3.5 pb-2.5 z-30">
+        <div className="flex items-center justify-between gap-1.5">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <h1 className="text-[18.5px] font-semibold tracking-tight text-[#1D1D1F] shrink-0">
+              AGY 遥控
+            </h1>
+            <button
+              type="button"
+              onClick={() => setInfoOpen((v) => !v)}
+              className={`inline-flex items-center gap-1 h-8 px-2.5 rounded-full lg-pill text-[11.5px] font-medium whitespace-nowrap shrink-0 active:scale-[0.97] transition-transform cursor-pointer touch-manipulation ${
+                connectionState === "reconnecting" ? "text-[#A85800]" : "text-[#167936]"
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  connectionState === "reconnecting"
+                    ? "bg-[#D9822B] animate-pulse"
+                    : systemStatus?.desktop_bridge.ls_reachable === false
+                    ? "bg-[#E0312B]"
+                    : "bg-[#1F9D45]"
+                }`}
+              />
+              {connectionState === "reconnecting" ? "重连中" : conn.shortLabel}
+              {runningCount > 0 && connectionState !== "reconnecting" && (
+                <span className="text-[11px] tabular-nums text-[#0058B3]">
+                  ·{runningCount}
+                </span>
+              )}
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {notificationBell}
+            <button
+              type="button"
+              onClick={() => onRefresh()}
+              aria-label="刷新桌面会话"
+              className="w-11 h-11 rounded-full lg-pill flex items-center justify-center text-[#515154] active:scale-[0.94] transition-transform cursor-pointer touch-manipulation"
+            >
+              <RefreshCw className={`w-4 h-4 ${syncing ? "animate-spin text-[#0071E3]" : ""}`} />
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenNewChat("")}
+              className="inline-flex items-center gap-1 h-11 px-3.5 rounded-full bg-[#0071E3] text-white text-[13.5px] font-semibold shadow-[0_6px_16px_rgba(0,113,227,0.28)] active:scale-[0.96] transition-transform cursor-pointer touch-manipulation"
+            >
+              <Plus className="w-4 h-4" />
+              新建
+            </button>
+          </div>
+        </div>
+
+        {/* Collapsible Mac connection detail strip */}
+        <div className="collapse-grid" data-open={infoOpen ? "true" : "false"}>
+          <div>
+            <div className="mt-2.5 p-3.5 rounded-[22px] lg-dock text-[12.5px] text-[#515154] space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-[#1D1D1F]">
+                  <Server className="w-3.5 h-3.5 text-[#0071E3]" />
+                  {systemStatus?.hostname || "Mac 桌面端"}
+                </span>
+                <span className="text-[11.5px] font-medium text-[#167936]">
+                  {systemStatus?.desktop_bridge.ls_reachable
+                    ? "桌面端已联通"
+                    : "仅本地日志模式"}
+                </span>
+              </div>
+              {systemStatus?.bonjour_url && (
+                <div className="font-mono text-[11.5px] text-[#636366] truncate">
+                  局域网固定：{systemStatus.bonjour_url}
+                </div>
+              )}
+              {systemStatus?.lan_url && (
+                <div className="font-mono text-[11.5px] text-[#636366] truncate">
+                  当前 Wi-Fi：{systemStatus.lan_url}
+                </div>
+              )}
+              <div className="pt-2 flex items-center justify-between gap-2 border-t border-[#0F172A]/8">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInfoOpen(false);
+                    onHardReload();
+                  }}
+                  className="inline-flex items-center gap-1.5 h-9 px-3 rounded-full bg-[#E8F2FD] text-[12px] font-semibold text-[#0058B3] active:scale-[0.97] cursor-pointer touch-manipulation"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                  更新并重载
+                </button>
+                <button
+                  type="button"
+                  onClick={onLogout}
+                  className="inline-flex items-center gap-1.5 h-9 px-3 rounded-full bg-[#FDECEB] text-[12px] font-semibold text-[#C42520] active:scale-[0.97] cursor-pointer touch-manipulation"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  退出绑定
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* One-tap update banner when a newer PWA bundle is detected */}
+        {updateAvailable && (
+          <button
+            type="button"
+            onClick={() => onHardReload()}
+            className="mt-2 w-full h-10 px-3.5 rounded-full bg-[#0071E3] text-white text-[12.5px] font-semibold shadow-[0_6px_16px_rgba(0,113,227,0.26)] flex items-center justify-center gap-1.5 active:scale-[0.98] cursor-pointer touch-manipulation"
+          >
+            <RotateCw className="w-3.5 h-3.5" />
+            检测到新版本，点此直接更新（无需划掉 App）
+          </button>
+        )}
+
+        {/* Search Input + Liquid Glass Segmented Toggle */}
+        <div className="mt-2.5 flex items-center gap-2">
+          <div className="relative flex-1 min-w-0">
+            <Search className="w-4 h-4 text-[#636366] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="search"
+              value={searchText}
+              onChange={(e) => setSearchText(e.target.value)}
+              placeholder="搜索会话…"
+              className="w-full h-11 pl-9.5 pr-9 rounded-full lg-pill text-[16px] text-[#1D1D1F] placeholder:text-[#636366] focus:outline-none focus:ring-2 focus:ring-[#0071E3]/25 focus:border-[#0071E3]/45"
+            />
+            {searchText && (
+              <button
+                type="button"
+                onClick={() => setSearchText("")}
+                aria-label="清空搜索"
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-[#0F172A]/8 flex items-center justify-center text-[#515154] cursor-pointer touch-manipulation"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          <div
+            role="tablist"
+            aria-label="列表排列方式"
+            className="shrink-0 inline-flex p-1 rounded-full bg-[#0F172A]/6 backdrop-blur-md border border-white/60"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "projects"}
+              onClick={() => onChangeViewMode("projects")}
+              className={`inline-flex items-center gap-1 h-9 px-2.5 rounded-full text-[12.5px] font-medium transition-colors cursor-pointer touch-manipulation ${
+                viewMode === "projects"
+                  ? "bg-white text-[#1D1D1F] shadow-[0_2px_6px_rgba(15,23,42,0.08)]"
+                  : "text-[#515154]"
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" />
+              按项目
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "recent"}
+              onClick={() => onChangeViewMode("recent")}
+              className={`inline-flex items-center gap-1 h-9 px-2.5 rounded-full text-[12.5px] font-medium transition-colors cursor-pointer touch-manipulation ${
+                viewMode === "recent"
+                  ? "bg-white text-[#1D1D1F] shadow-[0_2px_6px_rgba(15,23,42,0.08)]"
+                  : "text-[#515154]"
+              }`}
+            >
+              <Clock className="w-3.5 h-3.5" />
+              按时间
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Scrollable Main Area */}
+      <main className="flex-1 min-w-0 w-full overflow-y-auto overflow-x-hidden touch-pan-y px-3.5 py-2.5 space-y-3 safe-bottom">
+        {/* Priority Pinned & Starred Conversations Strip (1-tap jump to active focus threads) */}
+        {priorityConversations.length > 0 && !searchText.trim() && (
+          <section className="lg-card rounded-[22px] overflow-hidden">
+            <div className="flex items-center justify-between px-4 py-2.5 bg-[#E8F2FD]/65 border-b border-[#0071E3]/10">
+              <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[#0058B3]">
+                <Pin className="w-3.5 h-3.5 text-[#0071E3]" />
+                置顶与星标（{priorityConversations.length}）
+              </span>
+              <span className="text-[11.5px] text-[#515154]">点 ··· 可管理</span>
+            </div>
+            <div className="divide-y divide-[#0F172A]/6">
+              {priorityConversations.map((conv) => {
+                const isRunning = conv.run_state === "RUN_STATE_RUNNING";
+                return (
+                  <div
+                    key={`prio-${conv.id}`}
+                    className="flex items-center gap-1.5 pr-1.5 active:bg-[#0071E3]/5 transition-colors"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onOpenConversation(conv)}
+                      className="flex-1 min-w-0 text-left px-4 py-2.5 cursor-pointer touch-manipulation"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                          {isRunning && (
+                            <span className="w-2 h-2 rounded-full bg-[#1F9D45] animate-pulse shrink-0" />
+                          )}
+                          {conv.pinned && (
+                            <Pin className="w-3.5 h-3.5 text-[#0071E3] shrink-0" />
+                          )}
+                          {conv.starred && (
+                            <Star className="w-3.5 h-3.5 text-[#D98200] fill-[#D98200] shrink-0" />
+                          )}
+                          <span className="text-[14.5px] font-semibold text-[#1D1D1F] truncate">
+                            {conv.title}
+                          </span>
+                        </div>
+                        <span className="text-[11.5px] tabular-nums text-[#636366] shrink-0">
+                          {formatRelativeTime(conv.updated_at)}
+                        </span>
+                      </div>
+                      {conv.project_name && (
+                        <div className="mt-0.5 text-[11.5px] text-[#636366] truncate">
+                          {conv.project_name}
+                        </div>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => openActionMenu(conv, e)}
+                      aria-label={`管理会话 ${conv.title}`}
+                      className="w-9 h-9 rounded-full flex items-center justify-center text-[#636366] hover:bg-[#0F172A]/6 shrink-0 cursor-pointer touch-manipulation"
+                    >
+                      <MoreHorizontal className="w-4 h-4" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
+        {viewMode === "projects" ? (
+          filteredGroups.length === 0 ? (
+            <div className="mt-14 text-center px-6">
+              <div className="w-13 h-13 mx-auto rounded-[18px] lg-pill flex items-center justify-center text-[#0071E3] mb-3">
+                <FolderOpen className="w-5 h-5" />
+              </div>
+              <p className="text-[15px] font-semibold text-[#1D1D1F]">
+                {searchText ? "没有匹配的项目或会话" : "正在同步桌面端项目列表…"}
+              </p>
+              <p className="text-[12.5px] text-[#636366] mt-1">
+                {searchText ? "换个关键词试试" : "也可以点右上角「新建」直接发指令给电脑"}
+              </p>
+            </div>
+          ) : (
+            filteredGroups.map((group) => {
+              const key = group.project_id || "__ungrouped__";
+              const isCollapsed = Boolean(collapsedProjects[key]) && !searchText.trim();
+              const expandedItems = expandedAllByProject[key];
+              const displayItems = expandedItems || group.conversations;
+              const isExpandedAll = Boolean(expandedItems);
+              const isLoadingMore = loadingMoreKey === key;
+
+              return (
+                <section
+                  key={key}
+                  className="lg-card rounded-[22px] overflow-hidden"
+                >
+                  {/* Project Header */}
+                  <div className="flex items-center justify-between gap-2 px-4 py-2.5 bg-white/55 border-b border-[#0F172A]/6">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCollapsedProjects((prev) => ({ ...prev, [key]: !prev[key] }))
+                      }
+                      className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                    >
+                      <FolderOpen className="w-4 h-4 text-[#0071E3] shrink-0" />
+                      <span className="text-[14.5px] font-semibold text-[#1D1D1F] truncate">
+                        {group.project_name}
+                      </span>
+                      <span className="text-[11.5px] tabular-nums px-2 py-0.5 rounded-full bg-[#0F172A]/6 text-[#515154] shrink-0">
+                        {group.total_count}
+                      </span>
+                      {group.running_count > 0 && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#E6F7EC] text-[#167936] shrink-0">
+                          <span className="w-1.5 h-1.5 rounded-full bg-[#1F9D45] animate-pulse" />
+                          {group.running_count}
+                        </span>
+                      )}
+                    </button>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      {group.project_id && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenNewChat(group.project_id)}
+                          aria-label={`在 ${group.project_name} 中新建会话`}
+                          className="w-9 h-9 rounded-full hover:bg-[#E8F2FD] active:scale-[0.94] flex items-center justify-center text-[#0071E3] cursor-pointer touch-manipulation"
+                        >
+                          <Plus className="w-4 h-4" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCollapsedProjects((prev) => ({ ...prev, [key]: !prev[key] }))
+                        }
+                        aria-label={isCollapsed ? "展开项目会话" : "折叠项目会话"}
+                        className="w-9 h-9 rounded-full hover:bg-[#0F172A]/6 flex items-center justify-center text-[#636366] cursor-pointer touch-manipulation"
+                      >
+                        <ChevronDown
+                          className={`w-4 h-4 transition-transform duration-200 ${
+                            isCollapsed ? "-rotate-90" : ""
+                          }`}
+                        />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Conversations under this project (latest 3 by default) */}
+                  <div className="collapse-grid" data-open={isCollapsed ? "false" : "true"}>
+                    <div>
+                      <div className="divide-y divide-[#0F172A]/6">
+                        {displayItems.map((conv) => {
+                          const isRunning = conv.run_state === "RUN_STATE_RUNNING";
+                          const ctxPct =
+                            typeof conv.context?.context_used_percent === "number"
+                              ? Math.round(conv.context.context_used_percent)
+                              : null;
+                          const modCount = conv.modified_files?.length || 0;
+
+                          return (
+                            <div
+                              key={conv.id}
+                              className="flex items-center gap-1 pr-1.5 active:bg-[#0071E3]/5 transition-colors"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => onOpenConversation(conv)}
+                                className="flex-1 min-w-0 text-left pl-4 pr-1 py-2.5 cursor-pointer touch-manipulation"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                                    {isRunning && (
+                                      <span className="w-2 h-2 rounded-full bg-[#1F9D45] animate-pulse shrink-0" />
+                                    )}
+                                    {conv.pinned && (
+                                      <Pin className="w-3 h-3 text-[#0071E3] shrink-0" />
+                                    )}
+                                    {conv.starred && (
+                                      <Star className="w-3 h-3 text-[#D98200] fill-[#D98200] shrink-0" />
+                                    )}
+                                    <span className="text-[14.5px] font-medium text-[#1D1D1F] truncate">
+                                      {conv.title}
+                                    </span>
+                                  </div>
+                                  <span className="text-[11.5px] tabular-nums text-[#636366] shrink-0">
+                                    {formatRelativeTime(conv.updated_at)}
+                                  </span>
+                                </div>
+
+                                <div className="mt-1 flex items-center justify-between gap-2">
+                                  <span className="text-[12.5px] text-[#515154] truncate flex-1">
+                                    {conv.summary && conv.summary !== conv.title
+                                      ? conv.summary
+                                      : isRunning
+                                      ? "正在电脑桌面端运行中…"
+                                      : "点击查看与继续对话"}
+                                  </span>
+                                  {(ctxPct !== null || modCount > 0) && (
+                                    <div className="flex items-center gap-1.5 shrink-0 text-[11px] tabular-nums">
+                                      {ctxPct !== null && (
+                                        <span
+                                          className={`px-2 py-0.5 rounded-full ${
+                                            ctxPct >= 80
+                                              ? "bg-[#FDECEB] text-[#C42520] font-semibold"
+                                              : "bg-[#F2F5FA] text-[#515154]"
+                                          }`}
+                                        >
+                                          {ctxPct}%
+                                        </span>
+                                      )}
+                                      {modCount > 0 && (
+                                        <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-[#F2F5FA] text-[#515154]">
+                                          <FileCode2 className="w-3 h-3 text-[#0071E3]" />
+                                          {modCount}
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => openActionMenu(conv, e)}
+                                aria-label={`管理会话 ${conv.title}`}
+                                className="w-9 h-9 rounded-full flex items-center justify-center text-[#636366] hover:bg-[#0F172A]/6 shrink-0 cursor-pointer touch-manipulation"
+                              >
+                                <MoreHorizontal className="w-4 h-4" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {/* Expand more / Collapse back to 3 */}
+                      {(group.has_more || isExpandedAll) && !searchText.trim() && (
+                        <button
+                          type="button"
+                          disabled={isLoadingMore}
+                          onClick={() => handleToggleExpandMore(group)}
+                          className="w-full py-2.5 text-center text-[12.5px] font-medium text-[#0058B3] bg-white/50 hover:bg-[#E8F2FD]/55 border-t border-[#0F172A]/6 cursor-pointer touch-manipulation"
+                        >
+                          {isLoadingMore
+                            ? "正在加载全部会话…"
+                            : isExpandedAll
+                            ? "收起至最近 3 个"
+                            : `展开更多（还有 ${Math.max(0, group.total_count - displayItems.length)} 个会话）`}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </section>
+              );
+            })
+          )
+        ) : filteredFlat.length === 0 ? (
+          <div className="mt-14 text-center px-6">
+            <div className="w-13 h-13 mx-auto rounded-[18px] lg-pill flex items-center justify-center text-[#0071E3] mb-3">
+              <FolderOpen className="w-5 h-5" />
+            </div>
+            <p className="text-[15px] font-semibold text-[#1D1D1F]">
+              {searchText ? "没有匹配的会话" : "正在同步桌面端会话…"}
+            </p>
+          </div>
+        ) : (
+          filteredFlat.map((conv) => {
+            const isRunning = conv.run_state === "RUN_STATE_RUNNING";
+            const ctxPct =
+              typeof conv.context?.context_used_percent === "number"
+                ? Math.round(conv.context.context_used_percent)
+                : null;
+            const modCount = conv.modified_files?.length || 0;
+
+            return (
+              <div
+                key={conv.id}
+                className="w-full lg-card rounded-[22px] flex items-start gap-1 pr-1.5"
+              >
+                <button
+                  type="button"
+                  onClick={() => onOpenConversation(conv)}
+                  className="flex-1 min-w-0 text-left pl-4 pr-1 py-3 active:opacity-80 cursor-pointer touch-manipulation"
+                >
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {conv.pinned && <Pin className="w-3.5 h-3.5 text-[#0071E3] shrink-0" />}
+                      {conv.starred && (
+                        <Star className="w-3.5 h-3.5 text-[#D98200] fill-[#D98200] shrink-0" />
+                      )}
+                      {conv.project_name && (
+                        <span className="text-[11.5px] font-medium px-2.5 py-0.5 rounded-full bg-[#F2F5FA] text-[#515154] truncate max-w-[165px]">
+                          {conv.project_name}
+                        </span>
+                      )}
+                      {isRunning && (
+                        <span className="inline-flex items-center gap-1 text-[11.5px] font-semibold px-2 py-0.5 rounded-full bg-[#E6F7EC] text-[#167936] shrink-0">
+                          <span className="w-1.5 h-1.5 rounded-full bg-[#1F9D45] animate-pulse" />
+                          运行中
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[11.5px] tabular-nums text-[#636366] shrink-0">
+                      {formatRelativeTime(conv.updated_at)}
+                    </span>
+                  </div>
+
+                  <div className="text-[15px] font-semibold text-[#1D1D1F] leading-snug line-clamp-2">
+                    {conv.title}
+                  </div>
+
+                  {conv.summary && conv.summary !== conv.title && (
+                    <p className="mt-1 text-[13px] text-[#515154] leading-relaxed line-clamp-2">
+                      {conv.summary}
+                    </p>
+                  )}
+
+                  {(ctxPct !== null || modCount > 0) && (
+                    <div className="mt-2 flex items-center gap-2 text-[11.5px] tabular-nums text-[#636366]">
+                      {ctxPct !== null && (
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full ${
+                            ctxPct >= 80
+                              ? "bg-[#FDECEB] text-[#C42520] font-semibold"
+                              : "bg-[#F2F5FA] text-[#515154]"
+                          }`}
+                        >
+                          上下文 {ctxPct}%
+                        </span>
+                      )}
+                      {modCount > 0 && (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#F2F5FA] text-[#515154]">
+                          <FileCode2 className="w-3 h-3 text-[#0071E3]" />
+                          {modCount} 个文件改动
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => openActionMenu(conv, e)}
+                  aria-label={`管理会话 ${conv.title}`}
+                  className="mt-2.5 w-9 h-9 rounded-full flex items-center justify-center text-[#636366] hover:bg-[#0F172A]/6 shrink-0 cursor-pointer touch-manipulation"
+                >
+                  <MoreHorizontal className="w-4 h-4" />
+                </button>
+              </div>
+            );
+          })
+        )}
+      </main>
+
+      {/* Conversation Quick Action Sheet (Pin / Star / Rename / Archive) */}
+      <AnimatePresence>
+        {actionConv && (
+          <motion.div
+            key="conv-action-bg"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            onClick={() => setActionConv(null)}
+            className="fixed inset-0 z-40 bg-[#0F172A]/24 backdrop-blur-[4px] touch-manipulation"
+          />
+        )}
+        {actionConv && (
+          <motion.div
+            key="conv-action-sheet"
+            initial={{ y: "100%" }}
+            animate={{ y: 0 }}
+            exit={{ y: "100%" }}
+            transition={{ type: "spring", stiffness: 340, damping: 30 }}
+            drag="y"
+            dragControls={actionDragControls}
+            dragListener={false}
+            dragConstraints={{ top: 0 }}
+            dragElastic={{ top: 0, bottom: 0.35 }}
+            onDragEnd={(_, info) => {
+              if (info.offset.y > 90 || info.velocity.y > 450) setActionConv(null);
+            }}
+            className="fixed inset-x-0 bottom-0 z-50 rounded-t-[28px] lg-sheet px-4 pb-4 pt-2.5 safe-bottom space-y-2.5"
+          >
+            <div
+              onPointerDown={(e) => actionDragControls.start(e)}
+              className="touch-none select-none cursor-grab active:cursor-grabbing"
+            >
+              <div className="flex justify-center pb-2">
+                <span className="w-10 h-1 rounded-full bg-[#0F172A]/18" aria-hidden="true" />
+              </div>
+              <div className="flex items-center justify-between gap-2 pb-1">
+                <div className="min-w-0">
+                  <div className="text-[11.5px] font-medium text-[#636366] truncate">
+                    {actionConv.project_name || "桌面端会话"}
+                  </div>
+                  <div className="text-[15.5px] font-semibold tracking-tight text-[#1D1D1F] truncate">
+                    {actionConv.title}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={() => setActionConv(null)}
+                  aria-label="关闭会话管理"
+                  className="w-11 h-11 -mr-1 rounded-full bg-white/80 border border-white flex items-center justify-center text-[#515154] cursor-pointer touch-manipulation shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {renamingInSheet ? (
+              <div className="bg-white/90 rounded-[22px] border border-white p-3.5 space-y-3">
+                <input
+                  type="text"
+                  value={renameValue}
+                  onChange={(e) => setRenameValue(e.target.value)}
+                  placeholder="输入新的会话标题…"
+                  className="w-full h-11 px-3.5 rounded-2xl bg-[#F2F5FA] border border-[#0F172A]/10 text-[16px] text-[#1D1D1F] focus:outline-none focus:border-[#0071E3]"
+                />
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setRenamingInSheet(false)}
+                    className="h-11 px-4 rounded-full bg-[#0F172A]/7 text-[13.5px] font-medium text-[#515154] cursor-pointer touch-manipulation"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyAction || !renameValue.trim()}
+                    onClick={() => runAction({ title: renameValue.trim() })}
+                    className="h-11 px-5 rounded-full bg-[#0071E3] disabled:opacity-45 text-white text-[13.5px] font-semibold shadow-[0_6px_16px_rgba(0,113,227,0.28)] cursor-pointer touch-manipulation"
+                  >
+                    保存标题
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="bg-white/88 rounded-[22px] border border-white divide-y divide-[#0F172A]/6 overflow-hidden">
+                <button
+                  type="button"
+                  disabled={busyAction}
+                  onClick={() => runAction({ pinned: !actionConv.pinned })}
+                  className="w-full flex items-center gap-3 px-4 py-3.5 text-left text-[14.5px] font-medium text-[#1D1D1F] active:bg-[#0071E3]/6 cursor-pointer touch-manipulation"
+                >
+                  <Pin className="w-4 h-4 text-[#0071E3]" />
+                  {actionConv.pinned ? "取消置顶" : "置顶到首页最上方"}
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction}
+                  onClick={() => runAction({ starred: !actionConv.starred })}
+                  className="w-full flex items-center gap-3 px-4 py-3.5 text-left text-[14.5px] font-medium text-[#1D1D1F] active:bg-[#0071E3]/6 cursor-pointer touch-manipulation"
+                >
+                  <Star
+                    className={`w-4 h-4 ${
+                      actionConv.starred ? "text-[#D98200] fill-[#D98200]" : "text-[#D98200]"
+                    }`}
+                  />
+                  {actionConv.starred ? "取消星标" : "标为星标会话"}
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction}
+                  onClick={() => {
+                    setRenameValue(actionConv.title);
+                    setRenamingInSheet(true);
+                  }}
+                  className="w-full flex items-center gap-3 px-4 py-3.5 text-left text-[14.5px] font-medium text-[#1D1D1F] active:bg-[#0071E3]/6 cursor-pointer touch-manipulation"
+                >
+                  <Pencil className="w-4 h-4 text-[#515154]" />
+                  重命名会话
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction}
+                  onClick={() => {
+                    if (!confirmArchive) {
+                      setConfirmArchive(true);
+                      return;
+                    }
+                    runAction({ archived: true });
+                  }}
+                  className="w-full flex items-center gap-3 px-4 py-3.5 text-left text-[14.5px] font-medium text-[#C42520] active:bg-[#FDECEB] cursor-pointer touch-manipulation"
+                >
+                  <Archive className="w-4 h-4" />
+                  {confirmArchive ? "再点一次确认归档隐藏（可在桌面端恢复）" : "归档隐藏此会话"}
+                </button>
+              </div>
+            )}
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}

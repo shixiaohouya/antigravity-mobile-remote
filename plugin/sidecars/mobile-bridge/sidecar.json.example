@@ -1,0 +1,14 @@
+{
+  "display_name": "手机端遥控网关 (Mobile Bridge)",
+  "description": "托管本地 FastAPI 控制网关 (0.0.0.0:8789) 与 Cloudflare HTTP/2 5G 穿透隧道，支持局域网 Bonjour 与手机 5G 远程控制。",
+  "command": "/bin/bash",
+  "args": [
+    "__PROJECT_DIR__/start_mobile_bridge.sh"
+  ],
+  "restart_policy": "always",
+  "env": {
+    "AGY_MOBILE_PORT": "8789",
+    "NO_PROXY": "localhost,127.0.0.1,::1,.local",
+    "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+  }
+}

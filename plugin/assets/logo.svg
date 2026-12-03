@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="pBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3CA0FF"/>
+      <stop offset="52%" stop-color="#0071E3"/>
+      <stop offset="100%" stop-color="#0052B3"/>
+    </linearGradient>
+    <radialGradient id="pSheen" cx="28%" cy="18%" r="70%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="20" y="20" width="216" height="216" rx="52" fill="url(#pBg)"/>
+  <rect x="20" y="20" width="216" height="216" rx="52" fill="url(#pSheen)"/>
+  <rect x="30" y="30" width="196" height="196" rx="44" fill="#FFFFFF" fill-opacity="0.10" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="3"/>
+  <path d="M128 66 L180 184 L154 184 L141 153 L115 153 L102 184 L76 184 Z" fill="#FFFFFF"/>
+  <path d="M128 100 L119 132 L137 132 Z" fill="#0066D1"/>
+  <circle cx="182" cy="76" r="14" fill="#FFFFFF" fill-opacity="0.96"/>
+  <circle cx="182" cy="76" r="8" fill="#34C759"/>
+</svg>

@@ -1,0 +1,34 @@
+---
+name: mobile-remote
+description: "管理个人 Antigravity 手机遥控台：查看局域网与公网 5G 穿透状态、刷新 6 位配对码、检查 Cloudflare 隧道配置，或排查手机断连问题。"
+disable-model-invocation: true
+---
+
+# Antigravity 手机遥控台运维助手
+
+本技能用于快速运维位于 `__PROJECT_DIR__` 的个人手机遥控台（本地端口 `8789`）。
+
+## 常用操作清单
+
+1. **查看状态与刷新 6 位配对码**：
+   ```bash
+   curl -sS --noproxy '*' "http://127.0.0.1:8789/api/auth/pair-info?refresh=true"
+   cat "__PROJECT_DIR__/server/data/tunnel_url.txt"
+   ```
+2. **核验本地与公网 5G 链路**：
+   ```bash
+   curl -sS --noproxy '*' "http://127.0.0.1:8789/api/health"
+   REMOTE_URL="$(cat "__PROJECT_DIR__/server/data/tunnel_url.txt" 2>/dev/null || true)"
+   [ -n "$REMOTE_URL" ] && curl -sS "${REMOTE_URL}/api/health"
+   ```
+3. **手动启停双通道服务**（通常由 Antigravity Sidecar 自动托管）：
+   ```bash
+   "__PROJECT_DIR__/start_mobile_bridge.sh"
+   ```
+4. **升级永久固定域名配置与运维文档**：
+   - Token 与子域名配置位于 `__PROJECT_DIR__/server/data/tunnel.env`（`0600` 权限，参考同目录 `tunnel.env.example`）；
+   - 完整操作文档见 `__PROJECT_DIR__/docs/永久固定域名配置指南.md`。
+5. **一键吊销全部已配对手机凭证**：
+   ```bash
+   curl -sS --noproxy '*' -X POST "http://127.0.0.1:8789/api/auth/revoke-all"
+   ```
