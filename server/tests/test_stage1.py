@@ -719,3 +719,91 @@ def test_v1_1_skills_docs_push_and_faceid(tmp_path: Path) -> None:
         assert client.post("/api/auth/faceid/unlock-pin", headers=headers, json={"pin": fresh_pin}).status_code == 200
         assert client.post("/api/auth/faceid/unlock-pin", headers=headers, json={"pin": "000000"}).status_code == 401
 
+
+def test_subagent_stop_skipped_and_activity_sync_and_read_on_steps(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+    monkeypatch.setattr("app.main.is_localhost_request", lambda _req: True)
+    cfg = _make_test_settings(tmp_path)
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        pin = app.state.auth.get_active_pairing()["pin"]
+        token = client.post("/api/auth/pair", json={"pin": pin, "device_name": "iPhone"}).json()["token"]
+        headers = {"X-AGY-Token": token}
+
+        app.state.store.merge_live_conversations(
+            [
+                {
+                    "id": "conv-main",
+                    "metadata": {"projectId": "", "createTime": "2026-12-03T01:00:00Z"},
+                    "annotations": {"title": "主会话任务"},
+                    "state": {"runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-03T01:00:00Z"},
+                },
+                {
+                    "id": "conv-sub",
+                    "metadata": {
+                        "projectId": "",
+                        "parentConversationId": "conv-main",
+                        "createTime": "2026-12-03T01:01:00Z",
+                    },
+                    "annotations": {"title": ""},
+                    "state": {"runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-03T01:01:00Z"},
+                },
+            ]
+        )
+
+        # 1. Subagent Stop hook must be silently skipped (0 bell notifications)
+        sub_stop = client.post(
+            "/api/hooks/stop",
+            json={"conversation_id": "conv-sub", "fully_idle": True},
+        )
+        assert sub_stop.status_code == 200
+        assert sub_stop.json().get("skipped") == "subagent"
+        assert client.get("/api/events/pending", headers=headers).json()["unread_count"] == 0
+
+        # 2. Main conversation Stop creates 1 unread notification & flips to IDLE
+        main_stop = client.post(
+            "/api/hooks/stop",
+            json={"conversation_id": "conv-main", "fully_idle": True},
+        )
+        assert main_stop.status_code == 200
+        assert client.get("/api/events/pending", headers=headers).json()["unread_count"] == 1
+        assert app.state.store.get_conversation("conv-main")["run_state"] == "RUN_STATE_IDLE"
+
+        # 3. Desktop PreInvocation (/api/hooks/activity) clears unread & marks RUNNING immediately
+        act = client.post(
+            "/api/hooks/activity",
+            json={"conversation_id": "conv-main", "event": "pre_invocation", "invocation_num": 2},
+        )
+        assert act.status_code == 200
+        assert act.json()["marked_read"] == 1
+        assert client.get("/api/events/pending", headers=headers).json()["unread_count"] == 0
+        assert app.state.store.get_conversation("conv-main")["run_state"] == "RUN_STATE_RUNNING"
+
+        # 4. Reading conversation steps on mobile also clears unread automatically
+        client.post("/api/hooks/stop", json={"conversation_id": "conv-main", "fully_idle": True})
+        assert client.get("/api/events/pending", headers=headers).json()["unread_count"] == 1
+        steps_resp = client.get("/api/conversations/conv-main/steps", headers=headers)
+        assert steps_resp.status_code == 200
+        assert client.get("/api/events/pending", headers=headers).json()["unread_count"] == 0
+
+        # 5. NonSSEGZipMiddleware compresses large JSON responses (>500B) cleanly
+        app.state.store.merge_live_conversations(
+            [
+                {
+                    "id": f"conv-pad-{i}",
+                    "metadata": {"projectId": "", "createTime": "2026-12-03T00:00:00Z"},
+                    "annotations": {"title": f"性能验证长标题会话 {i} " + "测试" * 20},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-03T00:00:00Z"},
+                }
+                for i in range(4)
+            ]
+        )
+        big_resp = client.get(
+            "/api/conversations",
+            headers={**headers, "Accept-Encoding": "gzip"},
+        )
+        assert big_resp.status_code == 200
+        assert big_resp.headers.get("content-encoding") == "gzip"
+
+

@@ -2,6 +2,29 @@
 
 All notable changes to **Antigravity Mobile Remote** are documented in this file.
 
+## [v1.3.0] - 2026-12-03
+
+### Highlights & UX Upgrades
+- **Standalone Centered Chinese Permission Approval Modal (`ApprovalModal.tsx`)**: Completely decoupled from the notification bell drawer (`FloatingBubble.tsx`) — high-risk command requests pop directly in the center of the visible viewport (even above the open iOS keyboard while typing), clearly stating in Chinese which project is requesting what permission, and disappear automatically upon tapping Allow/Deny without interrupting typing.
+- **High-Density Title-Only Home List & 3-State Indicators (`HomeView.tsx`)**:
+  - Removed noisy project count badges and multi-line conversation summaries/metric clutter, fitting nearly 2× more projects and conversations on screen (`44px` tap targets preserved).
+  - Unified clear 3-state indicators across all sections: **blue spinning loader** (running), **emerald green dot** (newly finished & unread, red dot on error), and **clean/no icon** (read & idle).
+- **120fps Inertia Right-Swipe Back & Preserved Scroll Position (`ChatView.tsx`, `App.tsx`)**:
+  - Replaced CSS transition handoffs and 120Hz React re-renders with a pre-promoted GPU layer, non-passive `touchmove` scroll lock (`0–72px` trigger zone), and continuous `requestAnimationFrame` velocity-matched inertia glide — zero finger-release stutter.
+  - Kept `HomeView` in an isolated `z-0` base layer preserving exact pixel scroll offset, collapsed/expanded states, and search text when returning from a chat, while newly finished tasks automatically jump to #1.
+- **Desktop ↔ Mobile Unread & Archive Sync (`notify_activity.py`, `main.py`, `events.py`)**:
+  - Added lightweight `PreInvocation` plugin hook (`/api/hooks/activity`, `<5ms`): continuing a conversation on Mac immediately clears mobile bell unread alerts & Home green dots and flips the row to spinning in real time via SSE `conversation_state`.
+  - Filtered out phantom background subagent (`parent_conversation_id`) `Stop` notifications (plus automatic startup cleanup) and added double-guaranteed read-clearing on `GET /api/conversations/{id}/steps`.
+  - Fixed `full_sync` to query `include_archived=True` and synced `expandedAllByProject` on mobile archive for 100% 1:1 desktop archive parity.
+- **20×–36× Faster Chat Loading & Instant New Chat (`main.py`, `desktop_bridge.py`, `ChatView.tsx`, `NewChatSheet.tsx`)**:
+  - Added SSE-safe `NonSSEGZipMiddleware` (compresses JSON/static responses >500B while strictly bypassing `/stream` SSE routes), capped `GetConversation` inside `GET /steps` at `450ms`, added `os.stat()` fast-path in SSE loops to eliminate idle JSONL disk re-parsing, and set Uvicorn `timeout_graceful_shutdown=2`.
+  - Cold chat opens now fetch the latest 60 steps first (`18–35 KB` gzipped vs `668–759 KB` raw) with an on-demand **「加载更早记录」** pill and lazy-loaded `/api/skills`.
+  - Removed blocking `refreshHomeData(true)` after creating a new conversation — new tasks now open immediately (`0ms` wait) with seeded initial prompt bubbles.
+- **iPhone Photo Library Video Upload & Scrollable `/` Skills & Zero-Kill PWA Updates (`attachments.py`, `sw.js`)**:
+  - Expanded native iPhone Photo Library picker to `accept="image/*,video/*"`, raised upload limit to `100 MB` (supporting `.mp4/.mov/.m4v/.webm/.mkv/.3gp`), and added automatic `ffmpeg` first-frame video thumbnails & video badges.
+  - Upgraded inline `/` skill autocomplete to a touch-scrollable list (up to 60 matching skills) without iOS `pointerdown` scroll blocking.
+  - Switched Service Worker (`agy-mobile-shell-v12.10`) navigation to Network-First + strict server `Cache-Control: no-store` headers + cache-busting `location.replace` reload so one-tap updates take effect immediately without swipe-killing the PWA.
+
 ## [v1.2.0] - 2026-12-03
 
 ### Native iOS Gestures & Micro-Interaction Polish

@@ -62,6 +62,7 @@ def main() -> None:
         port=args.port,
         log_level="info",
         access_log=True,
+        timeout_graceful_shutdown=2,
     )
 
 

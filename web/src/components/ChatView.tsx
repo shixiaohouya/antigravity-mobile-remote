@@ -9,6 +9,7 @@ import {
   ChevronLeft,
   Copy,
   FileCode2,
+  Film,
   ImagePlus,
   Paperclip,
   Pencil,
@@ -241,10 +242,13 @@ export function ChatView({
   const [skills, setSkills] = useState<SkillItem[]>([]);
   const [skillsLoading, setSkillsLoading] = useState(false);
   const [skillPickerOpen, setSkillPickerOpen] = useState(false);
+  const [totalRawSteps, setTotalRawSteps] = useState(0);
+  const [historyLimit, setHistoryLimit] = useState(60);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const skillsLoadedRef = useRef(false);
   const [docPreview, setDocPreview] = useState<{ path: string; title: string } | null>(null);
-  const [edgeSwipeX, setEdgeSwipeX] = useState(0);
-  const [edgeSwiping, setEdgeSwiping] = useState(false);
 
+  const chatRootRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const photoInputRef = useRef<HTMLInputElement>(null);
@@ -257,7 +261,22 @@ export function ChatView({
     startY: number;
     startTs: number;
     lastX: number;
-  }>({ active: false, locked: false, startX: 0, startY: 0, startTs: 0, lastX: 0 });
+    lastTs: number;
+    currentX: number;
+    velocity: number;
+    closing: boolean;
+  }>({
+    active: false,
+    locked: false,
+    startX: 0,
+    startY: 0,
+    startTs: 0,
+    lastX: 0,
+    lastTs: 0,
+    currentX: 0,
+    velocity: 0,
+    closing: false,
+  });
   const latestStepRef = useRef<number>(-1);
   const stepsRef = useRef<TranscriptStep[]>([]);
   const draftRef = useRef<string>("");
@@ -291,6 +310,7 @@ export function ChatView({
 
   const loadSkills = useCallback(
     async (refresh = false) => {
+      if (!refresh && skillsLoadedRef.current) return;
       setSkillsLoading(true);
       try {
         const res = await api.listSkills({
@@ -299,6 +319,7 @@ export function ChatView({
           refresh,
         });
         setSkills(res.skills || []);
+        skillsLoadedRef.current = true;
       } catch {
         // non-blocking
       } finally {
@@ -307,10 +328,6 @@ export function ChatView({
     },
     [conversation.id, conversation.project_id]
   );
-
-  useEffect(() => {
-    void loadSkills(false);
-  }, [loadSkills]);
 
   // Live elapsed seconds ticker while Desktop Agent is executing
   useEffect(() => {
@@ -399,11 +416,15 @@ export function ChatView({
   );
 
   const syncIncremental = useCallback(
-    async (forceFull = false) => {
+    async (forceFull = false, customLimit?: number) => {
       setSyncing(true);
       try {
         const cursor = forceFull ? -1 : latestStepRef.current;
-        const payload = await api.getSteps(conversation.id, cursor, true);
+        const limit = customLimit ?? (cursor < 0 ? 60 : 200);
+        const payload = await api.getSteps(conversation.id, cursor, true, limit);
+        if (typeof payload.total_raw_steps === "number") {
+          setTotalRawSteps(payload.total_raw_steps);
+        }
         if (forceFull) {
           stepsRef.current = [];
           latestStepRef.current = -1;
@@ -419,6 +440,35 @@ export function ChatView({
     },
     [conversation.id, mergeIncoming, onAuthExpired]
   );
+
+  async function handleLoadOlderHistory() {
+    if (loadingOlder) return;
+    const nextLimit = historyLimit < 240 ? 240 : historyLimit + 300;
+    const el = scrollRef.current;
+    const prevScrollHeight = el ? el.scrollHeight : 0;
+    const prevScrollTop = el ? el.scrollTop : 0;
+    setLoadingOlder(true);
+    openingSnapRef.current = false;
+    nearBottomRef.current = false;
+    try {
+      const payload = await api.getSteps(conversation.id, -1, true, nextLimit);
+      if (typeof payload.total_raw_steps === "number") {
+        setTotalRawSteps(payload.total_raw_steps);
+      }
+      setHistoryLimit(nextLimit);
+      mergeIncoming(payload);
+      requestAnimationFrame(() => {
+        if (scrollRef.current) {
+          const delta = scrollRef.current.scrollHeight - prevScrollHeight;
+          scrollRef.current.scrollTop = Math.max(0, prevScrollTop + delta);
+        }
+      });
+    } catch {
+      onToast("加载更早记录失败，请稍后重试");
+    } finally {
+      setLoadingOlder(false);
+    }
+  }
 
   const snapToBottom = useCallback(() => {
     const el = scrollRef.current;
@@ -770,6 +820,13 @@ export function ChatView({
     return m ? m[1].toLowerCase() : null;
   }, [draft]);
 
+  // Lazy-load desktop skills only when the user actually opens the picker or types `/`
+  useEffect(() => {
+    if ((skillPickerOpen || slashQuery !== null) && !skillsLoadedRef.current) {
+      void loadSkills(false);
+    }
+  }, [skillPickerOpen, slashQuery, loadSkills]);
+
   const slashSuggestions = useMemo(() => {
     if (slashQuery === null || skills.length === 0) return [];
     const matched = skills.filter(
@@ -778,7 +835,7 @@ export function ChatView({
         s.name.toLowerCase().includes(slashQuery) ||
         s.description.toLowerCase().includes(slashQuery)
     );
-    return matched.slice(0, 6);
+    return matched.slice(0, 60);
   }, [slashQuery, skills]);
 
   function insertSkillCommand(skill: SkillItem) {
@@ -793,80 +850,172 @@ export function ChatView({
     window.setTimeout(() => textareaRef.current?.focus(), 40);
   }
 
-  // Native iOS left-edge right-swipe gesture to return to conversation list
-  function handleEdgeTouchStart(e: React.TouchEvent<HTMLDivElement>) {
-    if (
-      e.touches.length !== 1 ||
-      contextOpen ||
-      filesOpen ||
-      skillPickerOpen ||
-      Boolean(docPreview) ||
-      Boolean(lightboxUrl)
-    ) {
-      swipeTrackRef.current.active = false;
-      return;
-    }
-    const t = e.touches[0];
-    if (t.clientX <= 28) {
-      swipeTrackRef.current = {
-        active: true,
-        locked: false,
-        startX: t.clientX,
-        startY: t.clientY,
-        startTs: Date.now(),
-        lastX: t.clientX,
-      };
-    } else {
-      swipeTrackRef.current.active = false;
-    }
-  }
+  // Native 120fps iOS right-swipe back:
+  // - Pre-promoted GPU layer (no first-frame raster hitch)
+  // - Non-passive native touchmove listener stops iOS vertical scroll contention once locked
+  // - Wide 0–72px start zone avoids iOS Safari's 0–15px system gesture delay
+  const overlayBlockingRef = useRef(false);
+  overlayBlockingRef.current =
+    contextOpen || filesOpen || skillPickerOpen || Boolean(docPreview) || Boolean(lightboxUrl);
+  const onBackRef = useRef(onBack);
+  onBackRef.current = onBack;
 
-  function handleEdgeTouchMove(e: React.TouchEvent<HTMLDivElement>) {
-    const st = swipeTrackRef.current;
-    if (!st.active || e.touches.length !== 1) return;
-    const t = e.touches[0];
-    const dx = t.clientX - st.startX;
-    const dy = t.clientY - st.startY;
-    if (!st.locked) {
-      if (Math.abs(dy) > 14 && Math.abs(dy) > dx) {
+  useEffect(() => {
+    const el = chatRootRef.current;
+    if (!el) return;
+
+    let animRafId = 0;
+
+    const cancelGlide = () => {
+      if (animRafId) {
+        window.cancelAnimationFrame(animRafId);
+        animRafId = 0;
+      }
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (swipeTrackRef.current.closing || e.touches.length !== 1 || overlayBlockingRef.current) {
+        swipeTrackRef.current.active = false;
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (target && target.closest("pre, table, input, textarea")) {
+        swipeTrackRef.current.active = false;
+        return;
+      }
+      const t = e.touches[0];
+      if (t.clientX <= 72) {
+        cancelGlide();
+        const now = performance.now();
+        swipeTrackRef.current = {
+          active: true,
+          locked: false,
+          startX: t.clientX,
+          startY: t.clientY,
+          startTs: now,
+          lastX: t.clientX,
+          lastTs: now,
+          currentX: 0,
+          velocity: 0,
+          closing: false,
+        };
+      } else {
+        swipeTrackRef.current.active = false;
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      const st = swipeTrackRef.current;
+      if (!st.active || st.closing || e.touches.length !== 1) return;
+      const t = e.touches[0];
+      const dx = t.clientX - st.startX;
+      const dy = t.clientY - st.startY;
+
+      if (!st.locked) {
+        if (Math.abs(dy) > 12 && Math.abs(dy) > dx) {
+          st.active = false;
+          return;
+        }
+        if (dx > 6 && dx > Math.abs(dy) * 1.2) {
+          st.locked = true;
+          el.style.transition = "none";
+          el.style.boxShadow = "-10px 0 26px rgba(15, 23, 42, 0.14)";
+        } else {
+          return;
+        }
+      }
+
+      // Stop iOS Safari vertical scroll / rubber-band contention once horizontal swipe locks
+      if (e.cancelable) e.preventDefault();
+
+      const now = performance.now();
+      const dt = Math.max(1, now - st.lastTs);
+      const instVel = (t.clientX - st.lastX) / dt;
+      st.velocity = st.velocity * 0.3 + instVel * 0.7;
+      st.lastX = t.clientX;
+      st.lastTs = now;
+
+      const width = Math.max(1, window.innerWidth);
+      const x = Math.max(0, Math.min(dx, width));
+      st.currentX = x;
+      // Direct synchronous transform on touchmove (iOS already aligns touchmove to vsync -> 0-frame lag)
+      el.style.transform = `translate3d(${x}px, 0, 0)`;
+    };
+
+    const onTouchEnd = () => {
+      const st = swipeTrackRef.current;
+      if (!st.active || st.closing) return;
+      if (!st.locked) {
         st.active = false;
         return;
       }
-      if (dx > 10 && dx > Math.abs(dy) * 1.35) {
-        st.locked = true;
-        setEdgeSwiping(true);
+      const width = Math.max(1, window.innerWidth);
+      const startX = st.currentX;
+      const totalDt = Math.max(1, performance.now() - st.startTs);
+      const effectiveVel = Math.max(st.velocity, startX / totalDt);
+      st.active = false;
+      st.locked = false;
+
+      if (startX >= 70 || (startX >= 28 && effectiveVel >= 0.32)) {
+        // Pure rAF velocity-matched inertia glide (ZERO CSS transition switch -> zero release stutter!)
+        st.closing = true;
+        let curX = startX;
+        let vel = Math.max(effectiveVel, width / 185); // smooth minimum exit speed (~2.1 px/ms)
+        let prevTs = performance.now();
+
+        const stepExit = (now: number) => {
+          const dt = Math.min(32, Math.max(1, now - prevTs));
+          prevTs = now;
+          // Gentle boost so exit feels brisk & crisp like native iOS pop
+          vel = Math.max(vel, (width - curX) / 95 + 1.15);
+          curX += vel * dt;
+          if (curX >= width) {
+            el.style.transform = `translate3d(${width}px, 0, 0)`;
+            el.style.visibility = "hidden";
+            animRafId = window.requestAnimationFrame(() => {
+              animRafId = 0;
+              onBackRef.current();
+            });
+            return;
+          }
+          el.style.transform = `translate3d(${curX.toFixed(1)}px, 0, 0)`;
+          animRafId = window.requestAnimationFrame(stepExit);
+        };
+        animRafId = window.requestAnimationFrame(stepExit);
       } else {
-        return;
+        // Pure rAF spring-like settle back to 0px (no CSS transition hiccup either)
+        let curX = startX;
+        let prevTs = performance.now();
+
+        const stepCancel = (now: number) => {
+          const dt = Math.min(32, Math.max(1, now - prevTs));
+          prevTs = now;
+          curX *= Math.pow(0.0012, dt / 160);
+          if (curX < 0.6) {
+            el.style.transform = "translate3d(0px, 0, 0)";
+            el.style.boxShadow = "";
+            animRafId = 0;
+            return;
+          }
+          el.style.transform = `translate3d(${curX.toFixed(1)}px, 0, 0)`;
+          animRafId = window.requestAnimationFrame(stepCancel);
+        };
+        animRafId = window.requestAnimationFrame(stepCancel);
       }
-    }
-    st.lastX = t.clientX;
-    setEdgeSwipeX(Math.max(0, Math.min(dx, window.innerWidth)));
-  }
+    };
 
-  function handleEdgeTouchEnd() {
-    const st = swipeTrackRef.current;
-    if (!st.active || !st.locked) {
-      swipeTrackRef.current.active = false;
-      return;
-    }
-    const dx = Math.max(0, st.lastX - st.startX);
-    const dt = Math.max(1, Date.now() - st.startTs);
-    const velocity = dx / dt;
-    swipeTrackRef.current.active = false;
-    swipeTrackRef.current.locked = false;
-
-    if (dx >= 84 || (dx >= 44 && velocity >= 0.45)) {
-      setEdgeSwiping(false);
-      setEdgeSwipeX(window.innerWidth);
-      window.setTimeout(() => {
-        setEdgeSwipeX(0);
-        onBack();
-      }, 170);
-    } else {
-      setEdgeSwiping(false);
-      setEdgeSwipeX(0);
-    }
-  }
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: false });
+    el.addEventListener("touchend", onTouchEnd, { passive: true });
+    el.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    return () => {
+      cancelGlide();
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove", onTouchMove);
+      el.removeEventListener("touchend", onTouchEnd);
+      el.removeEventListener("touchcancel", onTouchEnd);
+    };
+  }, []);
 
   const usedPct = Math.round(Number(context?.context_used_percent || 0));
   const isRunning = runState === "RUN_STATE_RUNNING";
@@ -874,14 +1023,10 @@ export function ChatView({
 
   return (
     <div
-      onTouchStart={handleEdgeTouchStart}
-      onTouchMove={handleEdgeTouchMove}
-      onTouchEnd={handleEdgeTouchEnd}
-      onTouchCancel={handleEdgeTouchEnd}
+      ref={chatRootRef}
       style={{
-        transform: edgeSwipeX > 0 ? `translate3d(${edgeSwipeX}px, 0, 0)` : undefined,
-        transition: edgeSwiping ? "none" : "transform 200ms cubic-bezier(0.22, 1, 0.36, 1)",
-        boxShadow: edgeSwipeX > 0 ? "-14px 0 36px rgba(15, 23, 42, 0.14)" : undefined,
+        transform: "translate3d(0px, 0, 0)",
+        contain: "layout style paint",
       }}
       className="h-full flex flex-col lg-canvas relative will-change-transform"
     >
@@ -1048,6 +1193,28 @@ export function ChatView({
         onScroll={handleScroll}
         className="flex-1 min-w-0 w-full overflow-y-auto overflow-x-hidden touch-pan-y px-3.5 pt-2.5 pb-5 space-y-3.5"
       >
+        {turns.length > 0 && steps.length > 0 && steps[0].step_index > 0 && (
+          <div className="flex justify-center pt-0.5">
+            <button
+              type="button"
+              disabled={loadingOlder}
+              onClick={() => void handleLoadOlderHistory()}
+              className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full lg-pill text-[12px] font-medium text-[#0058B3] active:scale-[0.96] disabled:opacity-55 cursor-pointer touch-manipulation"
+            >
+              {loadingOlder ? (
+                <>
+                  <RefreshCw className="w-3 h-3 animate-spin" />
+                  正在加载更早记录…
+                </>
+              ) : (
+                <>
+                  加载更早记录
+                  {totalRawSteps > steps.length ? `（还有约 ${totalRawSteps - steps.length} 步）` : ""}
+                </>
+              )}
+            </button>
+          </div>
+        )}
         {turns.length === 0 ? (
           pendingMessages.length > 0 ? null : syncing ? (
             <div className="space-y-3.5 pt-2" aria-label="正在加载会话内容">
@@ -1287,7 +1454,7 @@ export function ChatView({
                   {imgAtts.map((img) => (
                     <div
                       key={img.id}
-                      className="rounded-[22px] overflow-hidden border-2 border-white bg-white shadow-[0_6px_20px_rgba(15,23,42,0.10)] opacity-95"
+                      className="relative rounded-[22px] overflow-hidden border-2 border-white bg-white shadow-[0_6px_20px_rgba(15,23,42,0.10)] opacity-95"
                     >
                       <img
                         src={withAuthToken(img.thumb_url)}
@@ -1298,6 +1465,12 @@ export function ChatView({
                             : "block w-full aspect-square object-cover"
                         }
                       />
+                      {img.mime_type.startsWith("video/") && (
+                        <span className="absolute bottom-2 left-2 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-black/62 backdrop-blur-md text-white text-[11px] font-medium">
+                          <Film className="w-3 h-3" />
+                          视频
+                        </span>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -1437,14 +1610,25 @@ export function ChatView({
                   className="relative shrink-0 flex items-center gap-2 bg-[#F2F5FA] border border-[#0F172A]/6 rounded-2xl p-1.5 pr-7"
                 >
                   {att.has_thumb ? (
-                    <img
-                      src={withAuthToken(att.thumb_url)}
-                      alt={att.filename}
-                      className="w-10 h-10 rounded-xl object-cover"
-                    />
+                    <div className="relative w-10 h-10 shrink-0">
+                      <img
+                        src={withAuthToken(att.thumb_url)}
+                        alt={att.filename}
+                        className="w-10 h-10 rounded-xl object-cover"
+                      />
+                      {att.mime_type.startsWith("video/") && (
+                        <span className="absolute inset-0 rounded-xl bg-black/28 flex items-center justify-center text-white">
+                          <Film className="w-3.5 h-3.5" />
+                        </span>
+                      )}
+                    </div>
                   ) : (
                     <div className="w-10 h-10 rounded-xl bg-white flex items-center justify-center text-[#0071E3]">
-                      <Paperclip className="w-4 h-4" />
+                      {att.mime_type.startsWith("video/") ? (
+                        <Film className="w-4 h-4" />
+                      ) : (
+                        <Paperclip className="w-4 h-4" />
+                      )}
                     </div>
                   )}
                   <div className="max-w-[110px]">
@@ -1470,30 +1654,50 @@ export function ChatView({
             </div>
           )}
 
-          {/* Inline `/` Desktop Skill Autocomplete Strip */}
-          {slashSuggestions.length > 0 && (
-            <div className="mb-2 rounded-[18px] bg-white/95 border border-[#0F172A]/8 shadow-[0_8px_24px_rgba(15,23,42,0.10)] overflow-hidden divide-y divide-[#0F172A]/6">
-              {slashSuggestions.map((sk) => (
+          {/* Inline `/` Desktop Skill Autocomplete Strip (scrollable on iPhone touch) */}
+          {slashQuery !== null && (slashSuggestions.length > 0 || skillsLoading) && (
+            <div className="mb-2 rounded-[18px] bg-white/96 border border-[#0F172A]/8 shadow-[0_8px_24px_rgba(15,23,42,0.10)] overflow-hidden">
+              <div className="flex items-center justify-between px-3 py-1.5 bg-[#F2F5FA]/80 border-b border-[#0F172A]/6 text-[11px] font-medium text-[#636366]">
+                <span>
+                  {skillsLoading
+                    ? "正在加载电脑技能…"
+                    : `电脑技能（${slashSuggestions.length} · 上下滑动选择）`}
+                </span>
                 <button
-                  key={`${sk.scope}-${sk.name}`}
                   type="button"
-                  onPointerDown={(e) => e.preventDefault()}
-                  onClick={() => insertSkillCommand(sk)}
-                  className="w-full text-left px-3 py-2 hover:bg-[#E8F2FD]/65 active:bg-[#E8F2FD] flex items-center justify-between gap-2 cursor-pointer touch-manipulation"
+                  onClick={() => setSkillPickerOpen(true)}
+                  className="text-[#0058B3] font-semibold cursor-pointer touch-manipulation"
                 >
-                  <div className="min-w-0">
-                    <div className="font-mono text-[12.5px] font-semibold text-[#0058B3] truncate">
-                      {sk.slash_command}
-                    </div>
-                    {sk.description && (
-                      <div className="text-[11px] text-[#636366] truncate">{sk.description}</div>
-                    )}
-                  </div>
-                  <span className="shrink-0 text-[10px] font-medium px-2 py-0.5 rounded-full bg-[#F2F5FA] text-[#515154]">
-                    {sk.scope_label}
-                  </span>
+                  分类展开
                 </button>
-              ))}
+              </div>
+              {slashSuggestions.length > 0 && (
+                <div className="max-h-[210px] overflow-y-auto overscroll-contain touch-pan-y divide-y divide-[#0F172A]/6">
+                  {slashSuggestions.map((sk) => (
+                    <button
+                      key={`${sk.scope}-${sk.name}`}
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => insertSkillCommand(sk)}
+                      className="w-full text-left px-3 py-2.5 hover:bg-[#E8F2FD]/65 active:bg-[#E8F2FD] flex items-center justify-between gap-2 cursor-pointer touch-manipulation"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-mono text-[12.5px] font-semibold text-[#0058B3] truncate">
+                          {sk.slash_command}
+                        </div>
+                        {sk.description && (
+                          <div className="text-[11px] text-[#636366] truncate">
+                            {sk.description}
+                          </div>
+                        )}
+                      </div>
+                      <span className="shrink-0 text-[10px] font-medium px-2 py-0.5 rounded-full bg-[#F2F5FA] text-[#515154]">
+                        {sk.scope_label}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -1543,11 +1747,11 @@ export function ChatView({
                 tabIndex={composerFocused ? -1 : 0}
                 disabled={uploading}
                 onClick={() => photoInputRef.current?.click()}
-                aria-label="从相册选择图片"
+                aria-label="从相册选择图片或视频"
                 className="inline-flex items-center gap-1 h-11 px-2.5 rounded-full bg-[#F2F5FA] hover:bg-[#E8F2FD] text-[12.5px] font-medium text-[#1D1D1F] active:scale-[0.96] transition-transform cursor-pointer touch-manipulation shrink-0"
               >
                 <ImagePlus className="w-4 h-4 text-[#0071E3] shrink-0" />
-                {uploading ? "…" : "相册"}
+                {uploading ? "上传中…" : "相册"}
               </button>
               <button
                 type="button"
@@ -1574,7 +1778,7 @@ export function ChatView({
                 ref={photoInputRef}
                 type="file"
                 multiple
-                accept="image/*"
+                accept="image/*,video/*"
                 className="hidden"
                 onChange={(e) => handleFileSelect(e.target.files)}
               />
@@ -1582,7 +1786,7 @@ export function ChatView({
                 ref={fileInputRef}
                 type="file"
                 multiple
-                accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.md,.csv,.json,.yaml,.yml,.xml,.html,.py,.js,.ts,.tsx,.zip,.tar,.gz,.mp3,.wav,.m4a,.mp4,.mov"
+                accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.md,.csv,.json,.yaml,.yml,.xml,.html,.py,.js,.ts,.tsx,.zip,.tar,.gz,.mp3,.wav,.m4a,.mp4,.mov,.m4v,.webm,.mkv"
                 className="hidden"
                 onChange={(e) => handleFileSelect(e.target.files)}
               />

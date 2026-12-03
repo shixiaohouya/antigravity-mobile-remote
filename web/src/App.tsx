@@ -9,6 +9,7 @@ import type {
   ProjectConversationGroup,
   ProjectItem,
   SystemStatus,
+  UploadedAttachment,
 } from "./types";
 import { api, ApiError, clearStoredToken, getStoredToken, type ConnectionState } from "./lib/api";
 import { mirrorCache } from "./lib/cache";
@@ -29,6 +30,7 @@ import { HomeView } from "./components/HomeView";
 import { ChatView } from "./components/ChatView";
 import { NewChatSheet } from "./components/NewChatSheet";
 import { FloatingBubble, NotificationBellButton } from "./components/FloatingBubble";
+import { ApprovalModal } from "./components/ApprovalModal";
 import { FaceIdLockScreen } from "./components/FaceIdLockScreen";
 import { DynamicIslandToast } from "./components/DynamicIslandToast";
 
@@ -50,6 +52,12 @@ export default function App() {
   const [models, setModels] = useState<ModelItem[]>([]);
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
   const [viewMode, setViewMode] = useState<"projects" | "recent">("projects");
+  const [homeSearchText, setHomeSearchText] = useState("");
+  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
+  const [expandedAllByProject, setExpandedAllByProject] = useState<
+    Record<string, ConversationItem[]>
+  >({});
+  const homeScrollTopRef = useRef<number>(0);
   const [newChatPresetProjectId, setNewChatPresetProjectId] = useState<string>("");
   const [activeConversationId, setActiveConversationId] = useState<string | null>(
     () => initialDeepLinkCid || null
@@ -105,12 +113,26 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(""), 2400);
   }, []);
 
-  // Auto-open notification drawer immediately whenever a high-risk remote approval arrives
-  useEffect(() => {
-    if (approvals.length > 0) {
-      setNotificationsOpen(true);
+  // Derive per-conversation unread status & timestamp directly from unread task notifications
+  // so HomeView green dots stay 100% synced with the top-bar bell and newly finished tasks jump to #1.
+  const unreadMetaByConvId = useMemo(() => {
+    const map: Record<string, { kind: "task_done" | "task_error"; createdAt: number }> = {};
+    for (const n of notifications) {
+      if (n.read || !n.conversation_id) continue;
+      const cur = map[n.conversation_id];
+      const kind: "task_done" | "task_error" = n.kind === "task_error" ? "task_error" : "task_done";
+      const createdAt = Number(n.created_at || 0);
+      if (!cur) {
+        map[n.conversation_id] = { kind, createdAt };
+      } else {
+        map[n.conversation_id] = {
+          kind: cur.kind === "task_error" || kind === "task_error" ? "task_error" : "task_done",
+          createdAt: Math.max(cur.createdAt, createdAt),
+        };
+      }
     }
-  }, [approvals.length]);
+    return map;
+  }, [notifications]);
 
   // Sync root frame strictly to iOS visualViewport so tapping any input immediately lifts the
   // composer above the software keyboard (instead of being pushed behind it), and cleanly
@@ -197,9 +219,10 @@ export default function App() {
     };
   }, []);
 
-  // Clean `?cid=` from URL bar once consumed
+  // Clean `?cid=` or cache-busting `?_r=` from URL bar once consumed
   useEffect(() => {
-    if (initialDeepLinkCid) {
+    const sp = new URLSearchParams(window.location.search);
+    if (initialDeepLinkCid || sp.has("_r")) {
       window.history.replaceState({}, "", "/");
     }
   }, [initialDeepLinkCid]);
@@ -303,24 +326,53 @@ export default function App() {
   const handleHardReload = useCallback(async () => {
     showToast("正在拉取最新版本并刷新…");
     try {
-      if ("serviceWorker" in navigator) {
-        const reg = await navigator.serviceWorker.getRegistration();
-        if (reg) {
-          await reg.update().catch(() => {});
-          if (reg.waiting) {
-            reg.waiting.postMessage({ type: "SKIP_WAITING" });
-          }
-        }
-      }
       if ("caches" in window) {
         const keys = await caches.keys();
         await Promise.all(keys.map((k) => caches.delete(k)));
       }
-      await fetch("/", { cache: "reload" }).catch(() => {});
+      if ("serviceWorker" in navigator) {
+        const reg = await navigator.serviceWorker.getRegistration();
+        if (reg) {
+          await reg.update().catch(() => {});
+          const targetSw = reg.waiting || reg.installing;
+          if (targetSw) {
+            await new Promise<void>((resolve) => {
+              let settled = false;
+              const done = () => {
+                if (!settled) {
+                  settled = true;
+                  resolve();
+                }
+              };
+              const timer = window.setTimeout(done, 1500);
+              const onCtrl = () => {
+                window.clearTimeout(timer);
+                navigator.serviceWorker.removeEventListener("controllerchange", onCtrl);
+                done();
+              };
+              navigator.serviceWorker.addEventListener("controllerchange", onCtrl);
+              if (reg.waiting) {
+                reg.waiting.postMessage({ type: "SKIP_WAITING" });
+              } else {
+                targetSw.addEventListener("statechange", () => {
+                  if (targetSw.state === "installed") {
+                    targetSw.postMessage({ type: "SKIP_WAITING" });
+                  } else if (targetSw.state === "activated") {
+                    window.clearTimeout(timer);
+                    done();
+                  }
+                });
+              }
+            });
+          }
+        }
+      }
+      await fetch(`/?_r=${Date.now()}`, { cache: "no-store" }).catch(() => {});
     } catch {
       // proceed to reload anyway
     }
-    window.location.reload();
+    // Use cache-busting location.replace so iOS standalone PWA never reuses WebKit's stale navigation entry
+    window.location.replace(`/?_r=${Date.now()}`);
   }, [showToast]);
 
   const handleAuthExpired = useCallback(() => {
@@ -452,6 +504,29 @@ export default function App() {
                 !idSet.has(n.id) &&
                 (!conversation_id || n.conversation_id !== conversation_id)
             )
+          );
+        },
+        onConversationState: ({ conversation_id, run_state }) => {
+          if (cancelled || !conversation_id || !run_state) return;
+          setConversations((prev) =>
+            prev.map((c) => (c.id === conversation_id ? { ...c, run_state } : c))
+          );
+          setProjectGroups((prev) =>
+            prev.map((g) => {
+              let touched = false;
+              const nextConvs = g.conversations.map((c) => {
+                if (c.id === conversation_id) {
+                  touched = true;
+                  return { ...c, run_state };
+                }
+                return c;
+              });
+              if (!touched) return g;
+              const runningCount = nextConvs.filter(
+                (c) => c.run_state === "RUN_STATE_RUNNING"
+              ).length;
+              return { ...g, conversations: nextConvs, running_count: runningCount };
+            })
           );
         },
         onApprovalRequest: (ap) => {
@@ -591,10 +666,88 @@ export default function App() {
   );
 
   const handleCreated = useCallback(
-    async (newId: string) => {
+    async (
+      createdConv: ConversationItem,
+      initialPrompt: string,
+      initialAttachments: UploadedAttachment[]
+    ) => {
       showToast("已在电脑桌面端创建任务");
-      await refreshHomeData(true);
-      setActiveConversationId(newId);
+
+      // 1. Seed initial user turn into IndexedDB immediately so the brand-new ChatView
+      //    displays the prompt bubble & live running pill in <16ms (cursor stays -1 so server step 0 cleanly replaces it)
+      if (initialPrompt || initialAttachments.length > 0) {
+        await mirrorCache.saveThread({
+          conversationId: createdConv.id,
+          steps: [
+            {
+              step_index: 0,
+              kind: "user",
+              origin: "mobile",
+              status: "done",
+              content: initialPrompt,
+              media: [],
+              attachments: initialAttachments.map((a) => ({
+                filename: a.filename,
+                mime_type: a.mime_type,
+                path: a.stored_path,
+                is_image: a.mime_type.startsWith("image/"),
+              })),
+              tool_calls: [],
+              created_at: new Date().toISOString(),
+            },
+          ],
+          latestStepIndex: -1,
+          runState: "RUN_STATE_RUNNING",
+          context: null,
+          modifiedFiles: [],
+          draft: "",
+          scrollTop: 0,
+          updatedAt: Date.now(),
+        });
+      }
+
+      // 2. Optimistically prepend into HomeView & open the new conversation IMMEDIATELY (0ms wait!)
+      setConversations((prev) => {
+        const next = [createdConv, ...prev.filter((c) => c.id !== createdConv.id)];
+        mirrorCache.setConversations(next);
+        return next;
+      });
+      setProjectGroups((prev) => {
+        const pid = createdConv.project_id || "";
+        let matched = false;
+        const next = prev.map((g) => {
+          if ((g.project_id || "") !== pid) return g;
+          matched = true;
+          const convs = [createdConv, ...g.conversations.filter((c) => c.id !== createdConv.id)];
+          return {
+            ...g,
+            total_count:
+              g.total_count + (g.conversations.some((c) => c.id === createdConv.id) ? 0 : 1),
+            running_count: convs.filter((c) => c.run_state === "RUN_STATE_RUNNING").length,
+            last_active_at: createdConv.updated_at || new Date().toISOString(),
+            conversations: convs.slice(0, 3),
+          };
+        });
+        if (!matched) {
+          next.unshift({
+            project_id: pid,
+            project_name: createdConv.project_name || "其他会话",
+            primary_folder: "",
+            total_count: 1,
+            running_count: createdConv.run_state === "RUN_STATE_RUNNING" ? 1 : 0,
+            last_active_at: createdConv.updated_at || new Date().toISOString(),
+            has_more: false,
+            conversations: [createdConv],
+          });
+        }
+        mirrorCache.setProjectGroups(next);
+        return next;
+      });
+      setSelectedConversationCache(createdConv);
+      setActiveConversationId(createdConv.id);
+
+      // 3. Silently sync HomeView in background without blocking entry
+      window.setTimeout(() => void refreshHomeData(false), 1200);
     },
     [refreshHomeData, showToast]
   );
@@ -628,19 +781,41 @@ export default function App() {
         });
         setProjectGroups((prev) => {
           const next = prev
-            .map((g) => ({
-              ...g,
-              conversations: patch.archived
+            .map((g) => {
+              const hadConv = g.conversations.some((c) => c.id === cid);
+              const nextConvs = patch.archived
                 ? g.conversations.filter((c) => c.id !== cid)
-                : g.conversations.map(mergeConv),
-            }))
-            .filter((g) => g.conversations.length > 0);
+                : g.conversations.map(mergeConv);
+              return {
+                ...g,
+                total_count: patch.archived && hadConv ? Math.max(0, g.total_count - 1) : g.total_count,
+                conversations: nextConvs,
+              };
+            })
+            .filter((g) => g.conversations.length > 0 || g.total_count > 0);
           mirrorCache.setProjectGroups(next);
           return next;
+        });
+        setExpandedAllByProject((prev) => {
+          let changed = false;
+          const next: Record<string, ConversationItem[]> = {};
+          for (const [k, items] of Object.entries(prev)) {
+            if (items.some((c) => c.id === cid)) {
+              changed = true;
+              const updatedItems = patch.archived
+                ? items.filter((c) => c.id !== cid)
+                : items.map(mergeConv);
+              if (updatedItems.length > 0) next[k] = updatedItems;
+            } else {
+              next[k] = items;
+            }
+          }
+          return changed ? next : prev;
         });
         setSelectedConversationCache((prev) => (prev && prev.id === cid ? mergeConv(prev) : prev));
 
         if (patch.archived) {
+          setNotifications((prev) => prev.filter((n) => n.conversation_id !== cid));
           if (activeConversationId === cid) setActiveConversationId(null);
           showToast("已归档隐藏该会话");
         } else if (patch.pinned !== undefined) {
@@ -658,6 +833,19 @@ export default function App() {
     [activeConversationId, refreshHomeData, showToast]
   );
 
+  const handleDecideApproval = useCallback(
+    async (id: string, decision: "allow" | "deny") => {
+      try {
+        await api.decideApproval(id, decision);
+        setApprovals((prev) => prev.filter((a) => a.id !== id));
+        showToast(decision === "allow" ? "已允许执行" : "已拒绝执行");
+      } catch (err: unknown) {
+        showToast(err instanceof ApiError ? err.message : "审批操作失败");
+      }
+    },
+    [showToast]
+  );
+
   if (!paired) {
     return (
       <PairingView
@@ -673,7 +861,6 @@ export default function App() {
   const notificationBell = (
     <NotificationBellButton
       notifications={notifications}
-      approvals={approvals}
       open={notificationsOpen}
       onToggle={() => setNotificationsOpen((v) => !v)}
     />
@@ -681,29 +868,23 @@ export default function App() {
 
   return (
     <div className="h-full w-full overflow-hidden relative lg-canvas">
-      {activeConversation ? (
-        <ChatView
-          conversation={activeConversation}
-          connectionState={connectionState}
-          onBack={() => {
-            setActiveConversationId(null);
-            refreshHomeData(false);
-          }}
-          onHardReload={handleHardReload}
-          updateAvailable={updateAvailable}
-          notificationBell={notificationBell}
-          onUpdateConversation={handleUpdateConversation}
-          onToast={showToast}
-          onAuthExpired={handleAuthExpired}
-          onMetaUpdated={handleMetaUpdated}
-        />
-      ) : (
+      {/* Persistent HomeView Base Layer: isolated z-0 stacking context so its internal z-30 header
+          can NEVER bleed over ChatView (z-20), and kept 100% static during swipe for zero GPU blur repaint */}
+      <div
+        aria-hidden={Boolean(activeConversation)}
+        className={`relative z-0 isolate h-full w-full ${
+          activeConversation ? "pointer-events-none select-none" : ""
+        }`}
+      >
         <HomeView
           conversations={conversations}
           projectGroups={projectGroups}
           projects={projects}
           viewMode={viewMode}
-          onChangeViewMode={setViewMode}
+          onChangeViewMode={(m) => {
+            homeScrollTopRef.current = 0;
+            setViewMode(m);
+          }}
           onOpenConversation={(conv) => {
             markConversationReadNow(conv.id);
             setSelectedConversationCache(conv);
@@ -740,6 +921,18 @@ export default function App() {
           connectionState={connectionState}
           systemStatus={systemStatus}
           notificationBell={notificationBell}
+          unreadMetaByConvId={unreadMetaByConvId}
+          searchText={homeSearchText}
+          onChangeSearchText={setHomeSearchText}
+          collapsedProjects={collapsedProjects}
+          onChangeCollapsedProjects={setCollapsedProjects}
+          expandedAllByProject={expandedAllByProject}
+          onChangeExpandedAllByProject={setExpandedAllByProject}
+          initialScrollTop={homeScrollTopRef.current}
+          onScrollPositionChange={(y) => {
+            homeScrollTopRef.current = y;
+          }}
+          isBackground={Boolean(activeConversation)}
           onUpdateConversation={handleUpdateConversation}
           pushEnabled={pushEnabled}
           pushBusy={pushBusy}
@@ -756,13 +949,34 @@ export default function App() {
             setPaired(false);
           }}
         />
+      </div>
+
+      {/* Interactive ChatView Top Layer (isolated z-20 GPU layer above static z-0 HomeView) */}
+      {activeConversation && (
+        <div className="absolute inset-0 z-20 isolate">
+          <ChatView
+            key={activeConversation.id}
+            conversation={activeConversation}
+            connectionState={connectionState}
+            onBack={() => {
+              setActiveConversationId(null);
+              window.setTimeout(() => refreshHomeData(false), 220);
+            }}
+            onHardReload={handleHardReload}
+            updateAvailable={updateAvailable}
+            notificationBell={notificationBell}
+            onUpdateConversation={handleUpdateConversation}
+            onToast={showToast}
+            onAuthExpired={handleAuthExpired}
+            onMetaUpdated={handleMetaUpdated}
+          />
+        </div>
       )}
 
       <FloatingBubble
         open={notificationsOpen}
         onClose={() => setNotificationsOpen(false)}
         notifications={notifications}
-        approvals={approvals}
         onOpenConversation={(cid, noteId) => {
           if (cid) {
             markConversationReadNow(cid);
@@ -774,21 +988,15 @@ export default function App() {
             setActiveConversationId(cid);
           }
         }}
-        onDecideApproval={async (id, decision) => {
-          try {
-            await api.decideApproval(id, decision);
-            setApprovals((prev) => prev.filter((a) => a.id !== id));
-            showToast(decision === "allow" ? "已放行该命令" : "已拒绝该命令");
-          } catch (err: unknown) {
-            showToast(err instanceof ApiError ? err.message : "审批操作失败");
-          }
-        }}
         onClearNotifications={async () => {
           await api.clearNotifications().catch(() => {});
           setNotifications([]);
           showToast("已全部标为已读");
         }}
       />
+
+      {/* Centered Standalone Chinese Permission Approval Modal (decoupled from bell drawer) */}
+      <ApprovalModal approvals={approvals} onDecide={handleDecideApproval} />
 
       <NewChatSheet
         open={newChatOpen}

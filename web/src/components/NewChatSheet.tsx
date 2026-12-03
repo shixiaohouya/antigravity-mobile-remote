@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, useDragControls } from "framer-motion";
-import { ImagePlus, Paperclip, Send, Sparkles, X } from "lucide-react";
-import type { ModelItem, ProjectItem, SkillItem, UploadedAttachment } from "../types";
+import { Film, ImagePlus, Paperclip, Send, Sparkles, X } from "lucide-react";
+import type {
+  ConversationItem,
+  ModelItem,
+  ProjectItem,
+  SkillItem,
+  UploadedAttachment,
+} from "../types";
 import { api, ApiError, withAuthToken } from "../lib/api";
 import { formatBytes } from "../lib/format";
 import { SkillPickerSheet } from "./SkillPickerSheet";
@@ -12,7 +18,11 @@ interface NewChatSheetProps {
   projects: ProjectItem[];
   models: ModelItem[];
   defaultProjectId: string;
-  onCreated: (conversationId: string) => void;
+  onCreated: (
+    conversation: ConversationItem,
+    initialPrompt: string,
+    initialAttachments: UploadedAttachment[]
+  ) => void;
   onToast: (msg: string) => void;
 }
 
@@ -67,14 +77,16 @@ export function NewChatSheet({
     [projectId]
   );
 
-  useEffect(() => {
-    if (open) void loadSkills(false);
-  }, [open, loadSkills]);
-
   const slashQuery = useMemo(() => {
     const m = prompt.match(/(?:^|\s)\/([a-zA-Z0-9_-]*)$/);
     return m ? m[1].toLowerCase() : null;
   }, [prompt]);
+
+  useEffect(() => {
+    if (open && (skillPickerOpen || slashQuery !== null) && skills.length === 0) {
+      void loadSkills(false);
+    }
+  }, [open, skillPickerOpen, slashQuery, skills.length, loadSkills]);
 
   const slashSuggestions = useMemo(() => {
     if (slashQuery === null || skills.length === 0) return [];
@@ -85,7 +97,7 @@ export function NewChatSheet({
           s.name.toLowerCase().includes(slashQuery) ||
           s.description.toLowerCase().includes(slashQuery)
       )
-      .slice(0, 5);
+      .slice(0, 60);
   }, [slashQuery, skills]);
 
   function insertSkillCommand(skill: SkillItem) {
@@ -142,19 +154,21 @@ export function NewChatSheet({
       return;
     }
     setSubmitting(true);
+    const submittedPrompt = prompt.trim();
+    const submittedAttachments = [...attachments];
     try {
       const res = await api.createConversation({
         project_id: projectId || undefined,
         title: title.trim() || undefined,
         model: model || undefined,
-        prompt: prompt.trim(),
-        attachment_ids: attachments.map((a) => a.id),
+        prompt: submittedPrompt,
+        attachment_ids: submittedAttachments.map((a) => a.id),
       });
       setPrompt("");
       setTitle("");
       setAttachments([]);
       onClose();
-      onCreated(res.conversation.id);
+      onCreated(res.conversation, submittedPrompt, submittedAttachments);
     } catch (err: unknown) {
       onToast(err instanceof ApiError ? err.message : "创建桌面会话失败");
     } finally {
@@ -295,31 +309,49 @@ export function NewChatSheet({
                 placeholder="输入指令（打 / 可联想电脑 Skill），或点下方相册/文件/技能…"
                 className="w-full p-3.5 rounded-2xl bg-white/88 border border-[#0F172A]/10 text-[16px] leading-relaxed text-[#1D1D1F] placeholder:text-[#636366] focus:outline-none focus:border-[#0071E3] focus:ring-2 focus:ring-[#0071E3]/15 resize-none"
               />
-              {slashSuggestions.length > 0 && (
-                <div className="mt-1.5 rounded-2xl bg-white/95 border border-[#0F172A]/8 shadow-[0_6px_20px_rgba(15,23,42,0.08)] overflow-hidden divide-y divide-[#0F172A]/6">
-                  {slashSuggestions.map((sk) => (
+              {slashQuery !== null && (slashSuggestions.length > 0 || skillsLoading) && (
+                <div className="mt-1.5 rounded-2xl bg-white/96 border border-[#0F172A]/8 shadow-[0_6px_20px_rgba(15,23,42,0.08)] overflow-hidden">
+                  <div className="flex items-center justify-between px-3 py-1.5 bg-[#F2F5FA]/80 border-b border-[#0F172A]/6 text-[11px] font-medium text-[#636366]">
+                    <span>
+                      {skillsLoading
+                        ? "正在加载电脑技能…"
+                        : `电脑技能（${slashSuggestions.length} · 上下滑动选择）`}
+                    </span>
                     <button
-                      key={`${sk.scope}-${sk.name}`}
                       type="button"
-                      onPointerDown={(e) => e.preventDefault()}
-                      onClick={() => insertSkillCommand(sk)}
-                      className="w-full text-left px-3 py-2 hover:bg-[#E8F2FD]/60 flex items-center justify-between gap-2 cursor-pointer touch-manipulation"
+                      onClick={() => setSkillPickerOpen(true)}
+                      className="text-[#0058B3] font-semibold cursor-pointer touch-manipulation"
                     >
-                      <div className="min-w-0">
-                        <div className="font-mono text-[12.5px] font-semibold text-[#0058B3] truncate">
-                          {sk.slash_command}
-                        </div>
-                        {sk.description && (
-                          <div className="text-[11px] text-[#636366] truncate">
-                            {sk.description}
-                          </div>
-                        )}
-                      </div>
-                      <span className="shrink-0 text-[10px] font-medium px-2 py-0.5 rounded-full bg-[#F2F5FA] text-[#515154]">
-                        {sk.scope_label}
-                      </span>
+                      分类展开
                     </button>
-                  ))}
+                  </div>
+                  {slashSuggestions.length > 0 && (
+                    <div className="max-h-[200px] overflow-y-auto overscroll-contain touch-pan-y divide-y divide-[#0F172A]/6">
+                      {slashSuggestions.map((sk) => (
+                        <button
+                          key={`${sk.scope}-${sk.name}`}
+                          type="button"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => insertSkillCommand(sk)}
+                          className="w-full text-left px-3 py-2.5 hover:bg-[#E8F2FD]/60 active:bg-[#E8F2FD] flex items-center justify-between gap-2 cursor-pointer touch-manipulation"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-mono text-[12.5px] font-semibold text-[#0058B3] truncate">
+                              {sk.slash_command}
+                            </div>
+                            {sk.description && (
+                              <div className="text-[11px] text-[#636366] truncate">
+                                {sk.description}
+                              </div>
+                            )}
+                          </div>
+                          <span className="shrink-0 text-[10px] font-medium px-2 py-0.5 rounded-full bg-[#F2F5FA] text-[#515154]">
+                            {sk.scope_label}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -332,14 +364,25 @@ export function NewChatSheet({
                     className="relative shrink-0 flex items-center gap-2 bg-white/90 border border-[#0F172A]/8 rounded-2xl p-1.5 pr-7"
                   >
                     {att.has_thumb ? (
-                      <img
-                        src={withAuthToken(att.thumb_url)}
-                        alt={att.filename}
-                        className="w-10 h-10 rounded-xl object-cover"
-                      />
+                      <div className="relative w-10 h-10 shrink-0">
+                        <img
+                          src={withAuthToken(att.thumb_url)}
+                          alt={att.filename}
+                          className="w-10 h-10 rounded-xl object-cover"
+                        />
+                        {att.mime_type.startsWith("video/") && (
+                          <span className="absolute inset-0 rounded-xl bg-black/28 flex items-center justify-center text-white">
+                            <Film className="w-3.5 h-3.5" />
+                          </span>
+                        )}
+                      </div>
                     ) : (
-                      <div className="w-10 h-10 rounded-xl bg-[#F2F5FA] flex items-center justify-center text-[#515154]">
-                        <Paperclip className="w-4 h-4" />
+                      <div className="w-10 h-10 rounded-xl bg-[#F2F5FA] flex items-center justify-center text-[#0071E3]">
+                        {att.mime_type.startsWith("video/") ? (
+                          <Film className="w-4 h-4" />
+                        ) : (
+                          <Paperclip className="w-4 h-4 text-[#515154]" />
+                        )}
                       </div>
                     )}
                     <div className="max-w-[120px]">
@@ -371,11 +414,11 @@ export function NewChatSheet({
                   type="button"
                   disabled={uploading}
                   onClick={() => photoInputRef.current?.click()}
-                  aria-label="从相册选择图片"
+                  aria-label="从相册选择图片或视频"
                   className="inline-flex items-center gap-1 h-11 px-3 rounded-full bg-white/88 border border-[#0F172A]/8 text-[13px] font-medium text-[#1D1D1F] active:scale-[0.97] cursor-pointer touch-manipulation shadow-xs"
                 >
                   <ImagePlus className="w-4 h-4 text-[#0071E3]" />
-                  {uploading ? "…" : "相册"}
+                  {uploading ? "上传中…" : "相册"}
                 </button>
                 <button
                   type="button"
@@ -400,7 +443,7 @@ export function NewChatSheet({
                   ref={photoInputRef}
                   type="file"
                   multiple
-                  accept="image/*"
+                  accept="image/*,video/*"
                   className="hidden"
                   onChange={(e) => handleFileSelect(e.target.files)}
                 />
@@ -408,7 +451,7 @@ export function NewChatSheet({
                   ref={fileInputRef}
                   type="file"
                   multiple
-                  accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.md,.csv,.json,.yaml,.yml,.xml,.html,.py,.js,.ts,.tsx,.zip,.tar,.gz,.mp3,.wav,.m4a,.mp4,.mov"
+                  accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.md,.csv,.json,.yaml,.yml,.xml,.html,.py,.js,.ts,.tsx,.zip,.tar,.gz,.mp3,.wav,.m4a,.mp4,.mov,.m4v,.webm,.mkv"
                   className="hidden"
                   onChange={(e) => handleFileSelect(e.target.files)}
                 />

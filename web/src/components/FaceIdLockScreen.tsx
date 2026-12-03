@@ -68,7 +68,7 @@ export function FaceIdLockScreen({ onUnlocked }: FaceIdLockScreenProps) {
   }, []);
 
   return (
-    <div className="fixed inset-0 z-[80] flex flex-col items-center justify-center px-6 safe-top safe-bottom bg-[#EBF1FA]/88 backdrop-blur-3xl">
+    <div className="fixed inset-0 z-[90] flex flex-col items-center justify-center px-6 safe-top safe-bottom bg-[#EBF1FA]/88 backdrop-blur-3xl">
       <div className="w-full max-w-sm lg-dock rounded-[30px] p-6 text-center">
         <div className="w-16 h-16 mx-auto mb-4 rounded-[22px] bg-[#E8F2FD] text-[#0071E3] flex items-center justify-center shadow-[inset_0_1px_0_rgba(255,255,255,0.95),0_10px_24px_rgba(0,113,227,0.16)]">
           <ScanFace className="w-8 h-8" />

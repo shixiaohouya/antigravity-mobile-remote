@@ -168,6 +168,26 @@ class EventHub:
             )
         return len(read_ids)
 
+    def broadcast_conversation_state(self, conversation_id: str, run_state: str) -> None:
+        if not conversation_id or not run_state:
+            return
+        self._broadcast(
+            "conversation_state",
+            {"conversation_id": conversation_id, "run_state": run_state},
+        )
+
+    def mark_read_where(self, predicate) -> int:
+        read_ids: list[str] = []
+        for n in self._notifications:
+            if not n.get("read") and predicate(n):
+                n["read"] = True
+                if n.get("id"):
+                    read_ids.append(str(n["id"]))
+        if read_ids:
+            self._save_notifications()
+            self._broadcast("notifications_read", {"ids": read_ids, "conversation_id": ""})
+        return len(read_ids)
+
     def clear_notifications(self) -> int:
         count = len(self._notifications)
         self._notifications = []

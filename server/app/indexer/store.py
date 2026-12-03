@@ -501,15 +501,28 @@ class ConversationIndexStore:
         )
         return groups
 
-    def set_run_state(self, conversation_id: str, run_state: str) -> None:
+    def set_run_state(self, conversation_id: str, run_state: str, *, touch_updated: bool = False) -> None:
         """Immediately update cached run_state in SQLite so finished threads stop pulsing."""
         if not conversation_id or not run_state:
             return
         with self._lock, self._connect() as conn:
-            conn.execute(
-                "UPDATE conversations SET run_state = ? WHERE id = ?",
-                (run_state, conversation_id),
-            )
+            if touch_updated:
+                from datetime import datetime, timezone
+                now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                conn.execute(
+                    """
+                    UPDATE conversations
+                    SET run_state = ?,
+                        updated_at = CASE WHEN ? > updated_at THEN ? ELSE updated_at END
+                    WHERE id = ?
+                    """,
+                    (run_state, now_iso, now_iso, conversation_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE conversations SET run_state = ? WHERE id = ?",
+                    (run_state, conversation_id),
+                )
 
     def update_conversation_annotations(
         self, conversation_id: str, annotations: dict[str, Any]

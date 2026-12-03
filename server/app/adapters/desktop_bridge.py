@@ -113,9 +113,11 @@ class DesktopBridge:
                 break
         return all_items
 
-    async def get_conversation_live(self, conversation_id: str) -> dict[str, Any]:
+    async def get_conversation_live(
+        self, conversation_id: str, *, timeout: float = 15.0
+    ) -> dict[str, Any]:
         return await self._call_conversation_service(
-            "GetConversation", {"conversationId": conversation_id}
+            "GetConversation", {"conversationId": conversation_id}, timeout=timeout
         )
 
     async def create_conversation(

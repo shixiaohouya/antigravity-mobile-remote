@@ -12,12 +12,12 @@ import urllib.request
 BRIDGE_URL = f"http://127.0.0.1:{os.environ.get('AGY_MOBILE_PORT', '8789')}/api/hooks/pre-tool"
 
 HIGH_RISK_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"(^|[;&|\s])rm\s+-[a-zA-Z]*[rf][a-zA-Z]*\b"), "包含强制/递归删除命令 (rm -rf/-f)"),
-    (re.compile(r"(^|[;&|\s])sudo\s+"), "需要管理员权限执行 (sudo)"),
-    (re.compile(r"\bgit\s+push\b"), "对外推送代码到远程仓库 (git push)"),
-    (re.compile(r"\bgit\s+reset\s+--hard\b"), "强制重置工作区会丢失未提交修改 (git reset --hard)"),
-    (re.compile(r"\b(mkfs|diskutil\s+erase|dd\s+if=|shutdown|reboot)\b"), "系统/磁盘级破坏性命令"),
-    (re.compile(r"\bchmod\s+-R\s+777\b"), "全局开放文件权限 (chmod -R 777)"),
+    (re.compile(r"(^|[;&|\s])rm\s+-[a-zA-Z]*[rf][a-zA-Z]*\b"), "强制删除本地文件或目录"),
+    (re.compile(r"(^|[;&|\s])sudo\s+"), "使用管理员（sudo）权限执行系统命令"),
+    (re.compile(r"\bgit\s+push\b"), "推送本地代码到 Git 远程仓库"),
+    (re.compile(r"\bgit\s+reset\s+--hard\b"), "强制重置代码仓库（将清空未提交修改）"),
+    (re.compile(r"\b(mkfs|diskutil\s+erase|dd\s+if=|shutdown|reboot)\b"), "执行系统或磁盘级高危操作"),
+    (re.compile(r"\bchmod\s+-R\s+777\b"), "递归开放目录全部读写执行权限"),
 ]
 
 
@@ -62,11 +62,19 @@ def main() -> None:
         print(json.dumps({"decision": "allow"}))
         return
 
+    workspace_name = ""
+    ws_paths = event.get("workspacePaths")
+    if isinstance(ws_paths, list) and ws_paths:
+        workspace_name = os.path.basename(str(ws_paths[0]).rstrip("/\\"))
+    if not workspace_name and event.get("cwd"):
+        workspace_name = os.path.basename(str(event.get("cwd")).rstrip("/\\"))
+
     payload = {
         "conversation_id": str(event.get("conversationId") or ""),
         "tool_name": tool_name or "run_command",
         "command_preview": cmd_line[:400],
         "risk_reason": risk_reason,
+        "workspace_name": workspace_name,
         "timeout_seconds": 55,
         "require_mobile_online": True,
     }

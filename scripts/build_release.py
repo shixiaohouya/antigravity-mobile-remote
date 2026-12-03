@@ -149,6 +149,7 @@ def build_release(version: str, skip_build: bool = False) -> Path:
         "install.sh",
         "start_mobile_bridge.sh",
         "server/run.py",
+        "plugin/hooks/notify_activity.py",
         "plugin/hooks/notify_stop.py",
         "plugin/hooks/remote_approval.py",
     ):

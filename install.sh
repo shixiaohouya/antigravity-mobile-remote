@@ -24,7 +24,7 @@ for arg in "$@"; do
 done
 
 echo "================================================================"
-echo "Antigravity Mobile Remote (v1.2.0 · iOS 27 Liquid Glass) Setup"
+echo "Antigravity Mobile Remote (v1.3.0 · iOS 27 Liquid Glass) Setup"
 echo "Directory: $ROOT_DIR"
 echo "================================================================"
 
@@ -129,6 +129,15 @@ sidecar_path.write_text(json.dumps(sidecar_data, ensure_ascii=False, indent=2) +
 py_cmd = shlex.quote(venv_py)
 hooks_path = plugin_dir / "hooks.json"
 hooks_data = {
+    "mobile-activity-sync": {
+        "PreInvocation": [
+            {
+                "type": "command",
+                "command": f"{py_cmd} ./hooks/notify_activity.py",
+                "timeout": 3,
+            }
+        ]
+    },
     "mobile-stop-notify": {
         "Stop": [
             {
@@ -199,6 +208,7 @@ chmod +x \
   "$ROOT_DIR/install.sh" \
   "$ROOT_DIR/start_mobile_bridge.sh" \
   "$SERVER_DIR/run.py" \
+  "$PLUGIN_DIR/hooks/notify_activity.py" \
   "$PLUGIN_DIR/hooks/notify_stop.py" \
   "$PLUGIN_DIR/hooks/remote_approval.py"
 

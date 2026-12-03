@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import mimetypes
 import re
+import shutil
 import subprocess
 import uuid
 from datetime import datetime, timezone
@@ -15,17 +16,18 @@ from PIL import Image, ImageOps
 
 from app.config import Settings
 
-MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024  # 50 MB per file
+MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024  # 100 MB per file (matches Cloudflare tunnel ceiling)
 
 ALLOWED_EXTENSIONS = {
     ".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif", ".avif", ".bmp",
     ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
     ".txt", ".md", ".csv", ".json", ".yaml", ".yml", ".xml", ".html", ".py", ".js", ".ts", ".tsx",
     ".zip", ".tar", ".gz",
-    ".mp3", ".wav", ".m4a", ".mp4", ".mov",
+    ".mp3", ".wav", ".m4a", ".mp4", ".mov", ".m4v", ".webm", ".mkv", ".3gp",
 }
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".heif", ".avif"}
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".3gp"}
 
 _UNSAFE_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
@@ -77,6 +79,45 @@ def _generate_thumbnail(src_path: Path, thumb_path: Path) -> bool:
         return False
 
 
+def _generate_video_thumbnail(src_path: Path, thumb_path: Path) -> bool:
+    ffmpeg_bin = (
+        shutil.which("ffmpeg")
+        or ("/opt/homebrew/bin/ffmpeg" if Path("/opt/homebrew/bin/ffmpeg").exists() else "")
+        or ("/usr/local/bin/ffmpeg" if Path("/usr/local/bin/ffmpeg").exists() else "")
+    )
+    if not ffmpeg_bin:
+        return False
+    thumb_path.parent.mkdir(parents=True, exist_ok=True)
+    for seek in ("00:00:00.200", "00:00:00.000"):
+        try:
+            subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-ss",
+                    seek,
+                    "-i",
+                    str(src_path),
+                    "-vframes",
+                    "1",
+                    "-vf",
+                    "scale='min(480,iw)':-2",
+                    "-q:v",
+                    "5",
+                    str(thumb_path),
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+            )
+            if thumb_path.exists() and thumb_path.stat().st_size > 0:
+                return True
+        except Exception:
+            continue
+    return False
+
+
 async def save_uploaded_file(
     upload: UploadFile,
     *,
@@ -98,7 +139,7 @@ async def save_uploaded_file(
     if size > MAX_FILE_SIZE_BYTES:
         raise HTTPException(
             status_code=413,
-            detail=f"文件 {safe_name} 超过 50MB 限制（当前 {size / 1024 / 1024:.1f}MB）",
+            detail=f"文件 {safe_name} 超过 100MB 限制（当前 {size / 1024 / 1024:.1f}MB）",
         )
 
     att_id = uuid.uuid4().hex[:16]
@@ -124,6 +165,10 @@ async def save_uploaded_file(
     if ext in IMAGE_EXTENSIONS or mime_type.startswith("image/"):
         thumb_file = settings.thumbs_dir / f"{att_id}.jpg"
         if _generate_thumbnail(stored_path, thumb_file):
+            thumb_path_str = str(thumb_file)
+    elif ext in VIDEO_EXTENSIONS or mime_type.startswith("video/"):
+        thumb_file = settings.thumbs_dir / f"{att_id}.jpg"
+        if _generate_video_thumbnail(stored_path, thumb_file):
             thumb_path_str = str(thumb_file)
 
     return {

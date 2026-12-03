@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { AnimatePresence, motion, useDragControls } from "framer-motion";
 import {
   Archive,
@@ -6,9 +6,9 @@ import {
   BellRing,
   ChevronDown,
   Clock,
-  FileCode2,
   FolderOpen,
   Layers,
+  Loader2,
   LogOut,
   MoreHorizontal,
   Pencil,
@@ -47,6 +47,16 @@ interface HomeViewProps {
   connectionState: ConnectionState;
   systemStatus: SystemStatus | null;
   notificationBell?: ReactNode;
+  unreadMetaByConvId?: Record<string, { kind: "task_done" | "task_error"; createdAt: number }>;
+  searchText: string;
+  onChangeSearchText: (text: string) => void;
+  collapsedProjects: Record<string, boolean>;
+  onChangeCollapsedProjects: Dispatch<SetStateAction<Record<string, boolean>>>;
+  expandedAllByProject: Record<string, ConversationItem[]>;
+  onChangeExpandedAllByProject: Dispatch<SetStateAction<Record<string, ConversationItem[]>>>;
+  initialScrollTop: number;
+  onScrollPositionChange: (y: number) => void;
+  isBackground?: boolean;
   onUpdateConversation: (
     conversationId: string,
     patch: { title?: string; pinned?: boolean; starred?: boolean; archived?: boolean }
@@ -76,6 +86,16 @@ export function HomeView({
   connectionState,
   systemStatus,
   notificationBell,
+  unreadMetaByConvId = {},
+  searchText,
+  onChangeSearchText: setSearchText,
+  collapsedProjects,
+  onChangeCollapsedProjects: setCollapsedProjects,
+  expandedAllByProject,
+  onChangeExpandedAllByProject: setExpandedAllByProject,
+  initialScrollTop,
+  onScrollPositionChange,
+  isBackground = false,
   onUpdateConversation,
   pushEnabled,
   pushBusy,
@@ -86,12 +106,7 @@ export function HomeView({
   onToggleFaceId,
   onLogout,
 }: HomeViewProps) {
-  const [searchText, setSearchText] = useState("");
   const [infoOpen, setInfoOpen] = useState(false);
-  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
-  const [expandedAllByProject, setExpandedAllByProject] = useState<
-    Record<string, ConversationItem[]>
-  >({});
   const [loadingMoreKey, setLoadingMoreKey] = useState<string>("");
   const [actionConv, setActionConv] = useState<ConversationItem | null>(null);
   const [renamingInSheet, setRenamingInSheet] = useState(false);
@@ -111,6 +126,23 @@ export function HomeView({
   });
   const actionDragControls = useDragControls();
   const conn = detectConnectionKind();
+
+  // Restore exact scroll position synchronously when returning to foreground
+  useLayoutEffect(() => {
+    if (isBackground) return;
+    const el = listScrollRef.current;
+    if (!el || initialScrollTop <= 0) return;
+    if (Math.abs(el.scrollTop - initialScrollTop) > 4) {
+      el.scrollTop = initialScrollTop;
+    }
+  }, [isBackground]);
+
+  function openConversationPreservingScroll(conv: ConversationItem) {
+    if (listScrollRef.current) {
+      onScrollPositionChange(listScrollRef.current.scrollTop);
+    }
+    onOpenConversation(conv);
+  }
 
   function handlePullStart(e: React.TouchEvent<HTMLElement>) {
     if (e.touches.length !== 1 || pullRefreshing) return;
@@ -217,13 +249,34 @@ export function HomeView({
     return conversations.filter((c) => c.run_state === "RUN_STATE_RUNNING").length;
   }, [projectGroups, conversations]);
 
+  const sortConversationsForDisplay = (items: ConversationItem[]): ConversationItem[] => {
+    return [...items].sort((a, b) => {
+      const ua = unreadMetaByConvId[a.id]?.createdAt || 0;
+      const ub = unreadMetaByConvId[b.id]?.createdAt || 0;
+      if (ua !== ub) return ub - ua;
+      const ra = a.run_state === "RUN_STATE_RUNNING" ? 1 : 0;
+      const rb = b.run_state === "RUN_STATE_RUNNING" ? 1 : 0;
+      if (ra !== rb) return rb - ra;
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      if (a.starred !== b.starred) return a.starred ? -1 : 1;
+      return (b.updated_at || "").localeCompare(a.updated_at || "");
+    });
+  };
+
   const filteredGroups = useMemo(() => {
     const q = searchText.trim().toLowerCase();
-    if (!q) return projectGroups;
     const out: ProjectConversationGroup[] = [];
     for (const g of projectGroups) {
+      const key = g.project_id || "__ungrouped__";
+      const sourceList = expandedAllByProject[key] || g.conversations;
+      if (!q) {
+        out.push({
+          ...g,
+          conversations: sortConversationsForDisplay(g.conversations),
+        });
+        continue;
+      }
       const nameHit = g.project_name.toLowerCase().includes(q);
-      const sourceList = expandedAllByProject[g.project_id || "__ungrouped__"] || g.conversations;
       const matchedConvs = nameHit
         ? sourceList
         : sourceList.filter(
@@ -234,23 +287,38 @@ export function HomeView({
       if (nameHit || matchedConvs.length > 0) {
         out.push({
           ...g,
-          conversations: matchedConvs,
+          conversations: sortConversationsForDisplay(matchedConvs),
         });
       }
     }
-    return out;
-  }, [projectGroups, searchText, expandedAllByProject]);
+    return out.sort((a, b) => {
+      const aItems = expandedAllByProject[a.project_id || "__ungrouped__"] || a.conversations;
+      const bItems = expandedAllByProject[b.project_id || "__ungrouped__"] || b.conversations;
+      const aUnread = aItems.reduce((mx, c) => Math.max(mx, unreadMetaByConvId[c.id]?.createdAt || 0), 0);
+      const bUnread = bItems.reduce((mx, c) => Math.max(mx, unreadMetaByConvId[c.id]?.createdAt || 0), 0);
+      if (aUnread !== bUnread) return bUnread - aUnread;
+      const aRun = a.running_count > 0 || aItems.some((c) => c.run_state === "RUN_STATE_RUNNING") ? 1 : 0;
+      const bRun = b.running_count > 0 || bItems.some((c) => c.run_state === "RUN_STATE_RUNNING") ? 1 : 0;
+      if (aRun !== bRun) return bRun - aRun;
+      const aReal = a.project_id ? 1 : 0;
+      const bReal = b.project_id ? 1 : 0;
+      if (aReal !== bReal) return bReal - aReal;
+      return (b.last_active_at || "").localeCompare(a.last_active_at || "");
+    });
+  }, [projectGroups, searchText, expandedAllByProject, unreadMetaByConvId]);
 
   const filteredFlat = useMemo(() => {
     const q = searchText.trim().toLowerCase();
-    if (!q) return conversations;
-    return conversations.filter(
-      (c) =>
-        c.title.toLowerCase().includes(q) ||
-        c.summary.toLowerCase().includes(q) ||
-        c.project_name.toLowerCase().includes(q)
-    );
-  }, [conversations, searchText]);
+    const list = !q
+      ? conversations
+      : conversations.filter(
+          (c) =>
+            c.title.toLowerCase().includes(q) ||
+            c.summary.toLowerCase().includes(q) ||
+            c.project_name.toLowerCase().includes(q)
+        );
+    return sortConversationsForDisplay(list);
+  }, [conversations, searchText, unreadMetaByConvId]);
 
   async function handleToggleExpandMore(group: ProjectConversationGroup) {
     const key = group.project_id || "__ungrouped__";
@@ -535,10 +603,13 @@ export function HomeView({
         onTouchMove={handlePullMove}
         onTouchEnd={() => void handlePullEnd()}
         onTouchCancel={() => void handlePullEnd()}
-        onScroll={() => {
+        onScroll={(e) => {
+          if (!isBackground) {
+            onScrollPositionChange(e.currentTarget.scrollTop);
+          }
           if (openSwipeKey) setOpenSwipeKey(null);
         }}
-        className="flex-1 min-w-0 w-full overflow-y-auto overflow-x-hidden touch-pan-y px-3.5 py-2.5 safe-bottom relative"
+        className="flex-1 min-w-0 w-full overflow-y-auto overflow-x-hidden touch-pan-y px-3.5 py-2 safe-bottom relative"
       >
         {/* Pull-to-Refresh Liquid Glass Pill Indicator */}
         {(pullY > 6 || pullRefreshing) && (
@@ -570,20 +641,21 @@ export function HomeView({
           </div>
         )}
 
-        <div className="space-y-3">
+        <div className="space-y-2.5">
         {/* Priority Pinned & Starred Conversations Strip (1-tap jump to active focus threads) */}
         {priorityConversations.length > 0 && !searchText.trim() && (
-          <section className="lg-card rounded-[22px] overflow-hidden">
-            <div className="flex items-center justify-between px-4 py-2.5 bg-[#E8F2FD]/65 border-b border-[#0071E3]/10">
-              <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[#0058B3]">
+          <section className="lg-card rounded-[20px] overflow-hidden">
+            <div className="flex items-center justify-between px-3.5 py-2 bg-[#E8F2FD]/65 border-b border-[#0071E3]/10">
+              <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#0058B3]">
                 <Pin className="w-3.5 h-3.5 text-[#0071E3]" />
                 置顶与星标（{priorityConversations.length}）
               </span>
-              <span className="text-[11.5px] text-[#515154]">左滑或点 ··· 管理</span>
+              <span className="text-[11px] text-[#515154]">左滑快速管理</span>
             </div>
             <div className="divide-y divide-[#0F172A]/6">
               {priorityConversations.map((conv) => {
                 const isRunning = conv.run_state === "RUN_STATE_RUNNING";
+                const unreadKind = unreadMetaByConvId[conv.id]?.kind;
                 const rKey = `prio-${conv.id}`;
                 return (
                   <SwipeableRow
@@ -595,36 +667,43 @@ export function HomeView({
                     onTogglePin={() => void onUpdateConversation(conv.id, { pinned: !conv.pinned })}
                     onArchive={() => void onUpdateConversation(conv.id, { archived: true })}
                   >
-                    <div className="flex items-center gap-1.5 pr-1.5 active:bg-[#0071E3]/5 transition-colors">
+                    <div className="flex items-center gap-1 pr-1 active:bg-[#0071E3]/5 transition-colors">
                       <button
                         type="button"
-                        onClick={() => onOpenConversation(conv)}
-                        className="flex-1 min-w-0 text-left px-4 py-2.5 cursor-pointer touch-manipulation"
+                        onClick={() => openConversationPreservingScroll(conv)}
+                        className="flex-1 min-w-0 min-h-[44px] flex items-center justify-between gap-2 text-left pl-3.5 pr-1 py-2 cursor-pointer touch-manipulation"
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                            {isRunning && (
-                              <span className="w-2 h-2 rounded-full bg-[#1F9D45] animate-pulse shrink-0" />
-                            )}
-                            {conv.pinned && (
-                              <Pin className="w-3.5 h-3.5 text-[#0071E3] shrink-0" />
-                            )}
-                            {conv.starred && (
-                              <Star className="w-3.5 h-3.5 text-[#D98200] fill-[#D98200] shrink-0" />
-                            )}
-                            <span className="text-[14.5px] font-semibold text-[#1D1D1F] truncate">
-                              {conv.title}
-                            </span>
-                          </div>
-                          <span className="text-[11.5px] tabular-nums text-[#636366] shrink-0">
-                            {formatRelativeTime(conv.updated_at)}
+                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                          {isRunning ? (
+                            <Loader2
+                              className="w-3.5 h-3.5 text-[#0071E3] animate-spin shrink-0"
+                              aria-label="运行中"
+                            />
+                          ) : unreadKind ? (
+                            <span
+                              aria-label={
+                                unreadKind === "task_error" ? "运行异常未读" : "已完成未读"
+                              }
+                              className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                                unreadKind === "task_error"
+                                  ? "bg-[#E0312B] ring-2 ring-[#FDECEB]"
+                                  : "bg-[#1F9D45] ring-2 ring-[#E6F7EC]"
+                              }`}
+                            />
+                          ) : null}
+                          {conv.pinned && (
+                            <Pin className="w-3 h-3 text-[#0071E3] shrink-0" />
+                          )}
+                          {conv.starred && (
+                            <Star className="w-3 h-3 text-[#D98200] fill-[#D98200] shrink-0" />
+                          )}
+                          <span className="text-[14px] font-medium text-[#1D1D1F] truncate">
+                            {conv.title}
                           </span>
                         </div>
-                        {conv.project_name && (
-                          <div className="mt-0.5 text-[11.5px] text-[#636366] truncate">
-                            {conv.project_name}
-                          </div>
-                        )}
+                        <span className="text-[11px] tabular-nums text-[#636366] shrink-0">
+                          {formatRelativeTime(conv.updated_at)}
+                        </span>
                       </button>
                       <button
                         type="button"
@@ -677,17 +756,31 @@ export function HomeView({
               const key = group.project_id || "__ungrouped__";
               const isCollapsed = Boolean(collapsedProjects[key]) && !searchText.trim();
               const expandedItems = expandedAllByProject[key];
-              const displayItems = expandedItems || group.conversations;
+              const displayItems = expandedItems
+                ? sortConversationsForDisplay(expandedItems)
+                : group.conversations;
               const isExpandedAll = Boolean(expandedItems);
               const isLoadingMore = loadingMoreKey === key;
+              const groupHasRunning =
+                group.running_count > 0 ||
+                displayItems.some((c) => c.run_state === "RUN_STATE_RUNNING");
+              let groupUnreadKind: "task_done" | "task_error" | undefined;
+              for (const c of displayItems) {
+                const k = unreadMetaByConvId[c.id]?.kind;
+                if (k === "task_error") {
+                  groupUnreadKind = "task_error";
+                  break;
+                }
+                if (k === "task_done") groupUnreadKind = "task_done";
+              }
 
               return (
                 <section
                   key={key}
-                  className="lg-card rounded-[22px] overflow-hidden"
+                  className="lg-card rounded-[20px] overflow-hidden"
                 >
                   {/* Project Header */}
-                  <div className="flex items-center justify-between gap-2 px-4 py-2.5 bg-white/55 border-b border-[#0F172A]/6">
+                  <div className="flex items-center justify-between gap-2 px-3.5 py-2 bg-white/55 border-b border-[#0F172A]/6">
                     <button
                       type="button"
                       onClick={() =>
@@ -696,27 +789,37 @@ export function HomeView({
                       className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
                     >
                       <FolderOpen className="w-4 h-4 text-[#0071E3] shrink-0" />
-                      <span className="text-[14.5px] font-semibold text-[#1D1D1F] truncate">
+                      <span className="text-[14px] font-semibold text-[#1D1D1F] truncate">
                         {group.project_name}
                       </span>
-                      <span className="text-[11.5px] tabular-nums px-2 py-0.5 rounded-full bg-[#0F172A]/6 text-[#515154] shrink-0">
-                        {group.total_count}
-                      </span>
-                      {group.running_count > 0 && (
-                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#E6F7EC] text-[#167936] shrink-0">
-                          <span className="w-1.5 h-1.5 rounded-full bg-[#1F9D45] animate-pulse" />
-                          {group.running_count}
-                        </span>
-                      )}
+                      {groupHasRunning ? (
+                        <Loader2
+                          className="w-3.5 h-3.5 text-[#0071E3] animate-spin shrink-0"
+                          aria-label="项目内有会话正在运行"
+                        />
+                      ) : groupUnreadKind ? (
+                        <span
+                          aria-label={
+                            groupUnreadKind === "task_error"
+                              ? "项目内有运行异常未读"
+                              : "项目内有已完成未读"
+                          }
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            groupUnreadKind === "task_error"
+                              ? "bg-[#E0312B] ring-2 ring-[#FDECEB]"
+                              : "bg-[#1F9D45] ring-2 ring-[#E6F7EC]"
+                          }`}
+                        />
+                      ) : null}
                     </button>
 
-                    <div className="flex items-center gap-1 shrink-0">
+                    <div className="flex items-center gap-0.5 shrink-0">
                       {group.project_id && (
                         <button
                           type="button"
                           onClick={() => onOpenNewChat(group.project_id)}
                           aria-label={`在 ${group.project_name} 中新建会话`}
-                          className="w-9 h-9 rounded-full hover:bg-[#E8F2FD] active:scale-[0.94] flex items-center justify-center text-[#0071E3] cursor-pointer touch-manipulation"
+                          className="w-8 h-8 rounded-full hover:bg-[#E8F2FD] active:scale-[0.94] flex items-center justify-center text-[#0071E3] cursor-pointer touch-manipulation"
                         >
                           <Plus className="w-4 h-4" />
                         </button>
@@ -727,7 +830,7 @@ export function HomeView({
                           setCollapsedProjects((prev) => ({ ...prev, [key]: !prev[key] }))
                         }
                         aria-label={isCollapsed ? "展开项目会话" : "折叠项目会话"}
-                        className="w-9 h-9 rounded-full hover:bg-[#0F172A]/6 flex items-center justify-center text-[#636366] cursor-pointer touch-manipulation"
+                        className="w-8 h-8 rounded-full hover:bg-[#0F172A]/6 flex items-center justify-center text-[#636366] cursor-pointer touch-manipulation"
                       >
                         <ChevronDown
                           className={`w-4 h-4 transition-transform duration-200 ${
@@ -738,18 +841,13 @@ export function HomeView({
                     </div>
                   </div>
 
-                  {/* Conversations under this project (latest 3 by default) */}
+                  {/* Compact Title-Only Conversations under this project (latest 3 by default) */}
                   <div className="collapse-grid" data-open={isCollapsed ? "false" : "true"}>
                     <div>
                       <div className="divide-y divide-[#0F172A]/6">
                         {displayItems.map((conv) => {
                           const isRunning = conv.run_state === "RUN_STATE_RUNNING";
-                          const ctxPct =
-                            typeof conv.context?.context_used_percent === "number"
-                              ? Math.round(conv.context.context_used_percent)
-                              : null;
-                          const modCount = conv.modified_files?.length || 0;
-
+                          const unreadKind = unreadMetaByConvId[conv.id]?.kind;
                           const rKey = `grp-${key}-${conv.id}`;
                           return (
                             <SwipeableRow
@@ -766,63 +864,46 @@ export function HomeView({
                               }
                             >
                             <div
-                              className="flex items-center gap-1 pr-1.5 active:bg-[#0071E3]/5 transition-colors"
+                              className="flex items-center gap-1 pr-1 active:bg-[#0071E3]/5 transition-colors"
                             >
                               <button
                                 type="button"
-                                onClick={() => onOpenConversation(conv)}
-                                className="flex-1 min-w-0 text-left pl-4 pr-1 py-2.5 cursor-pointer touch-manipulation"
+                                onClick={() => openConversationPreservingScroll(conv)}
+                                className="flex-1 min-w-0 min-h-[44px] flex items-center justify-between gap-2 text-left pl-3.5 pr-1 py-2 cursor-pointer touch-manipulation"
                               >
-                                <div className="flex items-center justify-between gap-2">
-                                  <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                                    {isRunning && (
-                                      <span className="w-2 h-2 rounded-full bg-[#1F9D45] animate-pulse shrink-0" />
-                                    )}
-                                    {conv.pinned && (
-                                      <Pin className="w-3 h-3 text-[#0071E3] shrink-0" />
-                                    )}
-                                    {conv.starred && (
-                                      <Star className="w-3 h-3 text-[#D98200] fill-[#D98200] shrink-0" />
-                                    )}
-                                    <span className="text-[14.5px] font-medium text-[#1D1D1F] truncate">
-                                      {conv.title}
-                                    </span>
-                                  </div>
-                                  <span className="text-[11.5px] tabular-nums text-[#636366] shrink-0">
-                                    {formatRelativeTime(conv.updated_at)}
-                                  </span>
-                                </div>
-
-                                <div className="mt-1 flex items-center justify-between gap-2">
-                                  <span className="text-[12.5px] text-[#515154] truncate flex-1">
-                                    {conv.summary && conv.summary !== conv.title
-                                      ? conv.summary
-                                      : isRunning
-                                      ? "正在电脑桌面端运行中…"
-                                      : "点击查看与继续对话"}
-                                  </span>
-                                  {(ctxPct !== null || modCount > 0) && (
-                                    <div className="flex items-center gap-1.5 shrink-0 text-[11px] tabular-nums">
-                                      {ctxPct !== null && (
-                                        <span
-                                          className={`px-2 py-0.5 rounded-full ${
-                                            ctxPct >= 80
-                                              ? "bg-[#FDECEB] text-[#C42520] font-semibold"
-                                              : "bg-[#F2F5FA] text-[#515154]"
-                                          }`}
-                                        >
-                                          {ctxPct}%
-                                        </span>
-                                      )}
-                                      {modCount > 0 && (
-                                        <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-[#F2F5FA] text-[#515154]">
-                                          <FileCode2 className="w-3 h-3 text-[#0071E3]" />
-                                          {modCount}
-                                        </span>
-                                      )}
-                                    </div>
+                                <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                                  {isRunning ? (
+                                    <Loader2
+                                      className="w-3.5 h-3.5 text-[#0071E3] animate-spin shrink-0"
+                                      aria-label="运行中"
+                                    />
+                                  ) : unreadKind ? (
+                                    <span
+                                      aria-label={
+                                        unreadKind === "task_error"
+                                          ? "运行异常未读"
+                                          : "已完成未读"
+                                      }
+                                      className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                                        unreadKind === "task_error"
+                                          ? "bg-[#E0312B] ring-2 ring-[#FDECEB]"
+                                          : "bg-[#1F9D45] ring-2 ring-[#E6F7EC]"
+                                      }`}
+                                    />
+                                  ) : null}
+                                  {conv.pinned && (
+                                    <Pin className="w-3 h-3 text-[#0071E3] shrink-0" />
                                   )}
+                                  {conv.starred && (
+                                    <Star className="w-3 h-3 text-[#D98200] fill-[#D98200] shrink-0" />
+                                  )}
+                                  <span className="text-[14px] font-medium text-[#1D1D1F] truncate">
+                                    {conv.title}
+                                  </span>
                                 </div>
+                                <span className="text-[11px] tabular-nums text-[#636366] shrink-0">
+                                  {formatRelativeTime(conv.updated_at)}
+                                </span>
                               </button>
                               <button
                                 type="button"
@@ -844,7 +925,7 @@ export function HomeView({
                           type="button"
                           disabled={isLoadingMore}
                           onClick={() => handleToggleExpandMore(group)}
-                          className="w-full py-2.5 text-center text-[12.5px] font-medium text-[#0058B3] bg-white/50 hover:bg-[#E8F2FD]/55 border-t border-[#0F172A]/6 cursor-pointer touch-manipulation"
+                          className="w-full py-2 text-center text-[12px] font-medium text-[#0058B3] bg-white/50 hover:bg-[#E8F2FD]/55 border-t border-[#0F172A]/6 cursor-pointer touch-manipulation"
                         >
                           {isLoadingMore
                             ? "正在加载全部会话…"
@@ -883,11 +964,7 @@ export function HomeView({
         ) : (
           filteredFlat.map((conv) => {
             const isRunning = conv.run_state === "RUN_STATE_RUNNING";
-            const ctxPct =
-              typeof conv.context?.context_used_percent === "number"
-                ? Math.round(conv.context.context_used_percent)
-                : null;
-            const modCount = conv.modified_files?.length || 0;
+            const unreadKind = unreadMetaByConvId[conv.id]?.kind;
             const rKey = `flat-${conv.id}`;
 
             return (
@@ -899,68 +976,50 @@ export function HomeView({
                 onOpenChange={setOpenSwipeKey}
                 onTogglePin={() => void onUpdateConversation(conv.id, { pinned: !conv.pinned })}
                 onArchive={() => void onUpdateConversation(conv.id, { archived: true })}
-                roundedClass="rounded-[22px] lg-card"
+                roundedClass="rounded-[18px] lg-card"
               >
               <div
-                className="w-full flex items-start gap-1 pr-1.5"
+                className="w-full flex items-center gap-1 pr-1"
               >
                 <button
                   type="button"
-                  onClick={() => onOpenConversation(conv)}
-                  className="flex-1 min-w-0 text-left pl-4 pr-1 py-3 active:opacity-80 cursor-pointer touch-manipulation"
+                  onClick={() => openConversationPreservingScroll(conv)}
+                  className="flex-1 min-w-0 min-h-[48px] text-left pl-3.5 pr-1 py-2.5 active:opacity-80 cursor-pointer touch-manipulation"
                 >
-                  <div className="flex items-center justify-between gap-2 mb-1">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      {conv.pinned && <Pin className="w-3.5 h-3.5 text-[#0071E3] shrink-0" />}
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                      {isRunning ? (
+                        <Loader2
+                          className="w-3.5 h-3.5 text-[#0071E3] animate-spin shrink-0"
+                          aria-label="运行中"
+                        />
+                      ) : unreadKind ? (
+                        <span
+                          aria-label={
+                            unreadKind === "task_error" ? "运行异常未读" : "已完成未读"
+                          }
+                          className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                            unreadKind === "task_error"
+                              ? "bg-[#E0312B] ring-2 ring-[#FDECEB]"
+                              : "bg-[#1F9D45] ring-2 ring-[#E6F7EC]"
+                          }`}
+                        />
+                      ) : null}
+                      {conv.pinned && <Pin className="w-3 h-3 text-[#0071E3] shrink-0" />}
                       {conv.starred && (
-                        <Star className="w-3.5 h-3.5 text-[#D98200] fill-[#D98200] shrink-0" />
+                        <Star className="w-3 h-3 text-[#D98200] fill-[#D98200] shrink-0" />
                       )}
-                      {conv.project_name && (
-                        <span className="text-[11.5px] font-medium px-2.5 py-0.5 rounded-full bg-[#F2F5FA] text-[#515154] truncate max-w-[165px]">
-                          {conv.project_name}
-                        </span>
-                      )}
-                      {isRunning && (
-                        <span className="inline-flex items-center gap-1 text-[11.5px] font-semibold px-2 py-0.5 rounded-full bg-[#E6F7EC] text-[#167936] shrink-0">
-                          <span className="w-1.5 h-1.5 rounded-full bg-[#1F9D45] animate-pulse" />
-                          运行中
-                        </span>
-                      )}
+                      <span className="text-[14.5px] font-medium text-[#1D1D1F] truncate">
+                        {conv.title}
+                      </span>
                     </div>
-                    <span className="text-[11.5px] tabular-nums text-[#636366] shrink-0">
+                    <span className="text-[11px] tabular-nums text-[#636366] shrink-0">
                       {formatRelativeTime(conv.updated_at)}
                     </span>
                   </div>
-
-                  <div className="text-[15px] font-semibold text-[#1D1D1F] leading-snug line-clamp-2">
-                    {conv.title}
-                  </div>
-
-                  {conv.summary && conv.summary !== conv.title && (
-                    <p className="mt-1 text-[13px] text-[#515154] leading-relaxed line-clamp-2">
-                      {conv.summary}
-                    </p>
-                  )}
-
-                  {(ctxPct !== null || modCount > 0) && (
-                    <div className="mt-2 flex items-center gap-2 text-[11.5px] tabular-nums text-[#636366]">
-                      {ctxPct !== null && (
-                        <span
-                          className={`px-2.5 py-0.5 rounded-full ${
-                            ctxPct >= 80
-                              ? "bg-[#FDECEB] text-[#C42520] font-semibold"
-                              : "bg-[#F2F5FA] text-[#515154]"
-                          }`}
-                        >
-                          上下文 {ctxPct}%
-                        </span>
-                      )}
-                      {modCount > 0 && (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#F2F5FA] text-[#515154]">
-                          <FileCode2 className="w-3 h-3 text-[#0071E3]" />
-                          {modCount} 个文件改动
-                        </span>
-                      )}
+                  {conv.project_name && (
+                    <div className="mt-0.5 text-[11.5px] text-[#636366] truncate">
+                      {conv.project_name}
                     </div>
                   )}
                 </button>
@@ -968,7 +1027,7 @@ export function HomeView({
                   type="button"
                   onClick={(e) => openActionMenu(conv, e)}
                   aria-label={`管理会话 ${conv.title}`}
-                  className="mt-2.5 w-9 h-9 rounded-full flex items-center justify-center text-[#636366] hover:bg-[#0F172A]/6 shrink-0 cursor-pointer touch-manipulation"
+                  className="w-9 h-9 rounded-full flex items-center justify-center text-[#636366] hover:bg-[#0F172A]/6 shrink-0 cursor-pointer touch-manipulation"
                 >
                   <MoreHorizontal className="w-4 h-4" />
                 </button>

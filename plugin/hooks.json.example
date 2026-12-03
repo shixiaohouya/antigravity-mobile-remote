@@ -1,4 +1,13 @@
 {
+  "mobile-activity-sync": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "/usr/bin/env python3 ./hooks/notify_activity.py",
+        "timeout": 3
+      }
+    ]
+  },
   "mobile-stop-notify": {
     "Stop": [
       {

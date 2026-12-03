@@ -14,6 +14,7 @@ from typing import Any, Optional
 import segno
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
@@ -79,8 +80,17 @@ class HookPreToolRequest(BaseModel):
     tool_name: str = ""
     command_preview: str = ""
     risk_reason: str = ""
+    workspace_name: str = ""
     timeout_seconds: int = Field(default=55, ge=5, le=120)
     require_mobile_online: bool = True
+
+
+class HookActivityRequest(BaseModel):
+    conversation_id: str = ""
+    event: str = "pre_invocation"
+    invocation_num: int = 0
+    ls_address: str = ""
+    csrf_token: str = ""
 
 
 class ApprovalDecisionRequest(BaseModel):
@@ -110,6 +120,22 @@ class PinUnlockRequest(BaseModel):
     pin: str = Field(min_length=6, max_length=6)
 
 
+class NonSSEGZipMiddleware:
+    """Apply GZip compression to JSON/static responses while strictly bypassing SSE `/stream` routes."""
+
+    def __init__(self, app: Any, minimum_size: int = 500, compresslevel: int = 5) -> None:
+        self.app = app
+        self.gzip = GZipMiddleware(app, minimum_size=minimum_size, compresslevel=compresslevel)
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            path = str(scope.get("path") or "")
+            if not path.endswith("/stream"):
+                await self.gzip(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 # ---------- App Factory ----------
 
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
@@ -132,7 +158,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             if force_live:
                 try:
                     live_items = await bridge.list_conversations_live(
-                        page_size=100, max_pages=max_pages
+                        page_size=100, max_pages=max_pages, include_archived=True
                     )
                     live_merged = await asyncio.to_thread(
                         store.merge_live_conversations, live_items, projects_map
@@ -158,11 +184,52 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 pass
             await asyncio.sleep(15)
 
+    def _cleanup_subagent_unread() -> int:
+        def _is_phantom(n: dict[str, Any]) -> bool:
+            cid = str(n.get("conversation_id") or "").strip()
+            if cid:
+                conv = store.get_conversation(cid)
+                if conv and conv.get("parent_conversation_id"):
+                    return True
+            if n.get("title") == "(未命名会话)" and not n.get("project_name"):
+                return True
+            return False
+
+        return events.mark_read_where(_is_phantom)
+
+    async def _is_subagent_conversation(
+        cid: str, conv: Optional[dict[str, Any]] = None
+    ) -> tuple[bool, Optional[dict[str, Any]]]:
+        if not cid:
+            return False, conv
+        cur = conv if conv is not None else await asyncio.to_thread(store.get_conversation, cid)
+        if cur and cur.get("parent_conversation_id"):
+            return True, cur
+        needs_live = cur is None or (
+            not cur.get("parent_conversation_id")
+            and (not cur.get("project_id") or cur.get("title") in ("", "(未命名会话)"))
+        )
+        if needs_live:
+            try:
+                live = await bridge.get_conversation_live(cid)
+                if isinstance(live, dict) and live.get("id"):
+                    await asyncio.to_thread(store.merge_live_conversations, [live])
+                    cur = await asyncio.to_thread(store.get_conversation, cid)
+                    meta = live.get("metadata") or {}
+                    if meta.get("parentConversationId"):
+                        return True, cur
+            except Exception:
+                pass
+        if cur and cur.get("parent_conversation_id"):
+            return True, cur
+        return False, cur
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         # Sync projects synchronously (<10ms) and kick off conversation indexing in background
         try:
             await asyncio.to_thread(store.sync_projects)
+            await asyncio.to_thread(_cleanup_subagent_unread)
         except Exception:
             pass
         task = asyncio.create_task(_background_sync_loop())
@@ -177,7 +244,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     app = FastAPI(
         title="Antigravity Mobile Bridge",
-        version="1.2.0",
+        version="1.3.0",
         lifespan=lifespan,
     )
     app.state.settings = cfg
@@ -189,6 +256,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.state.push = push_mgr
     app.state.faceid = faceid_mgr
 
+    app.add_middleware(NonSSEGZipMiddleware, minimum_size=500, compresslevel=5)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -210,7 +278,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return {
             "ok": True,
             "service": "antigravity-mobile-bridge",
-            "version": "1.2.0",
+            "version": "1.3.0",
         }
 
     @app.post("/api/runtime/heartbeat")
@@ -235,10 +303,18 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         snippet = ""
 
         if cid:
+            is_sub, conv = await _is_subagent_conversation(cid)
+            if is_sub:
+                return {"ok": True, "skipped": "subagent"}
             await asyncio.to_thread(store.sync_transcripts, cid)
             if body.fully_idle:
-                await asyncio.to_thread(store.set_run_state, cid, "RUN_STATE_IDLE")
-            conv = await asyncio.to_thread(store.get_conversation, cid)
+                await asyncio.to_thread(
+                    store.set_run_state, cid, "RUN_STATE_IDLE", touch_updated=True
+                )
+                events.broadcast_conversation_state(cid, "RUN_STATE_IDLE")
+            conv = await asyncio.to_thread(store.get_conversation, cid) or conv
+            if conv and conv.get("parent_conversation_id"):
+                return {"ok": True, "skipped": "subagent"}
             if conv:
                 title = conv.get("title") or title
                 project_name = conv.get("project_name") or ""
@@ -279,6 +355,29 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             )
         return {"ok": True, "notification": note}
 
+    @app.post("/api/hooks/activity")
+    async def hook_activity_event(body: HookActivityRequest, request: Request) -> dict[str, Any]:
+        """Localhost-only PreInvocation Hook: clears unread on desktop follow-up & marks running."""
+        if not is_localhost_request(request):
+            raise HTTPException(status_code=403, detail="仅限本机 Hook 调用")
+        if body.ls_address and body.csrf_token:
+            cfg.save_ls_credentials(body.ls_address, body.csrf_token)
+
+        cid = body.conversation_id.strip()
+        if not cid:
+            return {"ok": True, "marked_read": 0}
+
+        is_sub, _ = await _is_subagent_conversation(cid)
+        if is_sub:
+            return {"ok": True, "skipped": "subagent", "marked_read": 0}
+
+        marked = events.mark_conversation_read(cid)
+        await asyncio.to_thread(
+            store.set_run_state, cid, "RUN_STATE_RUNNING", touch_updated=True
+        )
+        events.broadcast_conversation_state(cid, "RUN_STATE_RUNNING")
+        return {"ok": True, "conversation_id": cid, "marked_read": marked}
+
     @app.post("/api/hooks/pre-tool")
     async def hook_pre_tool_approval(body: HookPreToolRequest, request: Request) -> dict[str, Any]:
         """Localhost-only PreToolUse Hook gate: asks connected phone for Allow/Deny on risky tools."""
@@ -289,10 +388,12 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         title = "Antigravity 会话"
         project_name = ""
         if cid:
-            conv = await asyncio.to_thread(store.get_conversation, cid)
+            _, conv = await _is_subagent_conversation(cid)
             if conv:
                 title = conv.get("title") or title
                 project_name = conv.get("project_name") or ""
+        if not project_name and body.workspace_name.strip():
+            project_name = body.workspace_name.strip()
 
         # If phone is actively connected OR push-subscribed while awaiting approval, also alert via APNs
         if events.active_subscriber_count > 0 and push_mgr.subscription_count() > 0:
@@ -712,9 +813,21 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         await asyncio.to_thread(store.merge_live_conversations, [conv])
         cid = str(conv.get("id") or "")
         if cid:
+            if final_prompt:
+                await asyncio.to_thread(
+                    store.set_run_state, cid, "RUN_STATE_RUNNING", touch_updated=True
+                )
             await asyncio.to_thread(store.sync_transcripts, cid)
+        saved_conv = await asyncio.to_thread(store.get_conversation, cid) if cid else None
+        result_conv: dict[str, Any] = dict(saved_conv) if saved_conv else dict(conv)
+        if not result_conv.get("title") or result_conv.get("title") == "(未命名会话)":
+            fallback = (body.title or body.prompt or "").strip().splitlines()[0][:36] if (body.title or body.prompt) else ""
+            if fallback:
+                result_conv["title"] = fallback
+        if final_prompt and result_conv.get("run_state") != "RUN_STATE_RUNNING":
+            result_conv["run_state"] = "RUN_STATE_RUNNING"
         return {
-            "conversation": store.get_conversation(cid) or conv,
+            "conversation": result_conv,
             "raw": conv,
             "attached_count": len(attachments),
         }
@@ -754,6 +867,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         if isinstance(conv_obj, dict) and conv_obj.get("id"):
             await asyncio.to_thread(store.merge_live_conversations, [conv_obj])
         await asyncio.to_thread(store.update_conversation_annotations, conversation_id, annotations)
+        if annotations.get("archived"):
+            events.mark_conversation_read(conversation_id)
         return {"conversation": await asyncio.to_thread(store.get_conversation, conversation_id) or conv_obj}
 
     @app.get("/api/conversations/{conversation_id}/steps")
@@ -765,6 +880,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         _device: dict[str, Any] = Depends(require_auth),
     ) -> dict[str, Any]:
         """Incremental step sync endpoint powering <0.3s mobile resume after switching apps."""
+        events.mark_conversation_read(conversation_id)
         payload = await asyncio.to_thread(
             store.get_steps,
             conversation_id,
@@ -773,14 +889,18 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             include_full=include_full,
         )
         run_state = "RUN_STATE_IDLE"
+        cached_conv = await asyncio.to_thread(store.get_conversation, conversation_id)
+        if cached_conv:
+            run_state = cached_conv.get("run_state", run_state)
         try:
-            live = await bridge.get_conversation_live(conversation_id)
-            run_state = str((live.get("state") or {}).get("runState") or run_state)
-            await asyncio.to_thread(store.set_run_state, conversation_id, run_state)
+            # Hard 450ms cap: never let a busy Desktop LS stall mobile chat opening!
+            live = await bridge.get_conversation_live(conversation_id, timeout=0.45)
+            live_state = str((live.get("state") or {}).get("runState") or "")
+            if live_state:
+                run_state = live_state
+                await asyncio.to_thread(store.set_run_state, conversation_id, run_state)
         except Exception:
-            conv = await asyncio.to_thread(store.get_conversation, conversation_id)
-            if conv:
-                run_state = conv.get("run_state", run_state)
+            pass
         payload["run_state"] = run_state
         return payload
 
@@ -792,29 +912,60 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         _device: dict[str, Any] = Depends(require_auth),
     ) -> StreamingResponse:
         """Real-time SSE stream pushing new transcript steps, live runState, and context updates."""
+        t_path = (
+            cfg.brain_dir
+            / conversation_id
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
 
         async def event_gen():
             cursor = after_step
             last_run_state = ""
             last_ctx_sig = ""
             last_act_sig = ""
+            last_file_sig: tuple[int, int] = (-1, -1)
+            cached_ctx: dict[str, Any] = {}
+            cached_mod_files: list[dict[str, Any]] = []
+            cached_live_activity: Any = None
             ticks = 0
             while True:
                 if await request.is_disconnected():
                     break
-                data = await asyncio.to_thread(
-                    store.get_steps, conversation_id, after_step=cursor, limit=100
-                )
-                steps = data["steps"]
-                latest_idx = int(data["latest_step_index"])
-                ctx = data["context"]
-                live_activity = data.get("live_activity")
 
-                # Poll live runState every ~1.2s (every 3 ticks)
+                # Fast stat() check: skip full JSONL re-parsing when file on disk is unchanged
+                try:
+                    st = t_path.stat()
+                    file_sig = (st.st_mtime_ns, st.st_size)
+                except OSError:
+                    file_sig = (0, 0)
+
+                steps: list[dict[str, Any]] = []
+                latest_idx = cursor
+                ctx = cached_ctx
+                mod_files = cached_mod_files
+                live_activity = cached_live_activity
+
+                if file_sig != last_file_sig:
+                    data = await asyncio.to_thread(
+                        store.get_steps, conversation_id, after_step=cursor, limit=100
+                    )
+                    last_file_sig = file_sig
+                    steps = data["steps"]
+                    latest_idx = int(data["latest_step_index"])
+                    ctx = data["context"]
+                    mod_files = data["modified_files"]
+                    live_activity = data.get("live_activity")
+                    cached_ctx = ctx
+                    cached_mod_files = mod_files
+                    cached_live_activity = live_activity
+
+                # Poll live runState every ~2.0s (every 5 ticks) with short 1.5s timeout
                 run_state = last_run_state or "RUN_STATE_IDLE"
-                if ticks % 3 == 0:
+                if ticks % 5 == 0:
                     try:
-                        live = await bridge.get_conversation_live(conversation_id)
+                        live = await bridge.get_conversation_live(conversation_id, timeout=1.5)
                         run_state = str((live.get("state") or {}).get("runState") or run_state)
                         if run_state != last_run_state:
                             await asyncio.to_thread(store.set_run_state, conversation_id, run_state)
@@ -839,7 +990,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                         "latest_step_index": cursor,
                         "run_state": run_state,
                         "context": ctx,
-                        "modified_files": data["modified_files"],
+                        "modified_files": mod_files,
                         "live_activity": live_activity,
                     }
                     yield f"event: update\ndata: {json.dumps(event_payload, ensure_ascii=False)}\n\n"
@@ -1101,6 +1252,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             )
 
         rel = full_path.lstrip("/")
+        no_store_headers = {
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        }
         if rel:
             candidate = (web_dist / rel).resolve()
             if str(candidate).startswith(str(web_dist.resolve())) and candidate.is_file():
@@ -1108,7 +1264,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 if rel.startswith("assets/"):
                     headers["Cache-Control"] = "public, max-age=31536000, immutable"
                 elif rel in ("sw.js", "manifest.webmanifest"):
-                    headers["Cache-Control"] = "no-cache, must-revalidate"
+                    headers = no_store_headers
                 return FileResponse(candidate, headers=headers)
 
         index_file = web_dist / "index.html"
@@ -1116,7 +1272,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             raise HTTPException(status_code=503, detail="web/dist/index.html 缺失")
         return FileResponse(
             index_file,
-            headers={"Cache-Control": "no-cache, must-revalidate"},
+            headers=no_store_headers,
         )
 
     return app

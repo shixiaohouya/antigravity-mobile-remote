@@ -1,29 +1,25 @@
-import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Bell, Check, ShieldAlert, Trash2, X } from "lucide-react";
-import type { AgentNotification, PendingApprovalItem } from "../types";
+import { Bell, Trash2, X } from "lucide-react";
+import type { AgentNotification } from "../types";
 
 interface NotificationBellButtonProps {
   notifications: AgentNotification[];
-  approvals: PendingApprovalItem[];
   open: boolean;
   onToggle: () => void;
 }
 
 /**
- * Header-docked Apple Liquid Glass Notification & Remote Approval Trigger.
+ * Header-docked Apple Liquid Glass Unread Notification Bell (strictly task notifications only;
+ * permission approvals are shown independently via centered ApprovalModal).
  */
 export function NotificationBellButton({
   notifications,
-  approvals,
   open,
   onToggle,
 }: NotificationBellButtonProps) {
   const unreadCount = notifications.filter((n) => !n.read).length;
-  const totalBadge = approvals.length + unreadCount;
-  const hasApproval = approvals.length > 0;
 
-  if (!open && unreadCount === 0 && approvals.length === 0) {
+  if (!open && unreadCount === 0) {
     return null;
   }
 
@@ -31,35 +27,18 @@ export function NotificationBellButton({
     <button
       type="button"
       onClick={onToggle}
-      aria-label="展开桌面通知与远程审批"
+      aria-label="展开桌面未读通知"
       aria-expanded={open}
-      className={`relative shrink-0 h-11 ${
-        hasApproval ? "px-3 gap-1.5" : "w-11"
-      } rounded-full flex items-center justify-center active:scale-[0.94] transition-transform cursor-pointer touch-manipulation select-none ${
+      className={`relative shrink-0 h-11 w-11 rounded-full flex items-center justify-center active:scale-[0.94] transition-transform cursor-pointer touch-manipulation select-none ${
         open
           ? "bg-[#1D1D1F] text-white shadow-[0_6px_16px_rgba(29,29,31,0.22)]"
-          : hasApproval
-          ? "bg-[#E0312B] text-white shadow-[0_6px_18px_rgba(224,49,43,0.32)]"
           : "lg-pill text-[#1D1D1F]"
       }`}
     >
-      {open ? (
-        <X className="w-4 h-4" />
-      ) : hasApproval ? (
-        <>
-          <ShieldAlert className="w-4 h-4 animate-pulse" />
-          <span className="text-[12.5px] font-semibold">审批</span>
-        </>
-      ) : (
-        <Bell className="w-[18px] h-[18px] text-[#1D1D1F]" />
-      )}
-      {!open && totalBadge > 0 && (
-        <span
-          className={`absolute -top-0.5 -right-0.5 min-w-[19px] h-[19px] px-1 rounded-full text-[10.5px] font-bold tabular-nums flex items-center justify-center shadow-[0_2px_6px_rgba(0,0,0,0.18)] ${
-            hasApproval ? "bg-[#1D1D1F] text-white" : "bg-[#E0312B] text-white"
-          }`}
-        >
-          {totalBadge > 99 ? "99+" : totalBadge}
+      {open ? <X className="w-4 h-4" /> : <Bell className="w-[18px] h-[18px] text-[#1D1D1F]" />}
+      {!open && unreadCount > 0 && (
+        <span className="absolute -top-0.5 -right-0.5 min-w-[19px] h-[19px] px-1 rounded-full bg-[#E0312B] text-white text-[10.5px] font-bold tabular-nums flex items-center justify-center shadow-[0_2px_6px_rgba(0,0,0,0.18)]">
+          {unreadCount > 99 ? "99+" : unreadCount}
         </span>
       )}
     </button>
@@ -70,9 +49,7 @@ interface FloatingBubbleProps {
   open: boolean;
   onClose: () => void;
   notifications: AgentNotification[];
-  approvals: PendingApprovalItem[];
   onOpenConversation: (conversationId: string, notificationId?: string) => void;
-  onDecideApproval: (approvalId: string, decision: "allow" | "deny") => Promise<void>;
   onClearNotifications: () => Promise<void>;
 }
 
@@ -88,30 +65,10 @@ export function FloatingBubble({
   open,
   onClose,
   notifications,
-  approvals,
   onOpenConversation,
-  onDecideApproval,
   onClearNotifications,
 }: FloatingBubbleProps) {
-  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
-  const [decidingId, setDecidingId] = useState("");
-
-  useEffect(() => {
-    if (approvals.length === 0) return;
-    const t = window.setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
-    return () => window.clearInterval(t);
-  }, [approvals.length]);
-
   const unreadNotifications = notifications.filter((n) => !n.read);
-
-  async function handleDecide(id: string, decision: "allow" | "deny") {
-    setDecidingId(id);
-    try {
-      await onDecideApproval(id, decision);
-    } finally {
-      setDecidingId("");
-    }
-  }
 
   return (
     <AnimatePresence>
@@ -138,56 +95,7 @@ export function FloatingBubble({
             top: "calc(env(safe-area-inset-top, 0px) + 66px)",
           }}
         >
-          {/* Priority 1: Pending Remote Approval Cards */}
-          {approvals.map((ap) => {
-            const remain = Math.max(0, ap.expires_at - nowSec);
-            const busy = decidingId === ap.id;
-            return (
-              <div
-                key={ap.id}
-                className="rounded-[24px] lg-sheet border border-[#E0312B]/25 p-3.5"
-              >
-                <div className="flex items-center justify-between gap-2 mb-1.5">
-                  <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[#C42520]">
-                    <ShieldAlert className="w-4 h-4" />
-                    高危操作等待手机审批
-                  </span>
-                  <span className="text-[12px] font-semibold tabular-nums px-2.5 py-0.5 rounded-full bg-[#FDECEB] text-[#C42520]">
-                    {remain}s
-                  </span>
-                </div>
-                <div className="text-[12px] text-[#515154] truncate mb-1.5">
-                  {ap.project_name ? `${ap.project_name} · ` : ""}
-                  {ap.conversation_title}
-                </div>
-                <div className="rounded-2xl bg-[#161920] text-[#EDF1F7] font-mono text-[12px] p-2.5 leading-relaxed break-all max-h-28 overflow-y-auto">
-                  {ap.command_preview || ap.tool_name}
-                </div>
-                <div className="mt-1.5 text-[11.5px] text-[#636366]">{ap.risk_reason}</div>
-                <div className="mt-3 grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => handleDecide(ap.id, "deny")}
-                    className="h-11 rounded-full bg-[#FDECEB] text-[#C42520] text-[13.5px] font-semibold active:scale-[0.98] cursor-pointer touch-manipulation"
-                  >
-                    拒绝执行
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => handleDecide(ap.id, "allow")}
-                    className="h-11 rounded-full bg-[#0071E3] text-white text-[13.5px] font-semibold shadow-[0_6px_16px_rgba(0,113,227,0.28)] inline-flex items-center justify-center gap-1 active:scale-[0.98] cursor-pointer touch-manipulation"
-                  >
-                    <Check className="w-4 h-4" />
-                    确认放行
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-
-          {/* Priority 2: Unread Task Notification Cards ONLY */}
+          {/* Unread Task Notification Cards ONLY */}
           <div className="rounded-[24px] lg-sheet p-3 space-y-2">
             <div className="flex items-center justify-between gap-2 px-1">
               <span className="text-[13.5px] font-semibold text-[#1D1D1F]">
@@ -238,7 +146,11 @@ export function FloatingBubble({
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 min-w-0">
-                        <span className="w-2 h-2 rounded-full bg-[#0071E3] shrink-0" />
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            item.kind === "task_error" ? "bg-[#E0312B]" : "bg-[#1F9D45]"
+                          }`}
+                        />
                         <span className="text-[13.5px] font-semibold text-[#1D1D1F] truncate">
                           {item.project_name || "Antigravity"} · {item.title}
                         </span>

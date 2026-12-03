@@ -1,5 +1,5 @@
 /* Service Worker for Antigravity Mobile PWA: instant app-shell boot + native iOS Web Push */
-const CACHE_NAME = "agy-mobile-shell-v12.2";
+const CACHE_NAME = "agy-mobile-shell-v12.10";
 const SHELL_URLS = ["/", "/manifest.webmanifest", "/icon.svg", "/apple-touch-icon.png"];
 
 self.addEventListener("install", (event) => {
@@ -120,21 +120,20 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Navigation / index.html: stale-while-revalidate with no-cache network fetch so updates never stick
+  // Navigation / index.html: strictly Network-First (no-store) so iOS standalone PWA
+  // ALWAYS loads the latest index.html without needing to swipe-kill the app.
+  // Falls back to cached shell only when completely offline.
   if (req.mode === "navigate" || url.pathname === "/") {
     event.respondWith(
-      caches.match("/").then((cached) => {
-        const net = fetch(new Request("/", { cache: "no-cache" }))
-          .then((resp) => {
-            if (resp.ok) {
-              const copy = resp.clone();
-              caches.open(CACHE_NAME).then((c) => c.put("/", copy));
-            }
-            return resp;
-          })
-          .catch(() => cached);
-        return cached || net;
-      })
+      fetch(new Request("/", { cache: "no-store" }))
+        .then((resp) => {
+          if (resp.ok) {
+            const copy = resp.clone();
+            caches.open(CACHE_NAME).then((c) => c.put("/", copy));
+          }
+          return resp;
+        })
+        .catch(() => caches.match("/").then((c) => c || Response.error()))
     );
   }
 });

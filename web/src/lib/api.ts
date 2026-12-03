@@ -333,9 +333,9 @@ export const api = {
       }
     ),
 
-  getSteps: (id: string, afterStep = -1, includeFull = false) =>
+  getSteps: (id: string, afterStep = -1, includeFull = false, limit = 60) =>
     apiFetch<StepsPayload>(
-      `/api/conversations/${encodeURIComponent(id)}/steps?after_step=${afterStep}&limit=250&include_full=${includeFull}`
+      `/api/conversations/${encodeURIComponent(id)}/steps?after_step=${afterStep}&limit=${limit}&include_full=${includeFull}`
     ),
 
   createConversation: (payload: {
@@ -529,6 +529,7 @@ export const api = {
     }) => void;
     onNotification?: (item: AgentNotification) => void;
     onNotificationsRead?: (data: { ids: string[]; conversation_id: string }) => void;
+    onConversationState?: (data: { conversation_id: string; run_state: string }) => void;
     onApprovalRequest?: (item: PendingApprovalItem) => void;
     onApprovalResolved?: (data: { id: string; decision: string }) => void;
     onCleared?: () => void;
@@ -593,6 +594,15 @@ export const api = {
         markAlive();
         try {
           handlers.onNotificationsRead?.(JSON.parse((ev as MessageEvent).data));
+        } catch {
+          // ignore
+        }
+      });
+      nextEs.addEventListener("conversation_state", (ev) => {
+        if (closed) return;
+        markAlive();
+        try {
+          handlers.onConversationState?.(JSON.parse((ev as MessageEvent).data));
         } catch {
           // ignore
         }
