@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { X } from "lucide-react";
+import { useI18n } from "../lib/i18n";
 
 interface ImageLightboxProps {
   url: string;
@@ -14,6 +15,7 @@ function getTouchDistance(t1: React.Touch, t2: React.Touch): number {
 }
 
 export function ImageLightbox({ url, onClose }: ImageLightboxProps) {
+  const { t } = useI18n();
   const [scale, setScale] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [dragDismiss, setDragDismiss] = useState({ x: 0, y: 0 });
@@ -217,7 +219,7 @@ export function ImageLightbox({ url, onClose }: ImageLightboxProps) {
             className="fixed top-0 inset-x-0 z-10 flex items-center justify-between px-4 safe-top pointer-events-none"
           >
             <div className="h-9 px-3 rounded-full bg-white/14 backdrop-blur-md border border-white/18 text-white/90 text-[12px] font-medium tabular-nums flex items-center">
-              {scale > 1.05 ? `${scale.toFixed(1)}×` : "双指缩放 · 下滑关闭"}
+              {scale > 1.05 ? `${scale.toFixed(1)}×` : t("lightbox.hint")}
             </div>
             <button
               type="button"
@@ -225,7 +227,7 @@ export function ImageLightbox({ url, onClose }: ImageLightboxProps) {
                 e.stopPropagation();
                 onClose();
               }}
-              aria-label="关闭大图预览"
+              aria-label={t("lightbox.close_aria")}
               className="pointer-events-auto w-11 h-11 rounded-full bg-white/16 backdrop-blur-md border border-white/25 text-white flex items-center justify-center active:scale-[0.94] cursor-pointer touch-manipulation"
             >
               <X className="w-5 h-5" />
@@ -241,7 +243,7 @@ export function ImageLightbox({ url, onClose }: ImageLightboxProps) {
           >
             <img
               src={url}
-              alt="原图预览"
+              alt={t("lightbox.alt")}
               onClick={(e) => e.stopPropagation()}
               draggable={false}
               style={{

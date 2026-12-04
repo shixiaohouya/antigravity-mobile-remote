@@ -8,6 +8,7 @@ import {
   formatLimitK,
   prettifyModel,
 } from "../lib/format";
+import { useI18n } from "../lib/i18n";
 
 interface ContextPopoverProps {
   open: boolean;
@@ -22,6 +23,7 @@ export function ContextPopover({
   context,
   onCompact,
 }: ContextPopoverProps) {
+  const { t } = useI18n();
   const [confirming, setConfirming] = useState(false);
   const [compacting, setCompacting] = useState(false);
 
@@ -88,7 +90,7 @@ export function ContextPopover({
                 setConfirming(false);
                 onClose();
               }}
-              aria-label="关闭上下文面板"
+              aria-label={t("ctx.close_aria")}
               className="w-9 h-9 rounded-full flex items-center justify-center text-[#515154] bg-white/70 hover:bg-white cursor-pointer touch-manipulation"
             >
               <X className="w-4 h-4" />
@@ -99,9 +101,9 @@ export function ContextPopover({
           <div className="rounded-[20px] bg-white/85 border border-white/95 shadow-[inset_0_1px_0_rgba(255,255,255,0.95)] p-3.5">
             <div className="flex items-center justify-between gap-2 mb-2.5">
               <div className="flex items-center gap-2">
-                <span className="text-[13.5px] font-medium text-[#515154]">上下文</span>
+                <span className="text-[13.5px] font-medium text-[#515154]">{t("ctx.title")}</span>
                 <span className="text-[12px] font-semibold tabular-nums px-2.5 py-0.5 rounded-full bg-[#E8F2FD] text-[#0058B3]">
-                  缓存 {cachePct}%
+                  {t("ctx.cache_pct", { pct: cachePct })}
                 </span>
               </div>
               <span className="text-[13px] font-medium tabular-nums text-[#515154]">
@@ -111,7 +113,7 @@ export function ContextPopover({
 
             {/* Usage progress bar */}
             <div className="flex items-center gap-3 mb-3.5">
-              <span className="text-[13px] text-[#515154] shrink-0">已使用</span>
+              <span className="text-[13px] text-[#515154] shrink-0">{t("ctx.used")}</span>
               <div className="flex-1 h-2 rounded-full bg-[#0F172A]/8 overflow-hidden">
                 <div
                   className="h-full rounded-full transition-[width] duration-300"
@@ -133,25 +135,25 @@ export function ContextPopover({
             {/* 2x2 exact metrics */}
             <div className="grid grid-cols-2 gap-2">
               <div className="rounded-2xl bg-[#F2F5FA]/90 px-3 py-2.5">
-                <div className="text-[12px] text-[#515154]">缓存读取</div>
+                <div className="text-[12px] text-[#515154]">{t("ctx.cache_read")}</div>
                 <div className="text-[16px] font-semibold tabular-nums text-[#1D1D1F] mt-0.5">
                   {formatExactInt(context?.cache_read_tokens)}
                 </div>
               </div>
               <div className="rounded-2xl bg-[#F2F5FA]/90 px-3 py-2.5">
-                <div className="text-[12px] text-[#515154]">本次输入</div>
+                <div className="text-[12px] text-[#515154]">{t("ctx.last_input")}</div>
                 <div className="text-[16px] font-semibold tabular-nums text-[#1D1D1F] mt-0.5">
                   {formatExactInt(context?.last_input_tokens)}
                 </div>
               </div>
               <div className="rounded-2xl bg-[#F2F5FA]/90 px-3 py-2.5">
-                <div className="text-[12px] text-[#515154]">本次输出</div>
+                <div className="text-[12px] text-[#515154]">{t("ctx.last_output")}</div>
                 <div className="text-[16px] font-semibold tabular-nums text-[#1D1D1F] mt-0.5">
                   {formatExactInt(context?.last_output_tokens)}
                 </div>
               </div>
               <div className="rounded-2xl bg-[#F2F5FA]/90 px-3 py-2.5">
-                <div className="text-[12px] text-[#515154]">累计消耗</div>
+                <div className="text-[12px] text-[#515154]">{t("ctx.cumulative")}</div>
                 <div className="text-[16px] font-semibold tabular-nums text-[#1D1D1F] mt-0.5">
                   {formatExactInt(context?.cumulative_total_tokens)}
                 </div>
@@ -162,7 +164,10 @@ export function ContextPopover({
           {/* Footer action: one-tap /compact */}
           <div className="mt-3 flex items-center justify-between gap-2">
             <span className="text-[12px] text-[#636366] tabular-nums">
-              共 {context?.user_turns || 0} 轮对话 · {context?.model_calls || 0} 次调用
+              {t("ctx.summary", {
+                turns: context?.user_turns || 0,
+                calls: context?.model_calls || 0,
+              })}
             </span>
             <button
               type="button"
@@ -176,10 +181,10 @@ export function ContextPopover({
             >
               <Minimize2 className="w-3.5 h-3.5" />
               {compacting
-                ? "正在压缩…"
+                ? t("ctx.compacting")
                 : confirming
-                ? "再点确认压缩 (/compact)"
-                : "压缩上下文"}
+                ? t("ctx.compact_confirm")
+                : t("ctx.compact")}
             </button>
           </div>
         </motion.div>

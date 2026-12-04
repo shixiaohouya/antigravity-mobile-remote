@@ -807,3 +807,90 @@ def test_subagent_stop_skipped_and_activity_sync_and_read_on_steps(tmp_path: Pat
         assert big_resp.headers.get("content-encoding") == "gzip"
 
 
+def test_fast_quick_sync_single_flight_and_ls_status_cache(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    import time as _time
+
+    monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:59999")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "fake-csrf")
+
+    cfg = _make_test_settings(tmp_path)
+    app = create_app(cfg)
+
+    live_calls: list[dict[str, object]] = []
+    status_calls = 0
+
+    async def fake_list_live(
+        *,
+        page_size: int = 100,
+        max_pages: int = 5,
+        include_archived: bool = False,
+        timeout: float = 15.0,
+    ):
+        live_calls.append(
+            {
+                "page_size": page_size,
+                "max_pages": max_pages,
+                "include_archived": include_archived,
+                "timeout": timeout,
+            }
+        )
+        await asyncio.sleep(0.05)
+        return [
+            {
+                "id": "fast-conv-1",
+                "metadata": {"projectId": "", "createTime": "2026-12-05T01:00:00Z"},
+                "annotations": {"title": "极速快扫验证会话"},
+                "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-05T01:00:00Z"},
+            }
+        ]
+
+    async def fake_call_service(method: str, payload: dict, timeout: float = 15.0):
+        nonlocal status_calls
+        status_calls += 1
+        app.state.bridge._ls_status_cache = {
+            "ls_configured": True,
+            "ls_address": "127.0.0.1:59999",
+            "ls_reachable": True,
+            "agentapi_bin": cfg.agentapi_bin,
+            "agentapi_available": True,
+            "error": "",
+        }
+        app.state.bridge._ls_status_cache_addr = "127.0.0.1:59999"
+        app.state.bridge._ls_status_cache_ts = _time.monotonic()
+        return {"conversations": []}
+
+    monkeypatch.setattr(app.state.bridge, "list_conversations_live", fake_list_live)
+    monkeypatch.setattr(app.state.bridge, "_call_conversation_service", fake_call_service)
+
+    with TestClient(app) as client:
+        pin = app.state.auth.get_active_pairing()["pin"]
+        token = client.post("/api/auth/pair", json={"pin": pin, "device_name": "Phone"}).json()["token"]
+        headers = {"X-AGY-Token": token}
+
+        # Clear startup calls so we measure foreground refresh cleanly
+        live_calls.clear()
+        status_calls = 0
+
+        # 1. Foreground refresh uses fast page_size=20, max_pages=1, include_archived=True
+        r1 = client.get("/api/conversations?limit=50&refresh=true", headers=headers)
+        assert r1.status_code == 200
+        assert any(c["id"] == "fast-conv-1" for c in r1.json()["conversations"])
+
+        # Immediate second refresh within 1.5s cooldown reuses single-flight result (no duplicate LS hit)
+        r2 = client.get("/api/projects/grouped?per_project=3&refresh=true", headers=headers)
+        assert r2.status_code == 200
+        quick_calls = [c for c in live_calls if c["page_size"] == 20 and c["max_pages"] == 1]
+        assert len(quick_calls) <= 1
+        for c in quick_calls:
+            assert c["include_archived"] is True
+
+        # 2. /api/system/status caches LS probe for 10s (second call hits cache -> still 1 RPC total)
+        s1 = client.get("/api/system/status", headers=headers)
+        s2 = client.get("/api/system/status", headers=headers)
+        assert s1.status_code == 200 and s2.status_code == 200
+        assert s2.json()["desktop_bridge"]["ls_reachable"] is True
+        assert status_calls <= 1
+
+
+

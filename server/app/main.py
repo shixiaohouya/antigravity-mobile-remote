@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import mimetypes
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
@@ -148,25 +149,80 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     push_mgr = WebPushManager(cfg.data_dir / "webpush.json")
     faceid_mgr = FaceIdLockManager(cfg.data_dir / "webauthn.json")
 
-    sync_lock = asyncio.Lock()
+    deep_sync_lock = asyncio.Lock()
+    quick_sync_task: Optional[asyncio.Task[dict[str, Any]]] = None
+    last_quick_sync_ts: float = 0.0
+    last_quick_sync_result: dict[str, Any] = {}
 
-    async def full_sync(*, force_live: bool = True, max_pages: int = 3) -> dict[str, Any]:
-        async with sync_lock:
+    async def _run_quick_sync_once(*, page_size: int = 20) -> dict[str, Any]:
+        nonlocal last_quick_sync_ts, last_quick_sync_result
+        projects_map = await asyncio.to_thread(store.sync_projects)
+        live_merged = 0
+        ls_error = ""
+        try:
+            live_items = await bridge.list_conversations_live(
+                page_size=page_size,
+                max_pages=1,
+                include_archived=True,
+                timeout=4.5,
+            )
+            live_merged = await asyncio.to_thread(
+                store.merge_live_conversations, live_items, projects_map
+            )
+        except Exception as exc:
+            ls_error = str(exc)
+        t_stats = await asyncio.to_thread(store.sync_transcripts)
+        res = {
+            "mode": "quick",
+            "projects": len(projects_map),
+            "live_merged": live_merged,
+            "transcripts_scanned": t_stats["scanned"],
+            "transcripts_parsed": t_stats["parsed"],
+            "ls_error": ls_error,
+        }
+        last_quick_sync_ts = time.monotonic()
+        last_quick_sync_result = res
+        return res
+
+    async def quick_sync(*, force: bool = True, page_size: int = 20) -> dict[str, Any]:
+        """Fast single-flight foreground sync (~0.7s): never blocked by deep background sync."""
+        nonlocal quick_sync_task
+        now = time.monotonic()
+        # Coalesce bursts (e.g., concurrent conversations + projects/grouped refresh=true)
+        if quick_sync_task is not None and not quick_sync_task.done():
+            return await asyncio.shield(quick_sync_task)
+        if last_quick_sync_result and (now - last_quick_sync_ts) < (1.5 if force else 10.0):
+            return dict(last_quick_sync_result)
+
+        task = asyncio.create_task(_run_quick_sync_once(page_size=page_size))
+        quick_sync_task = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if quick_sync_task is task and task.done():
+                quick_sync_task = None
+
+    async def deep_sync(*, max_pages: int = 3) -> dict[str, Any]:
+        """Low-frequency deep historical sync (startup + every 5 min); isolated from quick_sync."""
+        async with deep_sync_lock:
             projects_map = await asyncio.to_thread(store.sync_projects)
             live_merged = 0
             ls_error = ""
-            if force_live:
-                try:
-                    live_items = await bridge.list_conversations_live(
-                        page_size=100, max_pages=max_pages, include_archived=True
-                    )
-                    live_merged = await asyncio.to_thread(
-                        store.merge_live_conversations, live_items, projects_map
-                    )
-                except Exception as exc:
-                    ls_error = str(exc)
+            try:
+                live_items = await bridge.list_conversations_live(
+                    page_size=100,
+                    max_pages=max_pages,
+                    include_archived=True,
+                    timeout=18.0,
+                )
+                live_merged = await asyncio.to_thread(
+                    store.merge_live_conversations, live_items, projects_map
+                )
+            except Exception as exc:
+                ls_error = str(exc)
             t_stats = await asyncio.to_thread(store.sync_transcripts)
             return {
+                "mode": "deep",
                 "projects": len(projects_map),
                 "live_merged": live_merged,
                 "transcripts_scanned": t_stats["scanned"],
@@ -175,14 +231,30 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             }
 
     async def _background_sync_loop() -> None:
-        first_bg = True
+        last_deep_ts = 0.0
+        # 1. Instant fast sync on boot (~0.7s) so fresh state is available immediately
+        try:
+            await quick_sync(force=True)
+        except Exception:
+            pass
+        # 2. One initial deep sync in background without blocking foreground quick_sync
+        try:
+            await deep_sync(max_pages=4)
+            last_deep_ts = time.monotonic()
+        except Exception:
+            pass
+
         while True:
+            await asyncio.sleep(30)
             try:
-                await full_sync(force_live=True, max_pages=6 if first_bg else 2)
-                first_bg = False
+                now = time.monotonic()
+                if (now - last_deep_ts) >= 300.0:
+                    await deep_sync(max_pages=3)
+                    last_deep_ts = time.monotonic()
+                else:
+                    await quick_sync(force=False)
             except Exception:
                 pass
-            await asyncio.sleep(15)
 
     def _cleanup_subagent_unread() -> int:
         def _is_phantom(n: dict[str, Any]) -> bool:
@@ -244,7 +316,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     app = FastAPI(
         title="Antigravity Mobile Bridge",
-        version="1.3.0",
+        version="1.4.0",
         lifespan=lifespan,
     )
     app.state.settings = cfg
@@ -278,7 +350,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return {
             "ok": True,
             "service": "antigravity-mobile-bridge",
-            "version": "1.3.0",
+            "version": "1.4.0",
         }
 
     @app.post("/api/runtime/heartbeat")
@@ -574,8 +646,13 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         }
 
     @app.post("/api/system/sync")
-    async def trigger_sync(_device: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
-        return await full_sync(force_live=True)
+    async def trigger_sync(
+        deep: bool = Query(default=False),
+        _device: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        if deep:
+            return await deep_sync(max_pages=3)
+        return await quick_sync(force=True)
 
     @app.get("/api/projects")
     async def list_projects(_device: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
@@ -591,7 +668,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     ) -> dict[str, Any]:
         """Return Antigravity-style vertical project groups with latest N conversations each."""
         if refresh:
-            await full_sync(force_live=True)
+            await quick_sync(force=True)
         groups = await asyncio.to_thread(
             store.list_grouped_by_project,
             per_project=per_project,
@@ -776,7 +853,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         _device: dict[str, Any] = Depends(require_auth),
     ) -> dict[str, Any]:
         if refresh:
-            await full_sync(force_live=True)
+            await quick_sync(force=True)
         items = await asyncio.to_thread(
             store.list_conversations,
             project_id=project_id,

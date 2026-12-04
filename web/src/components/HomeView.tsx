@@ -7,6 +7,7 @@ import {
   ChevronDown,
   Clock,
   FolderOpen,
+  Languages,
   Layers,
   Loader2,
   LogOut,
@@ -30,6 +31,7 @@ import type {
 } from "../types";
 import { api, detectConnectionKind, type ConnectionState } from "../lib/api";
 import { formatRelativeTime } from "../lib/format";
+import { localizeProjectName, translate, useI18n, type LangPref } from "../lib/i18n";
 import { SwipeableRow } from "./SwipeableRow";
 
 interface HomeViewProps {
@@ -42,6 +44,7 @@ interface HomeViewProps {
   onOpenNewChat: (presetProjectId?: string) => void;
   onRefresh: () => Promise<void>;
   onHardReload: () => Promise<void>;
+  onToast?: (msg: string) => void;
   updateAvailable: boolean;
   syncing: boolean;
   connectionState: ConnectionState;
@@ -81,6 +84,7 @@ export function HomeView({
   onOpenNewChat,
   onRefresh,
   onHardReload,
+  onToast,
   updateAvailable,
   syncing,
   connectionState,
@@ -124,8 +128,9 @@ export function HomeView({
     startX: 0,
     lastPull: 0,
   });
+  const { lang, pref, setPref, toggleLang, t } = useI18n();
   const actionDragControls = useDragControls();
-  const conn = detectConnectionKind();
+  const conn = detectConnectionKind(lang);
 
   // Restore exact scroll position synchronously when returning to foreground
   useLayoutEffect(() => {
@@ -357,8 +362,8 @@ export function HomeView({
       <header className="shrink-0 bg-gradient-to-b from-[#F2F5FA]/95 via-[#F2F5FA]/80 to-transparent backdrop-blur-md safe-top px-3.5 pb-2.5 z-30">
         <div className="flex items-center justify-between gap-1.5">
           <div className="flex items-center gap-1.5 min-w-0">
-            <h1 className="text-[18.5px] font-semibold tracking-tight text-[#1D1D1F] shrink-0">
-              AGY 遥控
+            <h1 className="text-[18px] font-semibold tracking-tight text-[#1D1D1F] shrink-0">
+              {t("app.brand_home")}
             </h1>
             <button
               type="button"
@@ -376,7 +381,7 @@ export function HomeView({
                     : "bg-[#1F9D45]"
                 }`}
               />
-              {connectionState === "reconnecting" ? "重连中" : conn.shortLabel}
+              {connectionState === "reconnecting" ? t("conn.reconnecting") : conn.shortLabel}
               {runningCount > 0 && connectionState !== "reconnecting" && (
                 <span className="text-[11px] tabular-nums text-[#0058B3]">
                   ·{runningCount}
@@ -385,12 +390,24 @@ export function HomeView({
             </button>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 shrink-0">
             {notificationBell}
             <button
               type="button"
+              onClick={() => {
+                const next = toggleLang();
+                onToast?.(translate("lang.switched_toast", undefined, next));
+              }}
+              aria-label={t("lang.switch_aria")}
+              title={t("lang.switch_aria")}
+              className="w-11 h-11 rounded-full lg-pill flex items-center justify-center text-[12.5px] font-semibold tracking-tight text-[#1D1D1F] active:scale-[0.94] transition-transform cursor-pointer touch-manipulation"
+            >
+              {lang === "zh" ? "EN" : "中"}
+            </button>
+            <button
+              type="button"
               onClick={() => onRefresh()}
-              aria-label="刷新桌面会话"
+              aria-label={t("home.refresh_aria")}
               className="w-11 h-11 rounded-full lg-pill flex items-center justify-center text-[#515154] active:scale-[0.94] transition-transform cursor-pointer touch-manipulation"
             >
               <RefreshCw className={`w-4 h-4 ${syncing ? "animate-spin text-[#0071E3]" : ""}`} />
@@ -401,7 +418,7 @@ export function HomeView({
               className="inline-flex items-center gap-1 h-11 px-3.5 rounded-full bg-[#0071E3] text-white text-[13.5px] font-semibold shadow-[0_6px_16px_rgba(0,113,227,0.28)] active:scale-[0.96] transition-transform cursor-pointer touch-manipulation"
             >
               <Plus className="w-4 h-4" />
-              新建
+              {t("home.new")}
             </button>
           </div>
         </div>
@@ -413,36 +430,66 @@ export function HomeView({
               <div className="flex items-center justify-between">
                 <span className="inline-flex items-center gap-1.5 font-semibold text-[#1D1D1F]">
                   <Server className="w-3.5 h-3.5 text-[#0071E3]" />
-                  {systemStatus?.hostname || "Mac 桌面端"}
+                  {systemStatus?.hostname || t("conn.mac_default")}
                 </span>
                 <span className="text-[11.5px] font-medium text-[#167936]">
                   {systemStatus?.desktop_bridge.ls_reachable
-                    ? "桌面端已联通"
-                    : "仅本地日志模式"}
+                    ? t("conn.desktop_connected")
+                    : t("conn.local_log_only")}
                 </span>
               </div>
               {systemStatus?.bonjour_url && (
                 <div className="font-mono text-[11.5px] text-[#636366] truncate">
-                  局域网固定：{systemStatus.bonjour_url}
+                  {t("conn.bonjour_label")}{systemStatus.bonjour_url}
                 </div>
               )}
               {systemStatus?.lan_url && (
                 <div className="font-mono text-[11.5px] text-[#636366] truncate">
-                  当前 Wi-Fi：{systemStatus.lan_url}
+                  {t("conn.lan_label")}{systemStatus.lan_url}
                 </div>
               )}
 
-              {/* System Push Notifications & Face ID Biometric Lock controls */}
+              {/* Language, System Push Notifications & Face ID Biometric Lock controls */}
               <div className="pt-2 space-y-2 border-t border-[#0F172A]/8">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0 flex items-center gap-2">
+                    <Languages className="w-4 h-4 text-[#0071E3] shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-[12.5px] font-semibold text-[#1D1D1F]">
+                        {t("lang.title")}
+                      </div>
+                      <div className="text-[11px] text-[#636366] truncate">
+                        {t("lang.subtitle")}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="shrink-0 inline-flex p-0.5 rounded-full bg-[#F2F5FA] border border-[#0F172A]/6">
+                    {(["auto", "zh", "en"] as LangPref[]).map((opt) => (
+                      <button
+                        key={opt}
+                        type="button"
+                        onClick={() => setPref(opt)}
+                        className={`h-7 px-2.5 rounded-full text-[11px] font-semibold transition-colors cursor-pointer touch-manipulation ${
+                          pref === opt
+                            ? "bg-white text-[#0058B3] shadow-[0_1px_4px_rgba(15,23,42,0.10)]"
+                            : "text-[#515154]"
+                        }`}
+                      >
+                        {opt === "auto" ? t("lang.auto") : opt === "zh" ? t("lang.zh") : t("lang.en")}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0 flex items-center gap-2">
                     <BellRing className="w-4 h-4 text-[#0071E3] shrink-0" />
                     <div className="min-w-0">
                       <div className="text-[12.5px] font-semibold text-[#1D1D1F]">
-                        锁屏系统推送通知
+                        {t("settings.push_title")}
                       </div>
                       <div className="text-[11px] text-[#636366] truncate">
-                        任务完成/审批直推 iPhone 横幅（需 HTTPS 主屏幕）
+                        {t("settings.push_sub")}
                       </div>
                     </div>
                   </div>
@@ -454,7 +501,7 @@ export function HomeView({
                         onClick={() => void onTestPush()}
                         className="h-8 px-2.5 rounded-full bg-[#F2F5FA] text-[11.5px] font-semibold text-[#0058B3] active:scale-[0.96] cursor-pointer touch-manipulation"
                       >
-                        测试
+                        {t("settings.push_test")}
                       </button>
                     )}
                     <button
@@ -467,7 +514,11 @@ export function HomeView({
                           : "bg-[#0071E3] text-white"
                       }`}
                     >
-                      {pushBusy ? "处理中…" : pushEnabled ? "已开启" : "开启"}
+                      {pushBusy
+                        ? t("settings.status_busy")
+                        : pushEnabled
+                        ? t("settings.status_on")
+                        : t("settings.status_enable")}
                     </button>
                   </div>
                 </div>
@@ -477,10 +528,10 @@ export function HomeView({
                     <ScanFace className="w-4 h-4 text-[#0071E3] shrink-0" />
                     <div className="min-w-0">
                       <div className="text-[12.5px] font-semibold text-[#1D1D1F]">
-                        Face ID 应用锁
+                        {t("settings.faceid_title")}
                       </div>
                       <div className="text-[11px] text-[#636366] truncate">
-                        重开或切后台返回自动刷脸解锁（需 HTTPS）
+                        {t("settings.faceid_sub")}
                       </div>
                     </div>
                   </div>
@@ -494,7 +545,11 @@ export function HomeView({
                         : "bg-[#F2F5FA] text-[#1D1D1F]"
                     }`}
                   >
-                    {faceIdBusy ? "验证中…" : faceIdEnabled ? "已开启" : "开启"}
+                    {faceIdBusy
+                      ? t("settings.status_verifying")
+                      : faceIdEnabled
+                      ? t("settings.status_on")
+                      : t("settings.status_enable")}
                   </button>
                 </div>
               </div>
@@ -509,7 +564,7 @@ export function HomeView({
                   className="inline-flex items-center gap-1.5 h-9 px-3 rounded-full bg-[#E8F2FD] text-[12px] font-semibold text-[#0058B3] active:scale-[0.97] cursor-pointer touch-manipulation"
                 >
                   <RotateCw className="w-3.5 h-3.5" />
-                  更新并重载
+                  {t("home.update_reload")}
                 </button>
                 <button
                   type="button"
@@ -517,7 +572,7 @@ export function HomeView({
                   className="inline-flex items-center gap-1.5 h-9 px-3 rounded-full bg-[#FDECEB] text-[12px] font-semibold text-[#C42520] active:scale-[0.97] cursor-pointer touch-manipulation"
                 >
                   <LogOut className="w-3.5 h-3.5" />
-                  退出绑定
+                  {t("home.unpair")}
                 </button>
               </div>
             </div>
@@ -532,7 +587,7 @@ export function HomeView({
             className="mt-2 w-full h-10 px-3.5 rounded-full bg-[#0071E3] text-white text-[12.5px] font-semibold shadow-[0_6px_16px_rgba(0,113,227,0.26)] flex items-center justify-center gap-1.5 active:scale-[0.98] cursor-pointer touch-manipulation"
           >
             <RotateCw className="w-3.5 h-3.5" />
-            检测到新版本，点此直接更新（无需划掉 App）
+            {t("home.update_banner")}
           </button>
         )}
 
@@ -544,14 +599,14 @@ export function HomeView({
               type="search"
               value={searchText}
               onChange={(e) => setSearchText(e.target.value)}
-              placeholder="搜索会话…"
+              placeholder={t("home.search_placeholder")}
               className="w-full h-11 pl-9.5 pr-9 rounded-full lg-pill text-[16px] text-[#1D1D1F] placeholder:text-[#636366] focus:outline-none focus:ring-2 focus:ring-[#0071E3]/25 focus:border-[#0071E3]/45"
             />
             {searchText && (
               <button
                 type="button"
                 onClick={() => setSearchText("")}
-                aria-label="清空搜索"
+                aria-label={t("home.search_clear_aria")}
                 className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-[#0F172A]/8 flex items-center justify-center text-[#515154] cursor-pointer touch-manipulation"
               >
                 <X className="w-3.5 h-3.5" />
@@ -561,7 +616,7 @@ export function HomeView({
 
           <div
             role="tablist"
-            aria-label="列表排列方式"
+            aria-label={t("home.view_tablist_aria")}
             className="shrink-0 inline-flex p-1 rounded-full bg-[#0F172A]/6 backdrop-blur-md border border-white/60"
           >
             <button
@@ -576,7 +631,7 @@ export function HomeView({
               }`}
             >
               <Layers className="w-3.5 h-3.5" />
-              按项目
+              {t("home.view_projects")}
             </button>
             <button
               type="button"
@@ -590,7 +645,7 @@ export function HomeView({
               }`}
             >
               <Clock className="w-3.5 h-3.5" />
-              按时间
+              {t("home.view_recent")}
             </button>
           </div>
         </div>
@@ -624,17 +679,17 @@ export function HomeView({
               {pullRefreshing ? (
                 <>
                   <RefreshCw className="w-3.5 h-3.5 text-[#0071E3] animate-spin" />
-                  正在同步最新会话…
+                  {t("pull.syncing")}
                 </>
               ) : pullY >= 56 ? (
                 <>
                   <ArrowDown className="w-3.5 h-3.5 text-[#0071E3] rotate-180 transition-transform" />
-                  松手立即刷新
+                  {t("pull.release")}
                 </>
               ) : (
                 <>
                   <ArrowDown className="w-3.5 h-3.5 text-[#636366] transition-transform" />
-                  下拉增量刷新
+                  {t("pull.down")}
                 </>
               )}
             </div>
@@ -648,9 +703,9 @@ export function HomeView({
             <div className="flex items-center justify-between px-3.5 py-2 bg-[#E8F2FD]/65 border-b border-[#0071E3]/10">
               <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#0058B3]">
                 <Pin className="w-3.5 h-3.5 text-[#0071E3]" />
-                置顶与星标（{priorityConversations.length}）
+                {t("home.pinned_title", { count: priorityConversations.length })}
               </span>
-              <span className="text-[11px] text-[#515154]">左滑快速管理</span>
+              <span className="text-[11px] text-[#515154]">{t("home.swipe_hint")}</span>
             </div>
             <div className="divide-y divide-[#0F172A]/6">
               {priorityConversations.map((conv) => {
@@ -677,12 +732,14 @@ export function HomeView({
                           {isRunning ? (
                             <Loader2
                               className="w-3.5 h-3.5 text-[#0071E3] animate-spin shrink-0"
-                              aria-label="运行中"
+                              aria-label={t("home.state_running")}
                             />
                           ) : unreadKind ? (
                             <span
                               aria-label={
-                                unreadKind === "task_error" ? "运行异常未读" : "已完成未读"
+                                unreadKind === "task_error"
+                                  ? t("home.state_error_unread")
+                                  : t("home.state_done_unread")
                               }
                               className={`w-2.5 h-2.5 rounded-full shrink-0 ${
                                 unreadKind === "task_error"
@@ -702,13 +759,13 @@ export function HomeView({
                           </span>
                         </div>
                         <span className="text-[11px] tabular-nums text-[#636366] shrink-0">
-                          {formatRelativeTime(conv.updated_at)}
+                          {formatRelativeTime(conv.updated_at, lang)}
                         </span>
                       </button>
                       <button
                         type="button"
                         onClick={(e) => openActionMenu(conv, e)}
-                        aria-label={`管理会话 ${conv.title}`}
+                        aria-label={t("home.manage_conv_aria", { title: conv.title })}
                         className="w-9 h-9 rounded-full flex items-center justify-center text-[#636366] hover:bg-[#0F172A]/6 shrink-0 cursor-pointer touch-manipulation"
                       >
                         <MoreHorizontal className="w-4 h-4" />
@@ -724,7 +781,7 @@ export function HomeView({
         {viewMode === "projects" ? (
           filteredGroups.length === 0 ? (
             !searchText && syncing ? (
-              <div className="space-y-3" aria-label="正在加载项目列表">
+              <div className="space-y-3" aria-label={t("home.loading_projects_aria")}>
                 {[0, 1, 2].map((i) => (
                   <div key={i} className="lg-card rounded-[22px] p-4 space-y-3">
                     <div className="flex items-center gap-2">
@@ -744,10 +801,12 @@ export function HomeView({
                 <FolderOpen className="w-5 h-5" />
               </div>
               <p className="text-[15px] font-semibold text-[#1D1D1F]">
-                {searchText ? "没有匹配的项目或会话" : "正在同步桌面端项目列表…"}
+                {searchText ? t("home.empty_projects_search") : t("home.empty_projects_syncing")}
               </p>
               <p className="text-[12.5px] text-[#636366] mt-1">
-                {searchText ? "换个关键词试试" : "也可以点右上角「新建」直接发指令给电脑"}
+                {searchText
+                  ? t("home.empty_projects_search_hint")
+                  : t("home.empty_projects_new_hint")}
               </p>
             </div>
             )
@@ -790,19 +849,19 @@ export function HomeView({
                     >
                       <FolderOpen className="w-4 h-4 text-[#0071E3] shrink-0" />
                       <span className="text-[14px] font-semibold text-[#1D1D1F] truncate">
-                        {group.project_name}
+                        {localizeProjectName(group.project_name, group.project_id, lang)}
                       </span>
                       {groupHasRunning ? (
                         <Loader2
                           className="w-3.5 h-3.5 text-[#0071E3] animate-spin shrink-0"
-                          aria-label="项目内有会话正在运行"
+                          aria-label={t("home.group_running")}
                         />
                       ) : groupUnreadKind ? (
                         <span
                           aria-label={
                             groupUnreadKind === "task_error"
-                              ? "项目内有运行异常未读"
-                              : "项目内有已完成未读"
+                              ? t("home.group_error_unread")
+                              : t("home.group_done_unread")
                           }
                           className={`w-2 h-2 rounded-full shrink-0 ${
                             groupUnreadKind === "task_error"
@@ -818,7 +877,9 @@ export function HomeView({
                         <button
                           type="button"
                           onClick={() => onOpenNewChat(group.project_id)}
-                          aria-label={`在 ${group.project_name} 中新建会话`}
+                          aria-label={t("home.new_in_project_aria", {
+                            project: localizeProjectName(group.project_name, group.project_id, lang),
+                          })}
                           className="w-8 h-8 rounded-full hover:bg-[#E8F2FD] active:scale-[0.94] flex items-center justify-center text-[#0071E3] cursor-pointer touch-manipulation"
                         >
                           <Plus className="w-4 h-4" />
@@ -829,7 +890,9 @@ export function HomeView({
                         onClick={() =>
                           setCollapsedProjects((prev) => ({ ...prev, [key]: !prev[key] }))
                         }
-                        aria-label={isCollapsed ? "展开项目会话" : "折叠项目会话"}
+                        aria-label={
+                          isCollapsed ? t("home.expand_project_aria") : t("home.collapse_project_aria")
+                        }
                         className="w-8 h-8 rounded-full hover:bg-[#0F172A]/6 flex items-center justify-center text-[#636366] cursor-pointer touch-manipulation"
                       >
                         <ChevronDown
@@ -875,14 +938,14 @@ export function HomeView({
                                   {isRunning ? (
                                     <Loader2
                                       className="w-3.5 h-3.5 text-[#0071E3] animate-spin shrink-0"
-                                      aria-label="运行中"
+                                      aria-label={t("home.state_running")}
                                     />
                                   ) : unreadKind ? (
                                     <span
                                       aria-label={
                                         unreadKind === "task_error"
-                                          ? "运行异常未读"
-                                          : "已完成未读"
+                                          ? t("home.state_error_unread")
+                                          : t("home.state_done_unread")
                                       }
                                       className={`w-2.5 h-2.5 rounded-full shrink-0 ${
                                         unreadKind === "task_error"
@@ -902,13 +965,13 @@ export function HomeView({
                                   </span>
                                 </div>
                                 <span className="text-[11px] tabular-nums text-[#636366] shrink-0">
-                                  {formatRelativeTime(conv.updated_at)}
+                                  {formatRelativeTime(conv.updated_at, lang)}
                                 </span>
                               </button>
                               <button
                                 type="button"
                                 onClick={(e) => openActionMenu(conv, e)}
-                                aria-label={`管理会话 ${conv.title}`}
+                                aria-label={t("home.manage_conv_aria", { title: conv.title })}
                                 className="w-9 h-9 rounded-full flex items-center justify-center text-[#636366] hover:bg-[#0F172A]/6 shrink-0 cursor-pointer touch-manipulation"
                               >
                                 <MoreHorizontal className="w-4 h-4" />
@@ -928,10 +991,12 @@ export function HomeView({
                           className="w-full py-2 text-center text-[12px] font-medium text-[#0058B3] bg-white/50 hover:bg-[#E8F2FD]/55 border-t border-[#0F172A]/6 cursor-pointer touch-manipulation"
                         >
                           {isLoadingMore
-                            ? "正在加载全部会话…"
+                            ? t("home.loading_all_convs")
                             : isExpandedAll
-                            ? "收起至最近 3 个"
-                            : `展开更多（还有 ${Math.max(0, group.total_count - displayItems.length)} 个会话）`}
+                            ? t("home.collapse_to_3")
+                            : t("home.expand_more", {
+                                count: Math.max(0, group.total_count - displayItems.length),
+                              })}
                         </button>
                       )}
                     </div>
@@ -942,7 +1007,7 @@ export function HomeView({
           )
         ) : filteredFlat.length === 0 ? (
           !searchText && syncing ? (
-            <div className="space-y-3" aria-label="正在加载会话列表">
+            <div className="space-y-3" aria-label={t("home.loading_convs_aria")}>
               {[0, 1, 2, 3].map((i) => (
                 <div key={i} className="lg-card rounded-[22px] p-4 space-y-2.5">
                   <div className="h-3.5 w-24 rounded-full agy-skeleton" />
@@ -957,7 +1022,7 @@ export function HomeView({
               <FolderOpen className="w-5 h-5" />
             </div>
             <p className="text-[15px] font-semibold text-[#1D1D1F]">
-              {searchText ? "没有匹配的会话" : "正在同步桌面端会话…"}
+              {searchText ? t("home.empty_convs_search") : t("home.empty_convs_syncing")}
             </p>
           </div>
           )
@@ -991,12 +1056,14 @@ export function HomeView({
                       {isRunning ? (
                         <Loader2
                           className="w-3.5 h-3.5 text-[#0071E3] animate-spin shrink-0"
-                          aria-label="运行中"
+                          aria-label={t("home.state_running")}
                         />
                       ) : unreadKind ? (
                         <span
                           aria-label={
-                            unreadKind === "task_error" ? "运行异常未读" : "已完成未读"
+                            unreadKind === "task_error"
+                              ? t("home.state_error_unread")
+                              : t("home.state_done_unread")
                           }
                           className={`w-2.5 h-2.5 rounded-full shrink-0 ${
                             unreadKind === "task_error"
@@ -1014,19 +1081,19 @@ export function HomeView({
                       </span>
                     </div>
                     <span className="text-[11px] tabular-nums text-[#636366] shrink-0">
-                      {formatRelativeTime(conv.updated_at)}
+                      {formatRelativeTime(conv.updated_at, lang)}
                     </span>
                   </div>
                   {conv.project_name && (
                     <div className="mt-0.5 text-[11.5px] text-[#636366] truncate">
-                      {conv.project_name}
+                      {localizeProjectName(conv.project_name, conv.project_id, lang)}
                     </div>
                   )}
                 </button>
                 <button
                   type="button"
                   onClick={(e) => openActionMenu(conv, e)}
-                  aria-label={`管理会话 ${conv.title}`}
+                  aria-label={t("home.manage_conv_aria", { title: conv.title })}
                   className="w-9 h-9 rounded-full flex items-center justify-center text-[#636366] hover:bg-[#0F172A]/6 shrink-0 cursor-pointer touch-manipulation"
                 >
                   <MoreHorizontal className="w-4 h-4" />
@@ -1079,7 +1146,7 @@ export function HomeView({
               <div className="flex items-center justify-between gap-2 pb-1">
                 <div className="min-w-0">
                   <div className="text-[11.5px] font-medium text-[#636366] truncate">
-                    {actionConv.project_name || "桌面端会话"}
+                    {localizeProjectName(actionConv.project_name, actionConv.project_id, lang)}
                   </div>
                   <div className="text-[15.5px] font-semibold tracking-tight text-[#1D1D1F] truncate">
                     {actionConv.title}
@@ -1089,7 +1156,7 @@ export function HomeView({
                   type="button"
                   onPointerDown={(e) => e.stopPropagation()}
                   onClick={() => setActionConv(null)}
-                  aria-label="关闭会话管理"
+                  aria-label={t("action.close_aria")}
                   className="w-11 h-11 -mr-1 rounded-full bg-white/80 border border-white flex items-center justify-center text-[#515154] cursor-pointer touch-manipulation shrink-0"
                 >
                   <X className="w-4 h-4" />
@@ -1103,7 +1170,7 @@ export function HomeView({
                   type="text"
                   value={renameValue}
                   onChange={(e) => setRenameValue(e.target.value)}
-                  placeholder="输入新的会话标题…"
+                  placeholder={t("action.rename_placeholder")}
                   className="w-full h-11 px-3.5 rounded-2xl bg-[#F2F5FA] border border-[#0F172A]/10 text-[16px] text-[#1D1D1F] focus:outline-none focus:border-[#0071E3]"
                 />
                 <div className="flex justify-end gap-2">
@@ -1112,7 +1179,7 @@ export function HomeView({
                     onClick={() => setRenamingInSheet(false)}
                     className="h-11 px-4 rounded-full bg-[#0F172A]/7 text-[13.5px] font-medium text-[#515154] cursor-pointer touch-manipulation"
                   >
-                    取消
+                    {t("action.cancel")}
                   </button>
                   <button
                     type="button"
@@ -1120,7 +1187,7 @@ export function HomeView({
                     onClick={() => runAction({ title: renameValue.trim() })}
                     className="h-11 px-5 rounded-full bg-[#0071E3] disabled:opacity-45 text-white text-[13.5px] font-semibold shadow-[0_6px_16px_rgba(0,113,227,0.28)] cursor-pointer touch-manipulation"
                   >
-                    保存标题
+                    {t("action.save_title")}
                   </button>
                 </div>
               </div>
@@ -1133,7 +1200,7 @@ export function HomeView({
                   className="w-full flex items-center gap-3 px-4 py-3.5 text-left text-[14.5px] font-medium text-[#1D1D1F] active:bg-[#0071E3]/6 cursor-pointer touch-manipulation"
                 >
                   <Pin className="w-4 h-4 text-[#0071E3]" />
-                  {actionConv.pinned ? "取消置顶" : "置顶到首页最上方"}
+                  {actionConv.pinned ? t("action.unpin") : t("action.pin_top")}
                 </button>
                 <button
                   type="button"
@@ -1146,7 +1213,7 @@ export function HomeView({
                       actionConv.starred ? "text-[#D98200] fill-[#D98200]" : "text-[#D98200]"
                     }`}
                   />
-                  {actionConv.starred ? "取消星标" : "标为星标会话"}
+                  {actionConv.starred ? t("action.unstar") : t("action.star")}
                 </button>
                 <button
                   type="button"
@@ -1158,7 +1225,7 @@ export function HomeView({
                   className="w-full flex items-center gap-3 px-4 py-3.5 text-left text-[14.5px] font-medium text-[#1D1D1F] active:bg-[#0071E3]/6 cursor-pointer touch-manipulation"
                 >
                   <Pencil className="w-4 h-4 text-[#515154]" />
-                  重命名会话
+                  {t("action.rename")}
                 </button>
                 <button
                   type="button"
@@ -1173,7 +1240,7 @@ export function HomeView({
                   className="w-full flex items-center gap-3 px-4 py-3.5 text-left text-[14.5px] font-medium text-[#C42520] active:bg-[#FDECEB] cursor-pointer touch-manipulation"
                 >
                   <Archive className="w-4 h-4" />
-                  {confirmArchive ? "再点一次确认归档隐藏（可在桌面端恢复）" : "归档隐藏此会话"}
+                  {confirmArchive ? t("action.archive_confirm") : t("action.archive")}
                 </button>
               </div>
             )}

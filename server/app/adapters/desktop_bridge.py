@@ -33,6 +33,9 @@ class DesktopBridge:
         self.settings = settings
         self._models_cache: list[dict[str, str]] = []
         self._models_cache_ts: float = 0.0
+        self._ls_status_cache: Optional[dict[str, Any]] = None
+        self._ls_status_cache_ts: float = 0.0
+        self._ls_status_cache_addr: str = ""
 
     def _ls_headers_and_base(self) -> tuple[str, dict[str, str]]:
         addr, csrf = self.settings.get_ls_credentials()
@@ -66,12 +69,41 @@ class DesktopBridge:
                 f"ConversationService/{method} 返回 HTTP {resp.status_code}: {resp.text[:300]}"
             )
         try:
-            return resp.json()
+            parsed = resp.json()
         except Exception as exc:
             raise DesktopBridgeError(f"ConversationService/{method} JSON 解析失败: {exc}") from exc
 
-    async def check_ls_status(self) -> dict[str, Any]:
+        # Any successful LS RPC proves LS is reachable right now — refresh status cache for free
+        addr, _ = self.settings.get_ls_credentials()
+        if addr:
+            agentapi_exists = Path(self.settings.agentapi_bin).exists() or bool(
+                os.access(self.settings.agentapi_bin, os.X_OK)
+            )
+            self._ls_status_cache = {
+                "ls_configured": True,
+                "ls_address": addr,
+                "ls_reachable": True,
+                "agentapi_bin": self.settings.agentapi_bin,
+                "agentapi_available": agentapi_exists,
+                "error": "",
+            }
+            self._ls_status_cache_addr = addr
+            self._ls_status_cache_ts = time.monotonic()
+        return parsed
+
+    async def check_ls_status(self, *, force: bool = False, ttl_seconds: float = 10.0) -> dict[str, Any]:
         addr, csrf = self.settings.get_ls_credentials()
+        now = time.monotonic()
+        if (
+            not force
+            and addr
+            and csrf
+            and self._ls_status_cache is not None
+            and self._ls_status_cache_addr == addr
+            and (now - self._ls_status_cache_ts) < ttl_seconds
+        ):
+            return dict(self._ls_status_cache)
+
         agentapi_exists = Path(self.settings.agentapi_bin).exists() or bool(
             os.access(self.settings.agentapi_bin, os.X_OK)
         )
@@ -84,16 +116,25 @@ class DesktopBridge:
             "error": "",
         }
         if not addr or not csrf:
+            self._ls_status_cache = None
             return status
         try:
             await self._call_conversation_service("ListConversations", {"pageSize": 1}, timeout=4.0)
             status["ls_reachable"] = True
         except Exception as exc:
             status["error"] = str(exc)
+        self._ls_status_cache = dict(status)
+        self._ls_status_cache_addr = addr
+        self._ls_status_cache_ts = time.monotonic()
         return status
 
     async def list_conversations_live(
-        self, *, page_size: int = 100, max_pages: int = 5, include_archived: bool = False
+        self,
+        *,
+        page_size: int = 100,
+        max_pages: int = 5,
+        include_archived: bool = False,
+        timeout: float = 15.0,
     ) -> list[dict[str, Any]]:
         all_items: list[dict[str, Any]] = []
         page_token = ""
@@ -104,7 +145,9 @@ class DesktopBridge:
             }
             if page_token:
                 body["pageToken"] = page_token
-            data = await self._call_conversation_service("ListConversations", body)
+            data = await self._call_conversation_service(
+                "ListConversations", body, timeout=timeout
+            )
             items = data.get("conversations") or []
             if isinstance(items, list):
                 all_items.extend(items)

@@ -10,6 +10,7 @@ import type {
 } from "../types";
 import { api, ApiError, withAuthToken } from "../lib/api";
 import { formatBytes } from "../lib/format";
+import { localizeSkillScopeBadge, useI18n } from "../lib/i18n";
 import { SkillPickerSheet } from "./SkillPickerSheet";
 
 interface NewChatSheetProps {
@@ -35,6 +36,7 @@ export function NewChatSheet({
   onCreated,
   onToast,
 }: NewChatSheetProps) {
+  const { lang, t } = useI18n();
   const [projectId, setProjectId] = useState(defaultProjectId || projects[0]?.id || "");
   const [model, setModel] = useState("");
   const [title, setTitle] = useState("");
@@ -120,9 +122,9 @@ export function NewChatSheet({
         project_id: projectId || undefined,
       });
       setAttachments((prev) => [...prev, ...uploaded]);
-      onToast(`已上传 ${uploaded.length} 个附件`);
+      onToast(t("chat.uploaded_count", { count: uploaded.length }));
     } catch (err: unknown) {
-      onToast(err instanceof ApiError ? err.message : "上传失败");
+      onToast(err instanceof ApiError ? err.message : t("newchat.upload_failed"));
     } finally {
       setUploading(false);
       if (photoInputRef.current) photoInputRef.current.value = "";
@@ -142,7 +144,7 @@ export function NewChatSheet({
     }
     if (files.length > 0) {
       e.preventDefault();
-      onToast("检测到粘贴图片，正在上传…");
+      onToast(t("chat.pasted_image"));
       handleFileSelect(files);
     }
   }
@@ -150,7 +152,7 @@ export function NewChatSheet({
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
     if (!prompt.trim() && attachments.length === 0) {
-      onToast("请输入任务内容或添加截图/文件");
+      onToast(t("newchat.empty_toast"));
       return;
     }
     setSubmitting(true);
@@ -170,7 +172,7 @@ export function NewChatSheet({
       onClose();
       onCreated(res.conversation, submittedPrompt, submittedAttachments);
     } catch (err: unknown) {
-      onToast(err instanceof ApiError ? err.message : "创建桌面会话失败");
+      onToast(err instanceof ApiError ? err.message : t("newchat.create_failed"));
     } finally {
       setSubmitting(false);
     }
@@ -223,20 +225,20 @@ export function NewChatSheet({
             <button
               type="button"
               onClick={() => setDetent((d) => (d === "full" ? "half" : "full"))}
-              aria-label={detent === "full" ? "切换至半屏视图" : "展开至全屏视图"}
+              aria-label={detent === "full" ? t("sheet.to_half_aria") : t("sheet.to_full_aria")}
               className="w-full flex justify-center pt-2.5 pb-1.5 cursor-pointer"
             >
               <span className="w-10 h-1 rounded-full bg-[#1D1D1F]/22" aria-hidden="true" />
             </button>
             <div className="flex items-center justify-between px-4 pb-2.5">
               <h2 className="text-[16.5px] font-semibold tracking-tight text-[#1D1D1F]">
-                新建桌面端任务
+                {t("newchat.title")}
               </h2>
               <button
                 type="button"
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={onClose}
-                aria-label="关闭新建任务"
+                aria-label={t("newchat.close_aria")}
                 className="w-11 h-11 -mr-2 rounded-full flex items-center justify-center text-[#515154] hover:bg-white/80 cursor-pointer touch-manipulation"
               >
                 <X className="w-4 h-4" />
@@ -248,14 +250,14 @@ export function NewChatSheet({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-[12.5px] font-medium text-[#515154] mb-1">
-                  目标项目（与电脑桌面端同步）
+                  {t("newchat.project_label")}
                 </label>
                 <select
                   value={projectId}
                   onChange={(e) => setProjectId(e.target.value)}
                   className="w-full h-11 px-3 rounded-2xl bg-white/88 border border-[#0F172A]/10 text-[16px] text-[#1D1D1F] focus:outline-none focus:border-[#0071E3] focus:ring-2 focus:ring-[#0071E3]/15"
                 >
-                  <option value="">默认不指定项目</option>
+                  <option value="">{t("newchat.project_default")}</option>
                   {projects.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name}
@@ -266,14 +268,14 @@ export function NewChatSheet({
 
               <div>
                 <label className="block text-[12.5px] font-medium text-[#515154] mb-1">
-                  模型选择
+                  {t("newchat.model_label")}
                 </label>
                 <select
                   value={model}
                   onChange={(e) => setModel(e.target.value)}
                   className="w-full h-11 px-3 rounded-2xl bg-white/88 border border-[#0F172A]/10 text-[16px] text-[#1D1D1F] focus:outline-none focus:border-[#0071E3] focus:ring-2 focus:ring-[#0071E3]/15"
                 >
-                  <option value="">跟随桌面默认模型</option>
+                  <option value="">{t("newchat.model_default")}</option>
                   {models.map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.label}
@@ -285,20 +287,20 @@ export function NewChatSheet({
 
             <div>
               <label className="block text-[12.5px] font-medium text-[#515154] mb-1">
-                任务标题（选填，留空自动生成）
+                {t("newchat.title_label")}
               </label>
               <input
                 type="text"
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                placeholder="例如：检查第 3 章参考文献格式"
+                placeholder={t("newchat.title_placeholder")}
                 className="w-full h-11 px-3.5 rounded-2xl bg-white/88 border border-[#0F172A]/10 text-[16px] text-[#1D1D1F] placeholder:text-[#636366] focus:outline-none focus:border-[#0071E3] focus:ring-2 focus:ring-[#0071E3]/15"
               />
             </div>
 
             <div>
               <label className="block text-[12.5px] font-medium text-[#515154] mb-1">
-                指令内容
+                {t("newchat.prompt_label")}
               </label>
               <textarea
                 ref={promptRef}
@@ -306,7 +308,7 @@ export function NewChatSheet({
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
                 onPaste={handleTextareaPaste}
-                placeholder="输入指令（打 / 可联想电脑 Skill），或点下方相册/文件/技能…"
+                placeholder={t("newchat.prompt_placeholder")}
                 className="w-full p-3.5 rounded-2xl bg-white/88 border border-[#0F172A]/10 text-[16px] leading-relaxed text-[#1D1D1F] placeholder:text-[#636366] focus:outline-none focus:border-[#0071E3] focus:ring-2 focus:ring-[#0071E3]/15 resize-none"
               />
               {slashQuery !== null && (slashSuggestions.length > 0 || skillsLoading) && (
@@ -314,15 +316,15 @@ export function NewChatSheet({
                   <div className="flex items-center justify-between px-3 py-1.5 bg-[#F2F5FA]/80 border-b border-[#0F172A]/6 text-[11px] font-medium text-[#636366]">
                     <span>
                       {skillsLoading
-                        ? "正在加载电脑技能…"
-                        : `电脑技能（${slashSuggestions.length} · 上下滑动选择）`}
+                        ? t("chat.skills_loading")
+                        : t("chat.skills_count_hint", { count: slashSuggestions.length })}
                     </span>
                     <button
                       type="button"
                       onClick={() => setSkillPickerOpen(true)}
                       className="text-[#0058B3] font-semibold cursor-pointer touch-manipulation"
                     >
-                      分类展开
+                      {t("chat.skills_browse")}
                     </button>
                   </div>
                   {slashSuggestions.length > 0 && (
@@ -346,7 +348,7 @@ export function NewChatSheet({
                             )}
                           </div>
                           <span className="shrink-0 text-[10px] font-medium px-2 py-0.5 rounded-full bg-[#F2F5FA] text-[#515154]">
-                            {sk.scope_label}
+                            {localizeSkillScopeBadge(sk.scope, sk.scope_label, lang)}
                           </span>
                         </button>
                       ))}
@@ -398,7 +400,7 @@ export function NewChatSheet({
                       onClick={() =>
                         setAttachments((prev) => prev.filter((x) => x.id !== att.id))
                       }
-                      aria-label="移除附件"
+                      aria-label={t("newchat.remove_att_aria")}
                       className="absolute right-1.5 top-1.5 w-5 h-5 rounded-full bg-[#F2F5FA] text-[#515154] flex items-center justify-center cursor-pointer"
                     >
                       <X className="w-3 h-3" />
@@ -414,30 +416,30 @@ export function NewChatSheet({
                   type="button"
                   disabled={uploading}
                   onClick={() => photoInputRef.current?.click()}
-                  aria-label="从相册选择图片或视频"
+                  aria-label={t("chat.photo_aria")}
                   className="inline-flex items-center gap-1 h-11 px-3 rounded-full bg-white/88 border border-[#0F172A]/8 text-[13px] font-medium text-[#1D1D1F] active:scale-[0.97] cursor-pointer touch-manipulation shadow-xs"
                 >
                   <ImagePlus className="w-4 h-4 text-[#0071E3]" />
-                  {uploading ? "上传中…" : "相册"}
+                  {uploading ? t("chat.uploading") : t("chat.photo")}
                 </button>
                 <button
                   type="button"
                   disabled={uploading}
                   onClick={() => fileInputRef.current?.click()}
-                  aria-label="选择本地文件"
+                  aria-label={t("chat.file_aria")}
                   className="inline-flex items-center gap-1 h-11 px-3 rounded-full bg-white/88 border border-[#0F172A]/8 text-[13px] font-medium text-[#1D1D1F] active:scale-[0.97] cursor-pointer touch-manipulation shadow-xs"
                 >
                   <Paperclip className="w-3.5 h-3.5 text-[#515154]" />
-                  文件
+                  {t("chat.file")}
                 </button>
                 <button
                   type="button"
                   onClick={() => setSkillPickerOpen(true)}
-                  aria-label="调用电脑 Skill"
+                  aria-label={t("chat.skill_aria")}
                   className="inline-flex items-center gap-1 h-11 px-3 rounded-full bg-white/88 border border-[#0F172A]/8 text-[13px] font-medium text-[#1D1D1F] active:scale-[0.97] cursor-pointer touch-manipulation shadow-xs"
                 >
                   <Sparkles className="w-3.5 h-3.5 text-[#0071E3]" />
-                  技能
+                  {t("chat.skill")}
                 </button>
                 <input
                   ref={photoInputRef}
@@ -463,7 +465,7 @@ export function NewChatSheet({
                 className="inline-flex items-center gap-1.5 h-11 px-4 rounded-full bg-[#0071E3] hover:bg-[#0058B3] disabled:opacity-45 text-white text-[13.5px] font-semibold shadow-[0_6px_16px_rgba(0,113,227,0.28)] active:scale-[0.98] cursor-pointer touch-manipulation shrink-0"
               >
                 <Send className="w-4 h-4" />
-                {submitting ? "发起中…" : "发给电脑"}
+                {submitting ? t("newchat.submitting") : t("newchat.submit")}
               </button>
             </div>
           </form>

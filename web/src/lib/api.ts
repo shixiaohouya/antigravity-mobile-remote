@@ -19,6 +19,7 @@ import type {
   SystemStatus,
   UploadedAttachment,
 } from "../types";
+import { getActiveLang, translate, type Lang } from "./i18n";
 
 const TOKEN_STORAGE_KEY = "agy_mobile_device_token_v1";
 const DEVICE_NAME_KEY = "agy_mobile_device_name_v1";
@@ -56,7 +57,7 @@ export function getStoredDeviceName(): string {
   }
 }
 
-export function detectConnectionKind(): {
+export function detectConnectionKind(lang: Lang = getActiveLang()): {
   kind: "lan" | "remote";
   label: string;
   shortLabel: string;
@@ -69,9 +70,11 @@ export function detectConnectionKind(): {
     /^192\.168\./.test(host) ||
     /^10\./.test(host) ||
     /^172\.(1[6-9]|2\d|3[0-1])\./.test(host);
+  const lanLabel = translate("conn.lan", undefined, lang);
+  const remoteLabel = translate("conn.remote", undefined, lang);
   return isLan
-    ? { kind: "lan", label: "局域网", shortLabel: "局域网" }
-    : { kind: "remote", label: "在线", shortLabel: "在线" };
+    ? { kind: "lan", label: lanLabel, shortLabel: lanLabel }
+    : { kind: "remote", label: remoteLabel, shortLabel: remoteLabel };
 }
 
 export type ConnectionState = "connected" | "reconnecting";
@@ -112,7 +115,7 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
           cache: "no-store",
         });
       } catch {
-        throw new ApiError(0, "网络切换中，连接暂时中断，请稍候再试");
+        throw new ApiError(0, translate("api.network_switching"));
       }
     } else {
       throw netErr;
@@ -121,11 +124,11 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
 
   if (resp.status === 401) {
     clearStoredToken();
-    throw new ApiError(401, "设备凭证已失效，请重新配对");
+    throw new ApiError(401, translate("app.auth_expired"));
   }
 
   if (!resp.ok) {
-    let detail = `请求失败 (${resp.status})`;
+    let detail = translate("api.request_failed", { status: resp.status });
     try {
       const data = await resp.json();
       if (data?.detail) detail = String(data.detail);
@@ -185,7 +188,7 @@ export const api = {
       body: JSON.stringify(payload),
     });
     if (!resp.ok) {
-      let detail = "配对失败";
+      let detail = translate("api.pair_failed");
       try {
         const j = await resp.json();
         if (j?.detail) detail = String(j.detail);

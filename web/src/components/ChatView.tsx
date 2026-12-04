@@ -35,6 +35,12 @@ import { api, ApiError, detectConnectionKind, withAuthToken, type ConnectionStat
 import { mirrorCache } from "../lib/cache";
 import { copyAsyncTextReliable, copyTextReliable } from "../lib/clipboard";
 import { formatBytes, prettifyModel } from "../lib/format";
+import {
+  localizeLiveLabel,
+  localizeProjectName,
+  localizeSkillScopeBadge,
+  useI18n,
+} from "../lib/i18n";
 import { MarkdownBlock } from "./MarkdownBlock";
 import { ContextPopover } from "./ContextPopover";
 import { FilesSheet } from "./FilesSheet";
@@ -277,12 +283,13 @@ export function ChatView({
     velocity: 0,
     closing: false,
   });
+  const { lang, t } = useI18n();
   const latestStepRef = useRef<number>(-1);
   const stepsRef = useRef<TranscriptStep[]>([]);
   const draftRef = useRef<string>("");
   const nearBottomRef = useRef<boolean>(true);
   const openingSnapRef = useRef<boolean>(true);
-  const conn = detectConnectionKind();
+  const conn = detectConnectionKind(lang);
 
   useEffect(() => {
     latestStepRef.current = latestStepIndex;
@@ -464,7 +471,7 @@ export function ChatView({
         }
       });
     } catch {
-      onToast("加载更早记录失败，请稍后重试");
+      onToast(t("chat.load_older_failed"));
     } finally {
       setLoadingOlder(false);
     }
@@ -665,9 +672,9 @@ export function ChatView({
         conversation_id: conversation.id,
       });
       setAttachments((prev) => [...prev, ...uploaded]);
-      onToast(`已上传 ${uploaded.length} 个附件`);
+      onToast(t("chat.uploaded_count", { count: uploaded.length }));
     } catch (err: unknown) {
-      onToast(err instanceof ApiError ? err.message : "附件上传失败");
+      onToast(err instanceof ApiError ? err.message : t("chat.upload_failed"));
     } finally {
       setUploading(false);
       if (photoInputRef.current) photoInputRef.current.value = "";
@@ -687,7 +694,7 @@ export function ChatView({
     }
     if (files.length > 0) {
       e.preventDefault();
-      onToast("检测到粘贴图片，正在上传…");
+      onToast(t("chat.pasted_image"));
       handleFileSelect(files);
     }
   }
@@ -712,7 +719,7 @@ export function ChatView({
       window.setTimeout(() => syncIncremental(false), 450);
       window.setTimeout(() => syncIncremental(false), 1500);
     } catch (err: unknown) {
-      const msg = err instanceof ApiError ? err.message : "发送失败，请检查桌面端状态";
+      const msg = err instanceof ApiError ? err.message : t("chat.send_failed_detail");
       setPendingMessages((prev) =>
         prev.map((item) =>
           item.clientId === pm.clientId ? { ...item, status: "failed", errorText: msg } : item
@@ -772,9 +779,9 @@ export function ChatView({
     try {
       await api.compactConversation(conversation.id);
       setRunState("RUN_STATE_RUNNING");
-      onToast("已向桌面端发送 /compact 压缩指令");
+      onToast(t("chat.compact_sent"));
     } catch (err: unknown) {
-      onToast(err instanceof ApiError ? err.message : "发送压缩指令失败");
+      onToast(err instanceof ApiError ? err.message : t("chat.compact_failed"));
     }
   }
 
@@ -782,10 +789,10 @@ export function ChatView({
     const ok = await copyTextReliable(text);
     if (ok) {
       setCopiedId(id);
-      onToast("已复制，可直接去微信粘贴");
+      onToast(t("chat.copy_reply_ok"));
       window.setTimeout(() => setCopiedId(""), 1600);
     } else {
-      onToast("复制失败，请长按正文选择复制");
+      onToast(t("chat.copy_reply_fail"));
     }
   }
 
@@ -801,17 +808,17 @@ export function ChatView({
           return res.content;
         });
         if (ok) {
-          onToast(`已复制 ${label} 全文`);
+          onToast(t("chat.copy_doc_ok", { label }));
           return true;
         }
-        onToast("复制失败，可点文件名展开后手动复制");
+        onToast(t("chat.copy_doc_fail"));
         return false;
       } catch (err: unknown) {
-        onToast(err instanceof ApiError ? err.message : "读取文档失败");
+        onToast(err instanceof ApiError ? err.message : t("chat.read_doc_fail"));
         return false;
       }
     },
-    [conversation.id, conversation.project_id, onToast]
+    [conversation.id, conversation.project_id, onToast, t]
   );
 
   // Detect trailing `/query` token for inline desktop skill autocomplete
@@ -1039,12 +1046,12 @@ export function ChatView({
             className="inline-flex items-center gap-0.5 h-11 pl-1.5 pr-2.5 rounded-full lg-pill text-[13.5px] font-medium text-[#1D1D1F] active:scale-[0.95] transition-transform shrink-0 cursor-pointer touch-manipulation"
           >
             <ChevronLeft className="w-4 h-4 text-[#0071E3]" />
-            列表
+            {t("chat.back")}
           </button>
 
           <div className="min-w-0 flex-1 px-0.5">
             <div className="text-[11.5px] font-medium text-[#636366] truncate">
-              {conversation.project_name || "桌面端会话"}
+              {localizeProjectName(conversation.project_name, conversation.project_id, lang)}
             </div>
             <div className="text-[14.5px] font-semibold tracking-tight text-[#1D1D1F] truncate leading-tight">
               {conversation.title}
@@ -1065,7 +1072,7 @@ export function ChatView({
                   isReconnecting ? "bg-[#D9822B] animate-pulse" : "bg-[#1F9D45]"
                 }`}
               />
-              {isReconnecting ? "重连中" : conn.shortLabel}
+              {isReconnecting ? t("conn.reconnecting") : conn.shortLabel}
             </button>
             <button
               type="button"
@@ -1077,9 +1084,9 @@ export function ChatView({
                     .catch(() => {});
                 }
                 await syncIncremental(false);
-                onToast("已同步最新对话");
+                onToast(t("chat.synced_toast"));
               }}
-              aria-label="刷新当前对话"
+              aria-label={t("chat.refresh_aria")}
               className="w-11 h-11 rounded-full lg-pill flex items-center justify-center text-[#515154] active:scale-[0.94] transition-transform cursor-pointer touch-manipulation"
             >
               <RefreshCw className={`w-4 h-4 ${syncing ? "animate-spin text-[#0071E3]" : ""}`} />
@@ -1093,9 +1100,7 @@ export function ChatView({
             <div className="mt-2.5 p-3 rounded-[22px] lg-dock space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[12px] text-[#515154] truncate">
-                  {isReconnecting
-                    ? "正在无感重连（Wi-Fi / 5G 自动切换）…"
-                    : "Wi-Fi 与 5G 无感自动切换 · 无需划掉 App"}
+                  {isReconnecting ? t("chat.reconnecting_desc") : t("chat.connected_desc")}
                 </span>
                 <button
                   type="button"
@@ -1106,7 +1111,7 @@ export function ChatView({
                   className="shrink-0 inline-flex items-center gap-1.5 h-9 px-3.5 rounded-full bg-[#0071E3] text-white text-[12px] font-semibold shadow-[0_4px_12px_rgba(0,113,227,0.26)] active:scale-[0.97] cursor-pointer touch-manipulation"
                 >
                   <RotateCw className="w-3.5 h-3.5" />
-                  更新并重载 App
+                  {t("chat.update_reload_app")}
                 </button>
               </div>
 
@@ -1124,7 +1129,7 @@ export function ChatView({
                   }`}
                 >
                   <Pin className="w-3.5 h-3.5" />
-                  {conversation.pinned ? "已置顶" : "置顶"}
+                  {conversation.pinned ? t("chat.pinned") : t("chat.pin")}
                 </button>
                 <button
                   type="button"
@@ -1138,7 +1143,7 @@ export function ChatView({
                   }`}
                 >
                   <Star className="w-3.5 h-3.5" />
-                  {conversation.starred ? "已星标" : "星标"}
+                  {conversation.starred ? t("chat.starred") : t("chat.star")}
                 </button>
                 <button
                   type="button"
@@ -1149,7 +1154,7 @@ export function ChatView({
                   className="inline-flex items-center gap-1 h-9 px-3 rounded-full bg-[#F2F5FA] text-[12px] font-medium text-[#515154] cursor-pointer touch-manipulation"
                 >
                   <Pencil className="w-3.5 h-3.5" />
-                  重命名
+                  {t("chat.rename")}
                 </button>
               </div>
 
@@ -1159,7 +1164,7 @@ export function ChatView({
                     type="text"
                     value={renameDraft}
                     onChange={(e) => setRenameDraft(e.target.value)}
-                    placeholder="输入新的会话标题…"
+                    placeholder={t("action.rename_placeholder")}
                     className="flex-1 min-w-0 h-11 px-3.5 rounded-2xl bg-[#F2F5FA] border border-[#0F172A]/10 text-[16px] text-[#1D1D1F] focus:outline-none focus:border-[#0071E3]"
                   />
                   <button
@@ -1167,7 +1172,7 @@ export function ChatView({
                     onClick={handleSaveRename}
                     className="shrink-0 h-11 px-4 rounded-full bg-[#0071E3] text-white text-[13px] font-semibold shadow-[0_4px_12px_rgba(0,113,227,0.26)] cursor-pointer touch-manipulation"
                   >
-                    保存
+                    {t("chat.save")}
                   </button>
                 </div>
               )}
@@ -1182,7 +1187,7 @@ export function ChatView({
             className="mt-2 w-full h-10 px-3.5 rounded-full bg-[#0071E3] text-white text-[12.5px] font-semibold shadow-[0_6px_16px_rgba(0,113,227,0.26)] flex items-center justify-center gap-1.5 active:scale-[0.98] cursor-pointer touch-manipulation"
           >
             <RotateCw className="w-3.5 h-3.5" />
-            检测到新版本，点此立即更新
+            {t("chat.update_banner")}
           </button>
         )}
       </header>
@@ -1204,12 +1209,14 @@ export function ChatView({
               {loadingOlder ? (
                 <>
                   <RefreshCw className="w-3 h-3 animate-spin" />
-                  正在加载更早记录…
+                  {t("chat.loading_older")}
                 </>
               ) : (
                 <>
-                  加载更早记录
-                  {totalRawSteps > steps.length ? `（还有约 ${totalRawSteps - steps.length} 步）` : ""}
+                  {t("chat.load_older")}
+                  {totalRawSteps > steps.length
+                    ? t("chat.load_older_count", { count: totalRawSteps - steps.length })
+                    : ""}
                 </>
               )}
             </button>
@@ -1217,7 +1224,7 @@ export function ChatView({
         )}
         {turns.length === 0 ? (
           pendingMessages.length > 0 ? null : syncing ? (
-            <div className="space-y-3.5 pt-2" aria-label="正在加载会话内容">
+            <div className="space-y-3.5 pt-2" aria-label={t("chat.loading_content_aria")}>
               <div className="flex justify-end">
                 <div className="w-3/5 max-w-[240px] rounded-[22px] rounded-tr-[6px] bg-[#E8F2FD]/70 p-3.5 space-y-2">
                   <div className="h-3.5 w-full rounded-full agy-skeleton" />
@@ -1238,7 +1245,7 @@ export function ChatView({
             </div>
           ) : (
             <div className="mt-16 text-center text-[13.5px] text-[#636366]">
-              暂无消息记录，在下方输入即可指挥桌面端运行
+              {t("chat.empty")}
             </div>
           )
         ) : (
@@ -1358,8 +1365,10 @@ export function ChatView({
                       )}
                       <span>
                         {turn.toolCalls.length > 0
-                          ? `执行了 ${turn.toolCalls.length} 个步骤`
-                          : "查看思考过程"}
+                          ? turn.toolCalls.length === 1
+                            ? t("chat.steps_ran_one")
+                            : t("chat.steps_ran", { count: turn.toolCalls.length })
+                          : t("chat.view_thinking")}
                       </span>
                       <ChevronDown
                         className={`w-3.5 h-3.5 transition-transform duration-200 ${
@@ -1418,12 +1427,12 @@ export function ChatView({
                       {copiedId === turn.id ? (
                         <>
                           <Check className="w-3.5 h-3.5 text-[#1F9D45]" />
-                          已复制
+                          {t("chat.copied")}
                         </>
                       ) : (
                         <>
                           <Copy className="w-3.5 h-3.5" />
-                          复制回复
+                          {t("chat.copy_reply")}
                         </>
                       )}
                     </button>
@@ -1468,7 +1477,7 @@ export function ChatView({
                       {img.mime_type.startsWith("video/") && (
                         <span className="absolute bottom-2 left-2 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-black/62 backdrop-blur-md text-white text-[11px] font-medium">
                           <Film className="w-3 h-3" />
-                          视频
+                          {t("chat.video_badge")}
                         </span>
                       )}
                     </div>
@@ -1504,23 +1513,23 @@ export function ChatView({
 
               <div className="flex items-center gap-2 text-[11.5px] px-1">
                 {pm.status === "sending" && (
-                  <span className="text-[#636366]">正在发往 Mac…</span>
+                  <span className="text-[#636366]">{t("chat.sending_to_mac")}</span>
                 )}
                 {pm.status === "delivered" && (
-                  <span className="text-[#167936] font-medium">✓ 已送达 Mac，等待桌面端响应</span>
+                  <span className="text-[#167936] font-medium">{t("chat.delivered_to_mac")}</span>
                 )}
                 {pm.status === "failed" && (
                   <>
                     <span className="inline-flex items-center gap-1 text-[#C42520]">
                       <AlertCircle className="w-3.5 h-3.5" />
-                      发送失败
+                      {t("chat.send_failed")}
                     </span>
                     <button
                       type="button"
                       onClick={() => handleRetryOptimistic(pm.clientId)}
                       className="font-semibold text-[#0058B3] underline cursor-pointer touch-manipulation"
                     >
-                      重试
+                      {t("chat.retry")}
                     </button>
                     <button
                       type="button"
@@ -1531,7 +1540,7 @@ export function ChatView({
                       }
                       className="text-[#636366] cursor-pointer touch-manipulation"
                     >
-                      移除
+                      {t("chat.remove")}
                     </button>
                   </>
                 )}
@@ -1547,13 +1556,13 @@ export function ChatView({
               <div className="inline-flex items-center gap-2 min-w-0">
                 <span className="w-2 h-2 rounded-full bg-[#1F9D45] animate-pulse shrink-0" />
                 <span className="text-[13px] font-semibold text-[#1D1D1F] truncate">
-                  {liveActivity?.label || "Mac 桌面端正在思考与执行中…"}
+                  {localizeLiveLabel(liveActivity?.label, lang)}
                 </span>
               </div>
               <span className="text-[11.5px] font-medium tabular-nums text-[#0058B3] shrink-0">
                 {liveActivity && liveActivity.step_count > 0
-                  ? `第 ${liveActivity.step_count} 步`
-                  : "运行中"}
+                  ? t("chat.step_n", { count: liveActivity.step_count })
+                  : t("chat.running")}
                 {runningSec > 0 ? ` · ${runningSec}s` : ""}
               </span>
             </div>
@@ -1574,7 +1583,9 @@ export function ChatView({
               className="inline-flex items-center gap-1.5 h-10 px-4 rounded-full lg-pill text-[13px] font-medium text-[#1D1D1F] active:scale-[0.97] transition-transform cursor-pointer touch-manipulation"
             >
               <FileCode2 className="w-4 h-4 text-[#0071E3]" />
-              {modifiedFiles.length} 个文件改动
+              {modifiedFiles.length === 1
+                ? t("chat.modified_files_one")
+                : t("chat.modified_files", { count: modifiedFiles.length })}
             </button>
           </div>
         )}
@@ -1585,12 +1596,12 @@ export function ChatView({
         <button
           type="button"
           onClick={() => scrollToBottom(true)}
-          aria-label="回到最新消息"
+          aria-label={t("chat.scroll_bottom_aria")}
           className="fixed left-1/2 -translate-x-1/2 bottom-[136px] z-20 h-9 px-4 rounded-full lg-pill inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[#1D1D1F] active:scale-[0.96] transition-transform cursor-pointer touch-manipulation"
           style={{ marginBottom: "env(safe-area-inset-bottom)" }}
         >
           <ArrowDown className="w-3.5 h-3.5 text-[#0071E3]" />
-          最新消息
+          {t("chat.latest_messages")}
         </button>
       )}
 
@@ -1644,7 +1655,7 @@ export function ChatView({
                     onClick={() =>
                       setAttachments((prev) => prev.filter((x) => x.id !== att.id))
                     }
-                    aria-label="删除附件"
+                    aria-label={t("chat.remove_att_aria")}
                     className="absolute right-1.5 top-1.5 w-5 h-5 rounded-full bg-white shadow-xs text-[#515154] flex items-center justify-center cursor-pointer"
                   >
                     <X className="w-3 h-3" />
@@ -1660,15 +1671,15 @@ export function ChatView({
               <div className="flex items-center justify-between px-3 py-1.5 bg-[#F2F5FA]/80 border-b border-[#0F172A]/6 text-[11px] font-medium text-[#636366]">
                 <span>
                   {skillsLoading
-                    ? "正在加载电脑技能…"
-                    : `电脑技能（${slashSuggestions.length} · 上下滑动选择）`}
+                    ? t("chat.skills_loading")
+                    : t("chat.skills_count_hint", { count: slashSuggestions.length })}
                 </span>
                 <button
                   type="button"
                   onClick={() => setSkillPickerOpen(true)}
                   className="text-[#0058B3] font-semibold cursor-pointer touch-manipulation"
                 >
-                  分类展开
+                  {t("chat.skills_browse")}
                 </button>
               </div>
               {slashSuggestions.length > 0 && (
@@ -1692,7 +1703,7 @@ export function ChatView({
                         )}
                       </div>
                       <span className="shrink-0 text-[10px] font-medium px-2 py-0.5 rounded-full bg-[#F2F5FA] text-[#515154]">
-                        {sk.scope_label}
+                        {localizeSkillScopeBadge(sk.scope, sk.scope_label, lang)}
                       </span>
                     </button>
                   ))}
@@ -1717,7 +1728,7 @@ export function ChatView({
                 if (blurTimerRef.current) window.clearTimeout(blurTimerRef.current);
                 blurTimerRef.current = window.setTimeout(() => setComposerFocused(false), 180);
               }}
-              placeholder="发消息给 Mac 桌面端…"
+              placeholder={t("chat.composer_placeholder")}
               className="flex-1 min-w-0 px-2 py-1 text-[16px] leading-snug text-[#1D1D1F] placeholder:text-[#636366] bg-transparent focus:outline-none resize-none max-h-[132px]"
             />
             {composerFocused && (
@@ -1726,7 +1737,7 @@ export function ChatView({
                 disabled={sending || uploading || (!draft.trim() && attachments.length === 0)}
                 onPointerDown={(e) => e.preventDefault()}
                 onClick={handleSend}
-                aria-label="发送给桌面端"
+                aria-label={t("chat.send_aria")}
                 className="shrink-0 w-11 h-11 rounded-full bg-[#0071E3] disabled:bg-[#D1D5DB] disabled:shadow-none shadow-[0_6px_16px_rgba(0,113,227,0.32)] text-white flex items-center justify-center active:scale-[0.93] transition-[transform,background-color] duration-150 cursor-pointer touch-manipulation"
               >
                 <ArrowUp className="w-4 h-4" />
@@ -1747,32 +1758,32 @@ export function ChatView({
                 tabIndex={composerFocused ? -1 : 0}
                 disabled={uploading}
                 onClick={() => photoInputRef.current?.click()}
-                aria-label="从相册选择图片或视频"
+                aria-label={t("chat.photo_aria")}
                 className="inline-flex items-center gap-1 h-11 px-2.5 rounded-full bg-[#F2F5FA] hover:bg-[#E8F2FD] text-[12.5px] font-medium text-[#1D1D1F] active:scale-[0.96] transition-transform cursor-pointer touch-manipulation shrink-0"
               >
                 <ImagePlus className="w-4 h-4 text-[#0071E3] shrink-0" />
-                {uploading ? "上传中…" : "相册"}
+                {uploading ? t("chat.uploading") : t("chat.photo")}
               </button>
               <button
                 type="button"
                 tabIndex={composerFocused ? -1 : 0}
                 disabled={uploading}
                 onClick={() => fileInputRef.current?.click()}
-                aria-label="选择本地文件"
+                aria-label={t("chat.file_aria")}
                 className="inline-flex items-center gap-1 h-11 px-2.5 rounded-full bg-[#F2F5FA] hover:bg-[#E8F2FD] text-[12.5px] font-medium text-[#1D1D1F] active:scale-[0.96] transition-transform cursor-pointer touch-manipulation shrink-0"
               >
                 <Paperclip className="w-3.5 h-3.5 text-[#515154] shrink-0" />
-                文件
+                {t("chat.file")}
               </button>
               <button
                 type="button"
                 tabIndex={composerFocused ? -1 : 0}
                 onClick={() => setSkillPickerOpen(true)}
-                aria-label="调用电脑 Skill"
+                aria-label={t("chat.skill_aria")}
                 className="inline-flex items-center gap-1 h-11 px-2.5 rounded-full bg-[#F2F5FA] hover:bg-[#E8F2FD] text-[12.5px] font-medium text-[#1D1D1F] active:scale-[0.96] transition-transform cursor-pointer touch-manipulation shrink-0"
               >
                 <Sparkles className="w-3.5 h-3.5 text-[#0071E3] shrink-0" />
-                技能
+                {t("chat.skill")}
               </button>
               <input
                 ref={photoInputRef}
@@ -1806,7 +1817,9 @@ export function ChatView({
                     : "bg-[#F2F5FA] text-[#1D1D1F]"
                 }`}
               >
-                <span className="text-[11px] font-normal opacity-80">上下文</span>
+                <span className="text-[11px] font-normal opacity-80">
+                  {t("chat.context_short")}
+                </span>
                 {usedPct}%
               </button>
 
@@ -1816,7 +1829,7 @@ export function ChatView({
                 tabIndex={composerFocused ? -1 : 0}
                 disabled={sending || uploading || (!draft.trim() && attachments.length === 0)}
                 onClick={handleSend}
-                aria-label="发送给桌面端"
+                aria-label={t("chat.send_aria")}
                 className="w-11 h-11 rounded-full bg-[#0071E3] disabled:bg-[#D1D5DB] disabled:shadow-none shadow-[0_6px_16px_rgba(0,113,227,0.32)] text-white flex items-center justify-center active:scale-[0.93] transition-[transform,background-color] duration-150 cursor-pointer touch-manipulation"
               >
                 <ArrowUp className="w-4 h-4" />

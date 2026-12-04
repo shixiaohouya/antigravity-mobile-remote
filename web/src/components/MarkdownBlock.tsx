@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import { copyTextReliable } from "../lib/clipboard";
 import { renderSafeMarkdown } from "../lib/markdown";
+import { useI18n } from "../lib/i18n";
 
 interface MarkdownBlockProps {
   content: string;
@@ -15,7 +16,8 @@ export function MarkdownBlock({
   onCopyDoc,
   onToast,
 }: MarkdownBlockProps) {
-  const html = useMemo(() => renderSafeMarkdown(content), [content]);
+  const { lang, t } = useI18n();
+  const html = useMemo(() => renderSafeMarkdown(content, lang), [content, lang]);
 
   async function handleClick(e: React.MouseEvent<HTMLDivElement>) {
     const target = e.target as HTMLElement | null;
@@ -34,16 +36,16 @@ export function MarkdownBlock({
       }
       const ok = await copyTextReliable(decoded);
       if (ok) {
-        const prev = copyCodeBtn.textContent || "复制";
-        copyCodeBtn.textContent = "✓ 已复制";
+        const prev = copyCodeBtn.textContent || t("md.copy");
+        copyCodeBtn.textContent = t("md.copied_badge");
         copyCodeBtn.dataset.copied = "true";
-        onToast?.("已复制代码块内容");
+        onToast?.(t("md.code_copied"));
         window.setTimeout(() => {
           copyCodeBtn.textContent = prev;
           delete copyCodeBtn.dataset.copied;
         }, 1600);
       } else {
-        onToast?.("复制失败，请长按代码手动复制");
+        onToast?.(t("md.code_copy_fail"));
       }
       return;
     }
@@ -54,7 +56,7 @@ export function MarkdownBlock({
       e.preventDefault();
       e.stopPropagation();
       const docPath = openDocBtn.dataset.docPreview || "";
-      const docLabel = openDocBtn.dataset.docLabel || "文档";
+      const docLabel = openDocBtn.dataset.docLabel || t("md.doc_default");
       if (docPath) onOpenDoc(docPath, docLabel);
       return;
     }
@@ -65,9 +67,9 @@ export function MarkdownBlock({
       e.preventDefault();
       e.stopPropagation();
       const docPath = copyDocBtn.dataset.docCopy || "";
-      const docLabel = copyDocBtn.dataset.docLabel || "文档";
+      const docLabel = copyDocBtn.dataset.docLabel || t("md.doc_default");
       if (!docPath) return;
-      const orig = copyDocBtn.textContent || "复制";
+      const orig = copyDocBtn.textContent || t("md.copy");
       copyDocBtn.textContent = "…";
       try {
         const ok = await onCopyDoc(docPath, docLabel);

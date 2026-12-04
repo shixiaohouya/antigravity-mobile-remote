@@ -2,6 +2,19 @@
 
 All notable changes to **Antigravity Mobile Remote** are documented in this file.
 
+## [v1.4.0] - 2026-12-05
+
+### Highlights & Upgrades
+- **Full Bilingual Chinese / English App (`web/src/lib/i18n.tsx`)**:
+  - Auto-detects device/browser language on first visit (`auto` mode listening to system language changes) and persists manual choices cleanly in `localStorage`, synchronizing `<html lang>` and document title automatically.
+  - Added an iOS 27 Liquid Glass one-tap **`EN` / `中`** button directly on the **Home header** (plus **Pairing** and **Face ID Lock** screens) for instant 0ms switching with **zero SSE reconnects and zero layout overflow** on `390px` viewports, alongside an **`Auto / 中文 / EN`** 3-way selector inside the Home status drawer.
+  - Localized all 15 UI components, relative time labels, Markdown code/doc copy chips, approval modal tool & risk reasons, skill scope badges, English singular/plural grammar, and bilingual Dynamic Island toast tone detection.
+- **80× Faster Home Sync & Zero Lock Contention (`server/app/main.py`, `desktop_bridge.py`, `web/src/App.tsx`)**:
+  - Replaced the blocking 15-second 200–300 item desktop LS poll (`21.6–40s` under lock contention) with a decoupled **two-tier sync architecture**: foreground refresh runs a single-flight coalesced `quick_sync()` (`page_size=20, max_pages=1, include_archived=True`, `4.5s` timeout cap) in **`~230–270 ms`**, while deep historical alignment runs quietly in the background on startup and every 5 minutes without ever blocking foreground requests.
+  - Added a 10-second `check_ls_status()` cache auto-warmed by any successful desktop RPC, eliminated the parallel refresh race between Projects & Recent views (`refresh=true` single-flight deduplication), and bumped Service Worker to `agy-mobile-shell-v12.12`.
+- **VPN / Clash TUN `Error 1033` Permanent Bypass Guides (`docs/永久固定域名配置指南.md`, `docs/permanent-domain-guide.md`)**:
+  - Documented the root cause of Cloudflare Tunnel `Error 1033` under Clash Verge / Mihomo / Surge TUN Fake-IP mode and provided ready-to-paste `fake-ip-filter` + `DIRECT` bypass rules so switching VPN nodes or subscriptions never drops the tunnel.
+
 ## [v1.3.0] - 2026-12-03
 
 ### Highlights & UX Upgrades

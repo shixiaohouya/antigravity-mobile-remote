@@ -4,6 +4,7 @@
  */
 
 import { api } from "./api";
+import { translate } from "./i18n";
 
 const FACEID_LOCK_PREF_KEY = "agy_faceid_lock_enabled_v1";
 const FACEID_CRED_IDS_KEY = "agy_faceid_cred_ids_v1";
@@ -73,27 +74,27 @@ export async function getFaceIdSupport(): Promise<{ supported: boolean; reason?:
   if (!window.isSecureContext) {
     return {
       supported: false,
-      reason: "Face ID 生物锁仅在 HTTPS 域名下可用（局域网明文 HTTP 不支持）",
+      reason: translate("faceid.need_https"),
     };
   }
   if (!window.PublicKeyCredential) {
-    return { supported: false, reason: "当前浏览器不支持 WebAuthn 生物识别" };
+    return { supported: false, reason: translate("faceid.no_webauthn") };
   }
   try {
     const avail = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
     if (!avail) {
-      return { supported: false, reason: "当前设备未检测到可用的 Face ID / Touch ID" };
+      return { supported: false, reason: translate("faceid.not_available") };
     }
     return { supported: true };
   } catch {
-    return { supported: false, reason: "无法检测本机 Face ID 可用性" };
+    return { supported: false, reason: translate("faceid.check_failed") };
   }
 }
 
 export async function registerFaceIdLock(): Promise<{ ok: boolean; message: string }> {
   const sup = await getFaceIdSupport();
   if (!sup.supported) {
-    return { ok: false, message: sup.reason || "当前设备不支持 Face ID" };
+    return { ok: false, message: sup.reason || translate("faceid.unsupported") };
   }
 
   const rawOptions = await api.beginFaceIdRegister();
@@ -115,7 +116,7 @@ export async function registerFaceIdLock(): Promise<{ ok: boolean; message: stri
 
   const cred = (await navigator.credentials.create({ publicKey })) as PublicKeyCredential | null;
   if (!cred) {
-    return { ok: false, message: "已取消 Face ID 绑定" };
+    return { ok: false, message: translate("faceid.bind_canceled") };
   }
   const resp = cred.response as AuthenticatorAttestationResponse & {
     getTransports?: () => string[];
@@ -138,7 +139,7 @@ export async function registerFaceIdLock(): Promise<{ ok: boolean; message: stri
   await api.finishFaceIdRegister(serialized);
   setLocalFaceIdPref(true);
   setCachedFaceIdCredIds([credIdB64]);
-  return { ok: true, message: "已开启 Face ID 应用锁，切后台返回自动瞬时刷脸解锁" };
+  return { ok: true, message: translate("faceid.enabled_ok") };
 }
 
 /**

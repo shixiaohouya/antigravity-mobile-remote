@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { motion } from "framer-motion";
 import { Archive, Pin } from "lucide-react";
+import { useI18n } from "../lib/i18n";
 
 interface SwipeableRowProps {
   rowKey: string;
@@ -26,6 +27,7 @@ export function SwipeableRow({
   roundedClass = "",
   children,
 }: SwipeableRowProps) {
+  const { t } = useI18n();
   const [offsetX, setOffsetX] = useState(0);
   const [dragging, setDragging] = useState(false);
   const [fullArmed, setFullArmed] = useState(false);
@@ -173,7 +175,7 @@ export function SwipeableRow({
           {fullArmed ? (
             <div className="flex-1 flex items-center justify-end pr-6 text-white text-[13px] font-semibold gap-1.5">
               <Archive className="w-4 h-4" />
-              松手归档
+              {t("swipe.release_archive")}
             </div>
           ) : (
             <>
@@ -187,7 +189,7 @@ export function SwipeableRow({
                 className="w-[72px] bg-[#0071E3] text-white flex flex-col items-center justify-center gap-1 text-[11.5px] font-semibold active:brightness-90 cursor-pointer touch-manipulation"
               >
                 <Pin className="w-4 h-4" />
-                {pinned ? "取消置顶" : "置顶"}
+                {pinned ? t("swipe.unpin") : t("swipe.pin")}
               </button>
               <button
                 type="button"
@@ -199,7 +201,7 @@ export function SwipeableRow({
                 className="w-[72px] bg-[#E0312B] text-white flex flex-col items-center justify-center gap-1 text-[11.5px] font-semibold active:brightness-90 cursor-pointer touch-manipulation"
               >
                 <Archive className="w-4 h-4" />
-                归档
+                {t("swipe.archive")}
               </button>
             </>
           )}

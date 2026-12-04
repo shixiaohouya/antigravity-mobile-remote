@@ -1,0 +1,923 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
+
+export type Lang = "zh" | "en";
+export type LangPref = "auto" | "zh" | "en";
+
+const LANG_PREF_KEY = "agy_mobile_lang_pref_v1";
+
+export function detectBrowserLang(): Lang {
+  try {
+    const primary =
+      (Array.isArray(navigator.languages) && navigator.languages[0]) ||
+      navigator.language ||
+      "zh";
+    return /^zh\b/i.test(primary) ? "zh" : "en";
+  } catch {
+    return "zh";
+  }
+}
+
+export function getStoredLangPref(): LangPref {
+  try {
+    const raw = localStorage.getItem(LANG_PREF_KEY);
+    if (raw === "zh" || raw === "en" || raw === "auto") return raw;
+  } catch {
+    // ignore
+  }
+  return "auto";
+}
+
+export function resolveLang(pref: LangPref = getStoredLangPref()): Lang {
+  return pref === "auto" ? detectBrowserLang() : pref;
+}
+
+export function getActiveLang(): Lang {
+  return resolveLang(getStoredLangPref());
+}
+
+const ZH_MESSAGES = {
+  // Meta & Brand
+  "app.title": "AGY 遥控 · Antigravity",
+  "app.brand_home": "AGY 遥控",
+  "app.brand_pair": "Antigravity 手机遥控",
+  "app.brand_pair_sub": "私人设备加密绑定",
+
+  // Connection
+  "conn.lan": "局域网",
+  "conn.remote": "在线",
+  "conn.reconnecting": "重连中",
+  "conn.mac_default": "Mac 桌面端",
+  "conn.desktop_connected": "桌面端已联通",
+  "conn.local_log_only": "仅本地日志模式",
+  "conn.bonjour_label": "局域网固定：",
+  "conn.lan_label": "当前 Wi-Fi：",
+
+  // Language switcher
+  "lang.title": "界面语言",
+  "lang.subtitle": "支持跟随系统自动识别或随时一键切换",
+  "lang.auto": "自动",
+  "lang.zh": "中文",
+  "lang.en": "EN",
+  "lang.switch_aria": "切换为英文界面",
+  "lang.switched_toast": "已切换为中文界面",
+
+  // Home header & controls
+  "home.refresh_aria": "刷新桌面会话",
+  "home.new": "新建",
+  "home.search_placeholder": "搜索会话…",
+  "home.search_clear_aria": "清空搜索",
+  "home.view_tablist_aria": "列表排列方式",
+  "home.view_projects": "按项目",
+  "home.view_recent": "按时间",
+  "home.update_banner": "检测到新版本，点此直接更新（无需划掉 App）",
+  "home.update_reload": "更新并重载",
+  "home.unpair": "退出绑定",
+
+  // Home settings (Push & Face ID)
+  "settings.push_title": "锁屏系统推送通知",
+  "settings.push_sub": "任务完成/审批直推 iPhone 横幅（需 HTTPS 主屏幕）",
+  "settings.push_test": "测试",
+  "settings.faceid_title": "Face ID 应用锁",
+  "settings.faceid_sub": "重开或切后台返回自动刷脸解锁（需 HTTPS）",
+  "settings.status_busy": "处理中…",
+  "settings.status_verifying": "验证中…",
+  "settings.status_on": "已开启",
+  "settings.status_enable": "开启",
+
+  // Pull to refresh
+  "pull.syncing": "正在同步最新会话…",
+  "pull.release": "松手立即刷新",
+  "pull.down": "下拉增量刷新",
+
+  // Home sections & rows
+  "home.pinned_title": "置顶与星标（{count}）",
+  "home.swipe_hint": "左滑快速管理",
+  "home.state_running": "运行中",
+  "home.state_error_unread": "运行异常未读",
+  "home.state_done_unread": "已完成未读",
+  "home.group_running": "项目内有会话正在运行",
+  "home.group_error_unread": "项目内有运行异常未读",
+  "home.group_done_unread": "项目内有已完成未读",
+  "home.manage_conv_aria": "管理会话 {title}",
+  "home.new_in_project_aria": "在 {project} 中新建会话",
+  "home.expand_project_aria": "展开项目会话",
+  "home.collapse_project_aria": "折叠项目会话",
+  "home.loading_projects_aria": "正在加载项目列表",
+  "home.loading_convs_aria": "正在加载会话列表",
+  "home.empty_projects_search": "没有匹配的项目或会话",
+  "home.empty_projects_syncing": "正在同步桌面端项目列表…",
+  "home.empty_projects_search_hint": "换个关键词试试",
+  "home.empty_projects_new_hint": "也可以点右上角“新建”直接发指令给电脑",
+  "home.empty_convs_search": "没有匹配的会话",
+  "home.empty_convs_syncing": "正在同步桌面端会话…",
+  "home.loading_all_convs": "正在加载全部会话…",
+  "home.collapse_to_3": "收起至最近 3 个",
+  "home.expand_more": "展开更多（还有 {count} 个会话）",
+  "home.other_chats": "其他会话",
+  "home.desktop_chat": "桌面端会话",
+
+  // Home action sheet
+  "action.close_aria": "关闭会话管理",
+  "action.rename_placeholder": "输入新的会话标题…",
+  "action.cancel": "取消",
+  "action.save_title": "保存标题",
+  "action.unpin": "取消置顶",
+  "action.pin_top": "置顶到首页最上方",
+  "action.unstar": "取消星标",
+  "action.star": "标为星标会话",
+  "action.rename": "重命名会话",
+  "action.archive_confirm": "再点一次确认归档隐藏（可在桌面端恢复）",
+  "action.archive": "归档隐藏此会话",
+
+  // Swipeable row
+  "swipe.release_archive": "松手归档",
+  "swipe.unpin": "取消置顶",
+  "swipe.pin": "置顶",
+  "swipe.archive": "归档",
+
+  // Pairing view
+  "pair.default_device": "我的 iPhone",
+  "pair.qr_expired": "二维码已失效，请输入 6 位 PIN 码",
+  "pair.pin_invalid": "请输入 Mac 终端显示的 6 位数字配对码",
+  "pair.failed": "配对失败，请检查配对码是否过期",
+  "pair.pin_label": "6 位配对 PIN 码（查看 Mac 终端输出）",
+  "pair.pin_placeholder": "例如 931906",
+  "pair.device_label": "设备备注名",
+  "pair.submitting": "正在安全绑定…",
+  "pair.submit": "绑定并进入控制台",
+  "pair.footer": "仅直连您本人的 Mac 桌面端 Antigravity，绑定后可点击 Safari 底部“分享 → 添加到主屏幕”获得原生体验。",
+
+  // Chat view
+  "chat.back": "列表",
+  "chat.refresh_aria": "刷新当前对话",
+  "chat.synced_toast": "已同步最新对话",
+  "chat.reconnecting_desc": "正在无感重连（Wi-Fi / 5G 自动切换）…",
+  "chat.connected_desc": "Wi-Fi 与 5G 无感自动切换 · 无需划掉 App",
+  "chat.update_reload_app": "更新并重载 App",
+  "chat.pinned": "已置顶",
+  "chat.pin": "置顶",
+  "chat.starred": "已星标",
+  "chat.star": "星标",
+  "chat.rename": "重命名",
+  "chat.save": "保存",
+  "chat.update_banner": "检测到新版本，点此立即更新",
+  "chat.loading_older": "正在加载更早记录…",
+  "chat.load_older": "加载更早记录",
+  "chat.load_older_count": "（还有约 {count} 步）",
+  "chat.load_older_failed": "加载更早记录失败，请稍后重试",
+  "chat.loading_content_aria": "正在加载会话内容",
+  "chat.empty": "暂无消息记录，在下方输入即可指挥桌面端运行",
+  "chat.steps_ran": "执行了 {count} 个步骤",
+  "chat.steps_ran_one": "执行了 1 个步骤",
+  "chat.view_thinking": "查看思考过程",
+  "chat.copied": "已复制",
+  "chat.copy_reply": "复制回复",
+  "chat.copy_reply_ok": "已复制，可直接粘贴使用",
+  "chat.copy_reply_fail": "复制失败，请长按正文选择复制",
+  "chat.copy_doc_ok": "已复制 {label} 全文",
+  "chat.copy_doc_fail": "复制失败，可点文件名展开后手动复制",
+  "chat.read_doc_fail": "读取文档失败",
+  "chat.video_badge": "视频",
+  "chat.sending_to_mac": "正在发往 Mac…",
+  "chat.delivered_to_mac": "✓ 已送达 Mac，等待桌面端响应",
+  "chat.send_failed": "发送失败",
+  "chat.send_failed_detail": "发送失败，请检查桌面端状态",
+  "chat.retry": "重试",
+  "chat.remove": "移除",
+  "chat.mac_thinking": "Mac 桌面端正在思考与执行中…",
+  "chat.step_n": "第 {count} 步",
+  "chat.running": "运行中",
+  "chat.modified_files": "{count} 个文件改动",
+  "chat.modified_files_one": "1 个文件改动",
+  "chat.scroll_bottom_aria": "回到最新消息",
+  "chat.latest_messages": "最新消息",
+  "chat.remove_att_aria": "删除附件",
+  "chat.skills_loading": "正在加载电脑技能…",
+  "chat.skills_count_hint": "电脑技能（{count} · 上下滑动选择）",
+  "chat.skills_browse": "分类展开",
+  "chat.composer_placeholder": "发消息给 Mac 桌面端…",
+  "chat.send_aria": "发送给桌面端",
+  "chat.photo_aria": "从相册选择图片或视频",
+  "chat.uploading": "上传中…",
+  "chat.photo": "相册",
+  "chat.file_aria": "选择本地文件",
+  "chat.file": "文件",
+  "chat.skill_aria": "调用电脑 Skill",
+  "chat.skill": "技能",
+  "chat.context_short": "上下文",
+  "chat.uploaded_count": "已上传 {count} 个附件",
+  "chat.upload_failed": "附件上传失败",
+  "chat.pasted_image": "检测到粘贴图片，正在上传…",
+  "chat.compact_sent": "已向桌面端发送 /compact 压缩指令",
+  "chat.compact_failed": "发送压缩指令失败",
+
+  // Context popover
+  "ctx.close_aria": "关闭上下文面板",
+  "ctx.title": "上下文",
+  "ctx.cache_pct": "缓存 {pct}%",
+  "ctx.used": "已使用",
+  "ctx.cache_read": "缓存读取",
+  "ctx.last_input": "本次输入",
+  "ctx.last_output": "本次输出",
+  "ctx.cumulative": "累计消耗",
+  "ctx.summary": "共 {turns} 轮对话 · {calls} 次调用",
+  "ctx.compacting": "正在压缩…",
+  "ctx.compact_confirm": "再点确认压缩 (/compact)",
+  "ctx.compact": "压缩上下文",
+
+  // Doc viewer sheet
+  "doc.default_title": "文档预览",
+  "doc.read_failed": "读取文档内容失败",
+  "doc.copy_fail": "复制失败，请长按正文手动复制",
+  "doc.truncated": " · 已截断前 1.5MB",
+  "doc.switch_formatted_aria": "切换排版视图",
+  "doc.switch_raw_aria": "查看 Markdown 源码",
+  "doc.formatted": "排版",
+  "doc.raw": "源码",
+  "doc.copy_all": "复制全文",
+  "doc.close_aria": "关闭文档预览",
+  "doc.loading": "正在从 Mac 读取文档…",
+
+  // Files sheet
+  "files.title": "文件改动（{count}）",
+  "files.close_aria": "关闭文件改动",
+  "files.empty": "本会话暂未记录文件写入或编辑操作",
+  "files.edit_count": "{count} 次修改",
+  "files.edit_count_one": "1 次修改",
+  "files.preview": "在线阅读",
+  "files.checking_git": "正在检查 Git 差异…",
+  "files.git_diff": "Git 工作区差异",
+  "files.git_truncated": "（已截断前 32KB）",
+  "files.copy": "复制",
+  "files.copied_diff": "已复制 Git 差异",
+
+  // Sheet detents
+  "sheet.to_half_aria": "切换至半屏视图",
+  "sheet.to_full_aria": "展开至全屏视图",
+
+  // Floating bubble / notifications
+  "notif.bell_aria": "展开桌面未读通知",
+  "notif.title": "未读通知（{count}）",
+  "notif.clear_all": "全部已读",
+  "notif.close_aria": "关闭通知面板",
+  "notif.empty": "暂无未读桌面通知",
+
+  // Approval modal
+  "approval.title": "权限审批请求",
+  "approval.seconds": "{sec}秒",
+  "approval.request_headline": "“{project}”正在请求{type}",
+  "approval.detail_prefix": "请求内容：",
+  "approval.conv_prefix": "所属会话：",
+  "approval.deny": "拒绝",
+  "approval.allow": "允许执行",
+  "approval.busy": "处理中…",
+  "approval.type_shell": "终端命令执行权限",
+  "approval.type_write": "本地文件写入权限",
+  "approval.type_delete": "本地文件删除权限",
+  "approval.type_browser": "浏览器自动化操作权限",
+  "approval.type_sensitive": "敏感操作执行权限",
+  "approval.default_project": "Antigravity 桌面端",
+
+  // New chat sheet
+  "newchat.title": "新建桌面端任务",
+  "newchat.close_aria": "关闭新建任务",
+  "newchat.project_label": "目标项目（与电脑桌面端同步）",
+  "newchat.project_default": "默认不指定项目",
+  "newchat.model_label": "模型选择",
+  "newchat.model_default": "跟随桌面默认模型",
+  "newchat.title_label": "任务标题（选填，留空自动生成）",
+  "newchat.title_placeholder": "例如：检查第 3 章参考文献格式",
+  "newchat.prompt_label": "指令内容",
+  "newchat.prompt_placeholder": "输入指令（打 / 可联想电脑 Skill），或点下方相册/文件/技能…",
+  "newchat.empty_toast": "请输入任务内容或添加截图/文件",
+  "newchat.create_failed": "创建桌面会话失败",
+  "newchat.upload_failed": "上传失败",
+  "newchat.remove_att_aria": "移除附件",
+  "newchat.submitting": "发起中…",
+  "newchat.submit": "发给电脑",
+
+  // Skill picker sheet
+  "skills.title": "调用电脑 Skill（{count}）",
+  "skills.refresh_aria": "刷新技能列表",
+  "skills.close_aria": "关闭技能列表",
+  "skills.search_placeholder": "搜索技能名或用途，如 laohu、游戏、视频…",
+  "skills.tip_prefix": "点击技能即可插入 ",
+  "skills.tip_mid": " 指令；也可直接在输入框打 ",
+  "skills.tip_suffix": " 快速联想。",
+  "skills.scanning": "正在扫描电脑技能目录…",
+  "skills.empty": "没有匹配的技能",
+  "skills.collapse": "收起",
+  "skills.expand": "展开查看",
+  "skills.scope_workspace": "当前项目专属",
+  "skills.scope_user": "电脑个人技能",
+  "skills.scope_plugin": "已启用插件技能",
+  "skills.scope_builtin": "Antigravity 系统内置",
+  "skills.badge_workspace": "当前项目",
+  "skills.badge_user": "个人技能",
+  "skills.badge_plugin": "插件",
+  "skills.badge_builtin": "系统内置",
+
+  // Image lightbox
+  "lightbox.hint": "双指缩放 · 下滑关闭",
+  "lightbox.close_aria": "关闭大图预览",
+  "lightbox.alt": "原图预览",
+
+  // Markdown block
+  "md.copy": "复制",
+  "md.copied_badge": "✓ 已复制",
+  "md.code_copied": "已复制代码块内容",
+  "md.code_copy_fail": "复制失败，请长按代码手动复制",
+  "md.doc_default": "文档",
+  "md.doc_copy_aria": "复制 {label} 全文",
+
+  // Face ID lock screen
+  "faceid.locked_title": "Antigravity 遥控台已锁定",
+  "faceid.locked_sub": "请使用本机 Face ID 验证身份后继续控制 Mac 桌面端",
+  "faceid.unlock_busy": "正在唤起 Face ID…",
+  "faceid.unlock_btn": "使用 Face ID 解锁",
+  "faceid.pin_fallback_btn": "改用 Mac 6 位 PIN 码临时解锁",
+  "faceid.pin_placeholder": "输入 Mac 当前 6 位 PIN",
+  "faceid.pin_submit": "确认 PIN 解锁",
+  "faceid.back_to_faceid": "返回 Face ID 解锁",
+  "faceid.canceled": "Face ID 验证已取消，点击下方按钮重试",
+  "faceid.tap_to_prompt": "请点击按钮主动唤起 Face ID 验证",
+  "faceid.failed": "Face ID 验证失败，可重试或改用 Mac 6 位 PIN 解锁",
+  "faceid.pin_invalid": "请输入 Mac 终端当前的 6 位数字配对 PIN 码",
+  "faceid.pin_failed": "PIN 码验证失败",
+
+  // Face ID & Push helper messages
+  "faceid.need_https": "Face ID 生物锁仅在 HTTPS 域名下可用（局域网明文 HTTP 不支持）",
+  "faceid.no_webauthn": "当前浏览器不支持 WebAuthn 生物识别",
+  "faceid.not_available": "当前设备未检测到可用的 Face ID / Touch ID",
+  "faceid.check_failed": "无法检测本机 Face ID 可用性",
+  "faceid.unsupported": "当前设备不支持 Face ID",
+  "faceid.bind_canceled": "已取消 Face ID 绑定",
+  "faceid.enabled_ok": "已开启 Face ID 应用锁，切后台返回自动瞬时刷脸解锁",
+  "faceid.disabled_ok": "已关闭 Face ID 应用锁",
+  "faceid.setup_failed": "Face ID 设置失败，请确认使用 HTTPS 访问",
+
+  "push.need_https": "系统推送需在 HTTPS 域名下使用（局域网 HTTP 暂不支持）",
+  "push.need_homescreen": "请先在 Safari 点“分享 → 添加到主屏幕”后，从主屏幕图标打开再开启推送",
+  "push.unsupported_browser": "当前浏览器暂不支持 Web Push 推送（需 iOS 16.4+ 主屏幕 App）",
+  "push.unsupported": "当前环境不支持系统推送",
+  "push.perm_denied": "未获得系统通知权限，请在 iPhone“设置 → 通知”中允许本 App 通知",
+  "push.no_vapid": "Mac 端未返回推送公钥",
+  "push.incomplete_sub": "浏览器推送订阅信息不完整，请重试",
+  "push.enabled_ok": "已开启系统推送，锁屏也能收到任务完成通知",
+  "push.disabled_ok": "已关闭系统推送通知",
+  "push.disable_failed": "关闭推送失败，请稍后重试",
+  "push.setup_failed": "系统推送设置失败",
+  "push.test_ok": "已发出测试推送，请留意 iPhone 顶部通知",
+  "push.test_fail": "测试推送未送达：{reason}",
+  "push.test_fail_default": "请确认已允许系统通知",
+  "push.test_err": "发送测试推送失败",
+
+  // App-level toasts & API errors
+  "app.reloading": "正在拉取最新版本并刷新…",
+  "app.auth_expired": "设备凭证已失效，请重新配对",
+  "app.reconnected": "网络已恢复连接",
+  "app.created_task": "已在电脑桌面端创建任务",
+  "app.archived_conv": "已归档隐藏该会话",
+  "app.pinned_conv": "已置顶到首页最上方",
+  "app.unpinned_conv": "已取消置顶",
+  "app.starred_conv": "已标为星标会话",
+  "app.unstarred_conv": "已取消星标",
+  "app.renamed_conv": "已保存新标题（桌面端已同步）",
+  "app.update_conv_failed": "更新会话状态失败",
+  "app.approval_allowed": "已允许执行",
+  "app.approval_denied": "已拒绝执行",
+  "app.approval_failed": "审批操作失败",
+  "app.paired_ok": "设备配对成功",
+  "app.synced_list": "已同步最新会话列表",
+  "app.marked_all_read": "已全部标为已读",
+  "api.network_switching": "网络切换中，连接暂时中断，请稍候再试",
+  "api.request_failed": "请求失败 ({status})",
+  "api.pair_failed": "配对失败",
+
+  // Time ago
+  "time.just_now": "刚刚",
+  "time.mins_ago": "{n} 分钟前",
+  "time.hours_ago": "{n} 小时前",
+  "time.days_ago": "{n} 天前",
+} as const;
+
+export type MessageKey = keyof typeof ZH_MESSAGES;
+
+const EN_MESSAGES: Record<MessageKey, string> = {
+  // Meta & Brand
+  "app.title": "AGY Remote · Antigravity",
+  "app.brand_home": "AGY Hub",
+  "app.brand_pair": "Antigravity Remote",
+  "app.brand_pair_sub": "Private Encrypted Pairing",
+
+  // Connection
+  "conn.lan": "LAN",
+  "conn.remote": "Live",
+  "conn.reconnecting": "Syncing",
+  "conn.mac_default": "Mac Desktop",
+  "conn.desktop_connected": "Desktop Connected",
+  "conn.local_log_only": "Local Log Mode",
+  "conn.bonjour_label": "LAN Bonjour: ",
+  "conn.lan_label": "Current Wi-Fi: ",
+
+  // Language switcher
+  "lang.title": "Language",
+  "lang.subtitle": "Auto-detect system language or switch anytime",
+  "lang.auto": "Auto",
+  "lang.zh": "中文",
+  "lang.en": "EN",
+  "lang.switch_aria": "Switch to Chinese",
+  "lang.switched_toast": "Switched to English",
+
+  // Home header & controls
+  "home.refresh_aria": "Refresh desktop chats",
+  "home.new": "New",
+  "home.search_placeholder": "Search chats…",
+  "home.search_clear_aria": "Clear search",
+  "home.view_tablist_aria": "List view mode",
+  "home.view_projects": "Projects",
+  "home.view_recent": "Recent",
+  "home.update_banner": "New version available — tap to update instantly",
+  "home.update_reload": "Update & Reload",
+  "home.unpair": "Unpair",
+
+  // Home settings (Push & Face ID)
+  "settings.push_title": "Lock-Screen Push Alerts",
+  "settings.push_sub": "Task & approval banners on iPhone (HTTPS Home Screen)",
+  "settings.push_test": "Test",
+  "settings.faceid_title": "Face ID App Lock",
+  "settings.faceid_sub": "Instant biometric unlock on reopen or return (HTTPS)",
+  "settings.status_busy": "Working…",
+  "settings.status_verifying": "Verifying…",
+  "settings.status_on": "Enabled",
+  "settings.status_enable": "Enable",
+
+  // Pull to refresh
+  "pull.syncing": "Syncing latest chats…",
+  "pull.release": "Release to refresh",
+  "pull.down": "Pull to refresh",
+
+  // Home sections & rows
+  "home.pinned_title": "Pinned & Starred ({count})",
+  "home.swipe_hint": "Swipe left for actions",
+  "home.state_running": "Running",
+  "home.state_error_unread": "Error · unread",
+  "home.state_done_unread": "Completed · unread",
+  "home.group_running": "Running chat in project",
+  "home.group_error_unread": "Unread error in project",
+  "home.group_done_unread": "Unread completion in project",
+  "home.manage_conv_aria": "Manage chat {title}",
+  "home.new_in_project_aria": "New chat in {project}",
+  "home.expand_project_aria": "Expand project chats",
+  "home.collapse_project_aria": "Collapse project chats",
+  "home.loading_projects_aria": "Loading projects",
+  "home.loading_convs_aria": "Loading chats",
+  "home.empty_projects_search": "No matching projects or chats",
+  "home.empty_projects_syncing": "Syncing desktop projects…",
+  "home.empty_projects_search_hint": "Try a different keyword",
+  "home.empty_projects_new_hint": "Or tap \"New\" at the top right to send a task to Mac",
+  "home.empty_convs_search": "No matching chats",
+  "home.empty_convs_syncing": "Syncing desktop chats…",
+  "home.loading_all_convs": "Loading all chats…",
+  "home.collapse_to_3": "Show latest 3",
+  "home.expand_more": "Show more ({count} more)",
+  "home.other_chats": "Other Chats",
+  "home.desktop_chat": "Desktop Chat",
+
+  // Home action sheet
+  "action.close_aria": "Close chat actions",
+  "action.rename_placeholder": "Enter a new chat title…",
+  "action.cancel": "Cancel",
+  "action.save_title": "Save Title",
+  "action.unpin": "Unpin",
+  "action.pin_top": "Pin to Top",
+  "action.unstar": "Remove Star",
+  "action.star": "Star Chat",
+  "action.rename": "Rename Chat",
+  "action.archive_confirm": "Tap again to archive (restorable on desktop)",
+  "action.archive": "Archive Chat",
+
+  // Swipeable row
+  "swipe.release_archive": "Release to Archive",
+  "swipe.unpin": "Unpin",
+  "swipe.pin": "Pin",
+  "swipe.archive": "Archive",
+
+  // Pairing view
+  "pair.default_device": "My iPhone",
+  "pair.qr_expired": "QR code expired. Enter the 6-digit PIN instead.",
+  "pair.pin_invalid": "Enter the 6-digit PIN shown in your Mac terminal",
+  "pair.failed": "Pairing failed. Check whether the PIN has expired.",
+  "pair.pin_label": "6-Digit Pairing PIN (shown in Mac terminal)",
+  "pair.pin_placeholder": "e.g. 931906",
+  "pair.device_label": "Device Name",
+  "pair.submitting": "Pairing securely…",
+  "pair.submit": "Pair & Open Console",
+  "pair.footer": "Connects directly to your Mac's Antigravity Desktop. In Safari, tap \"Share → Add to Home Screen\" for the native app experience.",
+
+  // Chat view
+  "chat.back": "Chats",
+  "chat.refresh_aria": "Refresh conversation",
+  "chat.synced_toast": "Conversation synced",
+  "chat.reconnecting_desc": "Reconnecting seamlessly (Wi-Fi / 5G handoff)…",
+  "chat.connected_desc": "Seamless Wi-Fi & 5G handoff · No restart needed",
+  "chat.update_reload_app": "Update & Reload",
+  "chat.pinned": "Pinned",
+  "chat.pin": "Pin",
+  "chat.starred": "Starred",
+  "chat.star": "Star",
+  "chat.rename": "Rename",
+  "chat.save": "Save",
+  "chat.update_banner": "New version available — tap to update",
+  "chat.loading_older": "Loading earlier messages…",
+  "chat.load_older": "Load earlier messages",
+  "chat.load_older_count": " (~{count} more)",
+  "chat.load_older_failed": "Failed to load earlier history. Please retry.",
+  "chat.loading_content_aria": "Loading conversation",
+  "chat.empty": "No messages yet. Type below to control Mac desktop.",
+  "chat.steps_ran": "Ran {count} steps",
+  "chat.steps_ran_one": "Ran 1 step",
+  "chat.view_thinking": "View reasoning",
+  "chat.copied": "Copied",
+  "chat.copy_reply": "Copy",
+  "chat.copy_reply_ok": "Copied to clipboard",
+  "chat.copy_reply_fail": "Copy failed — press and hold text to copy",
+  "chat.copy_doc_ok": "Copied full content of {label}",
+  "chat.copy_doc_fail": "Copy failed — tap filename to open and copy manually",
+  "chat.read_doc_fail": "Failed to read document",
+  "chat.video_badge": "Video",
+  "chat.sending_to_mac": "Sending to Mac…",
+  "chat.delivered_to_mac": "✓ Delivered to Mac, waiting for reply",
+  "chat.send_failed": "Failed to send",
+  "chat.send_failed_detail": "Send failed — check Mac desktop status",
+  "chat.retry": "Retry",
+  "chat.remove": "Remove",
+  "chat.mac_thinking": "Mac desktop is thinking & working…",
+  "chat.step_n": "Step {count}",
+  "chat.running": "Running",
+  "chat.modified_files": "{count} modified files",
+  "chat.modified_files_one": "1 modified file",
+  "chat.scroll_bottom_aria": "Jump to latest message",
+  "chat.latest_messages": "Latest",
+  "chat.remove_att_aria": "Remove attachment",
+  "chat.skills_loading": "Loading desktop skills…",
+  "chat.skills_count_hint": "Desktop Skills ({count} · scroll to pick)",
+  "chat.skills_browse": "Browse all",
+  "chat.composer_placeholder": "Message Mac desktop…",
+  "chat.send_aria": "Send to desktop",
+  "chat.photo_aria": "Choose photo or video from library",
+  "chat.uploading": "Uploading…",
+  "chat.photo": "Photos",
+  "chat.file_aria": "Choose local file",
+  "chat.file": "Files",
+  "chat.skill_aria": "Invoke desktop Skill",
+  "chat.skill": "Skills",
+  "chat.context_short": "Ctx",
+  "chat.uploaded_count": "Uploaded {count} attachment(s)",
+  "chat.upload_failed": "Attachment upload failed",
+  "chat.pasted_image": "Pasted image detected, uploading…",
+  "chat.compact_sent": "Sent /compact command to Mac desktop",
+  "chat.compact_failed": "Failed to send /compact command",
+
+  // Context popover
+  "ctx.close_aria": "Close context panel",
+  "ctx.title": "Context",
+  "ctx.cache_pct": "Cache {pct}%",
+  "ctx.used": "Used",
+  "ctx.cache_read": "Cache Read",
+  "ctx.last_input": "Last Input",
+  "ctx.last_output": "Last Output",
+  "ctx.cumulative": "Total Used",
+  "ctx.summary": "{turns} turns · {calls} calls",
+  "ctx.compacting": "Compacting…",
+  "ctx.compact_confirm": "Tap again to compact (/compact)",
+  "ctx.compact": "Compact Context",
+
+  // Doc viewer sheet
+  "doc.default_title": "Document",
+  "doc.read_failed": "Failed to load document content",
+  "doc.copy_fail": "Copy failed — press and hold to copy manually",
+  "doc.truncated": " · Truncated to 1.5 MB",
+  "doc.switch_formatted_aria": "Switch to formatted view",
+  "doc.switch_raw_aria": "View raw Markdown source",
+  "doc.formatted": "Preview",
+  "doc.raw": "Source",
+  "doc.copy_all": "Copy All",
+  "doc.close_aria": "Close document viewer",
+  "doc.loading": "Loading document from Mac…",
+
+  // Files sheet
+  "files.title": "Modified Files ({count})",
+  "files.close_aria": "Close modified files",
+  "files.empty": "No file writes or edits recorded in this chat",
+  "files.edit_count": "{count} edits",
+  "files.edit_count_one": "1 edit",
+  "files.preview": "Preview",
+  "files.checking_git": "Checking Git diff…",
+  "files.git_diff": "Git Working Diff",
+  "files.git_truncated": " (truncated to 32 KB)",
+  "files.copy": "Copy",
+  "files.copied_diff": "Git diff copied",
+
+  // Sheet detents
+  "sheet.to_half_aria": "Switch to half-height sheet",
+  "sheet.to_full_aria": "Expand to full-screen sheet",
+
+  // Floating bubble / notifications
+  "notif.bell_aria": "Open unread desktop alerts",
+  "notif.title": "Unread Alerts ({count})",
+  "notif.clear_all": "Mark all read",
+  "notif.close_aria": "Close alerts panel",
+  "notif.empty": "No unread desktop alerts",
+
+  // Approval modal
+  "approval.title": "Permission Request",
+  "approval.seconds": "{sec}s",
+  "approval.request_headline": "\"{project}\" is requesting {type}",
+  "approval.detail_prefix": "Action: ",
+  "approval.conv_prefix": "Chat: ",
+  "approval.deny": "Deny",
+  "approval.allow": "Allow",
+  "approval.busy": "Working…",
+  "approval.type_shell": "terminal command permission",
+  "approval.type_write": "local file write permission",
+  "approval.type_delete": "local file delete permission",
+  "approval.type_browser": "browser automation permission",
+  "approval.type_sensitive": "sensitive operation permission",
+  "approval.default_project": "Antigravity Desktop",
+
+  // New chat sheet
+  "newchat.title": "New Desktop Task",
+  "newchat.close_aria": "Close new task sheet",
+  "newchat.project_label": "Target Project (synced with Mac)",
+  "newchat.project_default": "No specific project",
+  "newchat.model_label": "Model",
+  "newchat.model_default": "Desktop default model",
+  "newchat.title_label": "Task Title (optional, auto-generated)",
+  "newchat.title_placeholder": "e.g., Check Chapter 3 references",
+  "newchat.prompt_label": "Prompt",
+  "newchat.prompt_placeholder": "Enter instructions (type / for desktop Skills), or attach photos/files below…",
+  "newchat.empty_toast": "Enter a prompt or attach a photo/file",
+  "newchat.create_failed": "Failed to create desktop chat",
+  "newchat.upload_failed": "Upload failed",
+  "newchat.remove_att_aria": "Remove attachment",
+  "newchat.submitting": "Starting…",
+  "newchat.submit": "Send to Mac",
+
+  // Skill picker sheet
+  "skills.title": "Desktop Skills ({count})",
+  "skills.refresh_aria": "Refresh skills list",
+  "skills.close_aria": "Close skills picker",
+  "skills.search_placeholder": "Search skills by name or purpose…",
+  "skills.tip_prefix": "Tap any skill to insert ",
+  "skills.tip_mid": ", or type ",
+  "skills.tip_suffix": " directly in the composer.",
+  "skills.scanning": "Scanning desktop skills…",
+  "skills.empty": "No matching skills",
+  "skills.collapse": "Hide",
+  "skills.expand": "Show",
+  "skills.scope_workspace": "Workspace Skills",
+  "skills.scope_user": "Personal Skills",
+  "skills.scope_plugin": "Enabled Plugin Skills",
+  "skills.scope_builtin": "Antigravity Built-in",
+  "skills.badge_workspace": "Workspace",
+  "skills.badge_user": "Personal",
+  "skills.badge_plugin": "Plugin",
+  "skills.badge_builtin": "Built-in",
+
+  // Image lightbox
+  "lightbox.hint": "Pinch to zoom · Swipe down",
+  "lightbox.close_aria": "Close image preview",
+  "lightbox.alt": "Full image preview",
+
+  // Markdown block
+  "md.copy": "Copy",
+  "md.copied_badge": "✓ Copied",
+  "md.code_copied": "Code block copied",
+  "md.code_copy_fail": "Copy failed — press and hold code to copy",
+  "md.doc_default": "Document",
+  "md.doc_copy_aria": "Copy full content of {label}",
+
+  // Face ID lock screen
+  "faceid.locked_title": "Antigravity Remote Locked",
+  "faceid.locked_sub": "Verify with Face ID to continue controlling your Mac desktop",
+  "faceid.unlock_busy": "Opening Face ID…",
+  "faceid.unlock_btn": "Unlock with Face ID",
+  "faceid.pin_fallback_btn": "Use Mac 6-Digit PIN Instead",
+  "faceid.pin_placeholder": "Enter current Mac 6-digit PIN",
+  "faceid.pin_submit": "Unlock with PIN",
+  "faceid.back_to_faceid": "Back to Face ID",
+  "faceid.canceled": "Face ID canceled — tap below to try again",
+  "faceid.tap_to_prompt": "Tap the button below to trigger Face ID",
+  "faceid.failed": "Face ID failed — retry or use your Mac 6-digit PIN",
+  "faceid.pin_invalid": "Enter the current 6-digit pairing PIN from your Mac terminal",
+  "faceid.pin_failed": "PIN verification failed",
+
+  // Face ID & Push helper messages
+  "faceid.need_https": "Face ID lock requires HTTPS (not supported over plain HTTP LAN)",
+  "faceid.no_webauthn": "This browser does not support WebAuthn biometrics",
+  "faceid.not_available": "No Face ID / Touch ID authenticator detected on this device",
+  "faceid.check_failed": "Unable to check Face ID availability",
+  "faceid.unsupported": "Face ID is not supported on this device",
+  "faceid.bind_canceled": "Face ID setup canceled",
+  "faceid.enabled_ok": "Face ID App Lock enabled — instant biometric unlock on return",
+  "faceid.disabled_ok": "Face ID App Lock disabled",
+  "faceid.setup_failed": "Face ID setup failed — make sure you are using HTTPS",
+
+  "push.need_https": "System push alerts require HTTPS (not supported over HTTP LAN)",
+  "push.need_homescreen": "In Safari, tap \"Share → Add to Home Screen\" first, then open from the Home Screen icon",
+  "push.unsupported_browser": "Web Push is not supported in this browser (requires iOS 16.4+ Home Screen App)",
+  "push.unsupported": "Push notifications are not supported here",
+  "push.perm_denied": "Notification permission not granted — allow alerts in iPhone Settings → Notifications",
+  "push.no_vapid": "Mac gateway did not return a VAPID public key",
+  "push.incomplete_sub": "Incomplete push subscription data — please retry",
+  "push.enabled_ok": "Push alerts enabled — receive task alerts even when locked",
+  "push.disabled_ok": "Push alerts disabled",
+  "push.disable_failed": "Failed to disable push alerts — please retry",
+  "push.setup_failed": "Push notification setup failed",
+  "push.test_ok": "Test push sent — watch for the banner at the top of your iPhone",
+  "push.test_fail": "Test push not delivered: {reason}",
+  "push.test_fail_default": "Make sure notifications are allowed",
+  "push.test_err": "Failed to send test push",
+
+  // App-level toasts & API errors
+  "app.reloading": "Fetching latest version and reloading…",
+  "app.auth_expired": "Device session expired — please pair again",
+  "app.reconnected": "Network connection restored",
+  "app.created_task": "Task created on Mac desktop",
+  "app.archived_conv": "Conversation archived",
+  "app.pinned_conv": "Pinned to top of Home",
+  "app.unpinned_conv": "Unpinned",
+  "app.starred_conv": "Marked as starred",
+  "app.unstarred_conv": "Removed star",
+  "app.renamed_conv": "Title saved & synced to Mac",
+  "app.update_conv_failed": "Failed to update conversation",
+  "app.approval_allowed": "Command allowed",
+  "app.approval_denied": "Command denied",
+  "app.approval_failed": "Approval action failed",
+  "app.paired_ok": "Device paired successfully",
+  "app.synced_list": "Synced latest conversations",
+  "app.marked_all_read": "Marked all alerts as read",
+  "api.network_switching": "Network switching — connection briefly interrupted, please retry",
+  "api.request_failed": "Request failed ({status})",
+  "api.pair_failed": "Pairing failed",
+
+  // Time ago
+  "time.just_now": "Just now",
+  "time.mins_ago": "{n}m ago",
+  "time.hours_ago": "{n}h ago",
+  "time.days_ago": "{n}d ago",
+};
+
+const DICTIONARIES: Record<Lang, Record<MessageKey, string>> = {
+  zh: ZH_MESSAGES,
+  en: EN_MESSAGES,
+};
+
+export function translate(
+  key: MessageKey,
+  vars?: Record<string, string | number>,
+  lang: Lang = getActiveLang()
+): string {
+  const dict = DICTIONARIES[lang] || ZH_MESSAGES;
+  let template = dict[key] ?? ZH_MESSAGES[key] ?? key;
+  if (vars) {
+    for (const [k, v] of Object.entries(vars)) {
+      template = template.replace(new RegExp(`\\{${k}\\}`, "g"), String(v));
+    }
+  }
+  return template;
+}
+
+const RISK_REASON_EN_MAP: Record<string, string> = {
+  "强制删除本地文件或目录": "Force-delete local files or folders",
+  "使用管理员（sudo）权限执行系统命令": "Run system command with administrator (sudo) privileges",
+  "推送本地代码到 Git 远程仓库": "Push local commits to remote Git repository",
+  "强制重置代码仓库（将清空未提交修改）": "Hard-reset Git repository (discards uncommitted changes)",
+  "执行系统或磁盘级高危操作": "Execute high-risk system or disk operation",
+  "递归开放目录全部读写执行权限": "Recursively grant full rwx permissions (chmod -R 777)",
+};
+
+export function localizeRiskReason(reason: string | undefined | null, lang: Lang): string {
+  const raw = (reason || "").trim();
+  if (!raw || lang === "zh") return raw;
+  return RISK_REASON_EN_MAP[raw] || raw;
+}
+
+export function localizeSkillScopeBadge(
+  scope: "workspace" | "user" | "plugin" | "builtin" | string,
+  fallbackLabel: string,
+  lang: Lang
+): string {
+  if (scope === "workspace") return translate("skills.badge_workspace", undefined, lang);
+  if (scope === "user") return translate("skills.badge_user", undefined, lang);
+  if (scope === "plugin") return translate("skills.badge_plugin", undefined, lang);
+  if (scope === "builtin") return translate("skills.badge_builtin", undefined, lang);
+  return fallbackLabel;
+}
+
+export function localizeProjectName(
+  name: string | undefined | null,
+  projectId: string | undefined | null,
+  lang: Lang
+): string {
+  const trimmed = (name || "").trim();
+  if (!projectId && (!trimmed || trimmed === "其他会话" || trimmed === "未分组会话")) {
+    return translate("home.other_chats", undefined, lang);
+  }
+  return trimmed || translate("home.desktop_chat", undefined, lang);
+}
+
+const LIVE_LABEL_EN_MAP: Record<string, string> = {
+  "正在思考与规划…": "Thinking & planning…",
+  "正在思考…": "Thinking…",
+  "正在执行…": "Running…",
+  "正在生成回复…": "Generating reply…",
+  "运行中": "Running",
+  "Mac 桌面端正在思考与执行中…": "Mac desktop is thinking & working…",
+};
+
+export function localizeLiveLabel(label: string | undefined | null, lang: Lang): string {
+  const raw = (label || "").trim();
+  if (!raw) return translate("chat.mac_thinking", undefined, lang);
+  if (lang === "zh") return raw;
+  return LIVE_LABEL_EN_MAP[raw] || raw;
+}
+
+interface I18nContextValue {
+  lang: Lang;
+  pref: LangPref;
+  setPref: (next: LangPref) => void;
+  toggleLang: () => Lang;
+  t: (key: MessageKey, vars?: Record<string, string | number>) => string;
+}
+
+const I18nContext = createContext<I18nContextValue | null>(null);
+
+export function I18nProvider({ children }: { children: ReactNode }) {
+  const [pref, setPrefState] = useState<LangPref>(() => getStoredLangPref());
+  const [browserLang, setBrowserLang] = useState<Lang>(() => detectBrowserLang());
+
+  useEffect(() => {
+    const onLanguageChange = () => setBrowserLang(detectBrowserLang());
+    window.addEventListener("languagechange", onLanguageChange);
+    return () => window.removeEventListener("languagechange", onLanguageChange);
+  }, []);
+
+  const lang: Lang = pref === "auto" ? browserLang : pref;
+
+  useEffect(() => {
+    document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+    document.title = translate("app.title", undefined, lang);
+  }, [lang]);
+
+  const setPref = useCallback((next: LangPref) => {
+    setPrefState(next);
+    try {
+      localStorage.setItem(LANG_PREF_KEY, next);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const toggleLang = useCallback((): Lang => {
+    const next: Lang = lang === "zh" ? "en" : "zh";
+    setPref(next);
+    return next;
+  }, [lang, setPref]);
+
+  const t = useCallback(
+    (key: MessageKey, vars?: Record<string, string | number>) => translate(key, vars, lang),
+    [lang]
+  );
+
+  const value = useMemo<I18nContextValue>(
+    () => ({ lang, pref, setPref, toggleLang, t }),
+    [lang, pref, setPref, toggleLang, t]
+  );
+
+  return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
+}
+
+export function useI18n(): I18nContextValue {
+  const ctx = useContext(I18nContext);
+  if (!ctx) {
+    const fallbackLang = getActiveLang();
+    return {
+      lang: fallbackLang,
+      pref: getStoredLangPref(),
+      setPref: () => {},
+      toggleLang: () => fallbackLang,
+      t: (key, vars) => translate(key, vars, fallbackLang),
+    };
+  }
+  return ctx;
+}

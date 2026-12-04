@@ -8,9 +8,24 @@ interface DynamicIslandToastProps {
 type Tone = "success" | "warning" | "error" | "info";
 
 function detectTone(msg: string): Tone {
-  if (/失败|错误|拒绝|无法|无效|过期|未获得|未送达|超过/.test(msg)) return "error";
-  if (/重连|断连|断开|切换中/.test(msg) || (/网络/.test(msg) && !/恢复/.test(msg))) return "warning";
-  if (/成功|已复制|已开启|已保存|已同步|已放行|已送达|已置顶|已标为|已归档|已全部|恢复|已创建|已在电脑/.test(msg)) {
+  if (
+    /失败|错误|拒绝|无法|无效|过期|未获得|未送达|超过|failed|error|denied|unable|invalid|expired|not granted|not delivered|not supported|canceled|cancelled/i.test(
+      msg
+    )
+  ) {
+    return "error";
+  }
+  if (
+    /重连|断连|断开|切换中|reconnecting|disconnected|switching|offline/i.test(msg) ||
+    (/网络|network/i.test(msg) && !/恢复|restored|reconnected/i.test(msg))
+  ) {
+    return "warning";
+  }
+  if (
+    /成功|已复制|已开启|已关闭|已保存|已同步|已放行|已允许|已送达|已置顶|已取消|已标为|已归档|已全部|恢复|已创建|已在电脑|已切换|已发出|已上传|已向桌面端|success|copied|enabled|disabled|saved|synced|allowed|delivered|pinned|unpinned|starred|removed star|archived|marked|restored|created|uploaded|sent|switched/i.test(
+      msg
+    )
+  ) {
     return "success";
   }
   return "info";
@@ -41,7 +56,9 @@ export function DynamicIslandToast({ message }: DynamicIslandToastProps) {
               <Wifi className="w-4 h-4 text-[#FBBF24] shrink-0 animate-pulse" />
             )}
             {tone === "info" &&
-              (/刷新|拉取|同步|更新/.test(message) ? (
+              (/刷新|拉取|同步|更新|refreshing|fetching|syncing|updating|reloading|uploading/i.test(
+                message
+              ) ? (
                 <RefreshCw className="w-3.5 h-3.5 text-[#38BDF8] shrink-0 animate-spin" />
               ) : (
                 <Sparkles className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />

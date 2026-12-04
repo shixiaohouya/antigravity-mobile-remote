@@ -9,7 +9,7 @@
   <p><i>iOS 27 Liquid Glass PWA · APNs Lock-Screen Push · Instant Face ID Lock · Desktop Skills Invocation · One-Tap .md Copy</i></p>
 
   <p>
-    <a href="https://github.com/shixiaohouya/antigravity-mobile-remote/releases/tag/v1.3.0"><img src="https://img.shields.io/badge/release-v1.3.0-0071E3?style=flat-square" alt="Release v1.3.0" /></a>
+    <a href="https://github.com/shixiaohouya/antigravity-mobile-remote/releases/tag/v1.4.0"><img src="https://img.shields.io/badge/release-v1.4.0-0071E3?style=flat-square" alt="Release v1.4.0" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-1F9D45?style=flat-square" alt="MIT License" /></a>
     <img src="https://img.shields.io/badge/platform-macOS%20%2B%20iOS-1D1D1F?style=flat-square&logo=apple&logoColor=white" alt="macOS + iOS" />
     <img src="https://img.shields.io/badge/5G%20tunnel-Cloudflare%20HTTP%2F2-F38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare HTTP/2" />
@@ -33,7 +33,7 @@ Long agent runs shouldn't chain you to your desk. **Antigravity Mobile Remote** 
 | **Native Photo/Video, File & Skills** | Dedicated **Photo/Video** (`accept="image/*,video/*"`, up to **100 MB** videos + macOS `sips` HEIC & `ffmpeg` video thumbnails), **File** picker, and **Skills** launcher — auto-discovers workspace, global, plugin, and built-in Antigravity Skills with scrollable inline `/` autocomplete and grouped picker sheet. |
 | **AI `.md` Docs & Code One-Tap Copy** | Local `file://` Markdown/text links (including Artifacts) render as interactive chips with inline **Copy** and a Liquid Glass reader (formatted/raw toggle); every code block and modified file supports one-tap copy. |
 | **APNs Lock-Screen Push & Instant Face ID** | Native iOS 16.4+ **Web Push (Apple APNs via local VAPID, zero third-party relay)** with automatic subagent alert filtering and desktop follow-up read sync; **Face ID App Lock** via WebAuthn Secure Enclave pops up with 0ms network wait (+ 15s grace & Mac PIN fallback). |
-| **High-Density 3-State Hub & 20× Speed** | Title-only high-density project list with 1:1 desktop archive parity (**blue spinner running / green dot finished unread / auto-promote completed tasks to #1**), SSE-safe GZip + fast 60-step cold open (with on-demand older history), instant 0ms new chat launch, and `<0.3s` IndexedDB offline resume. |
+| **High-Density 3-State Hub & Bilingual UI** | Title-only high-density project list with 1:1 desktop archive parity (**blue spinner running / green dot finished unread / auto-promote completed tasks to #1**); **full English & Chinese bilingual UI** (auto-detects device language on first load, with an instant `EN` / `中` pill on the Home header plus `Auto / 中文 / EN` preference in the status drawer); SSE-safe GZip + fast 60-step cold open, instant 0ms new chat launch, and `<0.3s` IndexedDB offline resume. |
 | **Wi-Fi ↔ 5G Auto-Heal & Official Plugin** | Out-of-the-box Cloudflare HTTP/2 tunnel (free quick tunnel or permanent domain), zero-kill Network-First PWA updates, and official-spec Antigravity Plugin (`0` `always_on` rules) with Sidecar auto-start, `PreInvocation` live sync, `Stop` alerts, and `PreToolUse` centered remote approval. |
 
 <p align="center">
@@ -82,7 +82,7 @@ flowchart LR
 
 ### Option A · Easiest: Download Release ZIP + 1-Click Antigravity Prompt (No Node.js Needed)
 
-1. Download **`Antigravity-Mobile-Remote-v1.3.0.zip`** from [**Releases**](https://github.com/shixiaohouya/antigravity-mobile-remote/releases/latest) (already includes pre-compiled `web/dist/`).
+1. Download **`Antigravity-Mobile-Remote-v1.4.0.zip`** from [**Releases**](https://github.com/shixiaohouya/antigravity-mobile-remote/releases/latest) (already includes pre-compiled `web/dist/`).
 2. Unzip it into a permanent folder (e.g. `~/Applications/Antigravity-Mobile-Remote`), open that folder in **Antigravity**, and send:
 
 ```text
@@ -109,8 +109,8 @@ cd antigravity-mobile-remote
 ## 🌐 Optional: Upgrade to a Permanent Custom Domain
 
 Out of the box, `./start_mobile_bridge.sh` launches a free `trycloudflare.com` quick tunnel (URL rotates after Mac reboots). If you want **one permanent iPhone Home Screen icon forever** (e.g. `https://agy.yourdomain.com`) with seamless Wi-Fi ↔ 5G handoff, follow the 4-step guide:
-- English: [docs/permanent-domain-guide.md](./docs/permanent-domain-guide.md)
-- 简体中文：[docs/永久固定域名配置指南.md](./docs/永久固定域名配置指南.md)
+- English (includes VPN / Clash TUN `Error 1033` permanent bypass guide): [docs/permanent-domain-guide.md](./docs/permanent-domain-guide.md)
+- 简体中文（含 Clash Verge / Mihomo TUN 防 `Error 1033` 放行教程）：[docs/永久固定域名配置指南.md](./docs/永久固定域名配置指南.md)
 
 ---
 
@@ -137,6 +137,7 @@ Feature requests and votes are welcome in [Issues](https://github.com/shixiaohou
 - [x] **`v1.1.0`**: Native left-edge swipe back, AI `.md` doc & code-block one-tap copy + Liquid Glass reader, zero-latency Face ID lock, Apple APNs lock-screen push notifications, and desktop Skills invocation
 - [x] **`v1.2.0` · Native iOS Gesture & Micro-Interaction Polish**: Two-stage swipe actions on conversation rows (pin/archive), pinch-to-zoom & drag-to-dismiss fullscreen image viewer, multi-detent half/full bottom sheets, rubber-band pull-to-refresh, Dynamic Island status capsule, and shimmer skeletons
 - [x] **`v1.3.0` · 120fps Fluidity, Speed & Full Desktop Parity**: Decoupled centered Chinese permission approval modal, title-only high-density 3-state Home list, 120fps rAF inertia swipe-back with preserved scroll position, SSE-safe GZip + 60-step fast cold open (20×–36× lighter), instant 0ms new chat launch, iPhone 100 MB video upload with `ffmpeg` thumbnails, scrollable `/` skills autocomplete, `PreInvocation` desktop-to-mobile unread sync, subagent alert filtering, 1:1 desktop archive sync, and zero-kill Network-First PWA updates
+- [x] **`v1.4.0` · Full Bilingual EN/ZH UI & 80× Faster Sync**: Auto-detecting English & Chinese UI across all 15 components with a zero-reconnect `EN` / `中` Home toggle and `Auto / 中文 / EN` setting, decoupled two-tier single-flight `quick_sync()` cutting backend refresh latency from `21.6–40s` down to `~270 ms` (+ 10s LS status cache), and bilingual VPN / Clash TUN `Error 1033` permanent bypass guides
 - [ ] **`v2.0.0` · Multi-Agent Remote Control**: Auto-detect locally installed CLIs to optionally control **Claude Code** (`--resume` streaming + native Hooks push/approval + Claude Skills) and **Codex CLI** (`codex exec resume` streaming) from the same iPhone PWA
 
 ---

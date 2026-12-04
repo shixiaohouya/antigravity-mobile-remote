@@ -12,6 +12,7 @@ import type {
   UploadedAttachment,
 } from "./types";
 import { api, ApiError, clearStoredToken, getStoredToken, type ConnectionState } from "./lib/api";
+import { useI18n } from "./lib/i18n";
 import { mirrorCache } from "./lib/cache";
 import {
   disableFaceIdLock,
@@ -35,6 +36,9 @@ import { FaceIdLockScreen } from "./components/FaceIdLockScreen";
 import { DynamicIslandToast } from "./components/DynamicIslandToast";
 
 export default function App() {
+  const { t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const initialPairSecret = useMemo(() => {
     const sp = new URLSearchParams(window.location.search);
     return sp.get("pair") || "";
@@ -275,11 +279,11 @@ export default function App() {
         showToast(res.message);
       }
     } catch (err: unknown) {
-      showToast(err instanceof ApiError ? err.message : "系统推送设置失败");
+      showToast(err instanceof ApiError ? err.message : t("push.setup_failed"));
     } finally {
       setPushBusy(false);
     }
-  }, [pushEnabled, showToast]);
+  }, [pushEnabled, showToast, t]);
 
   const handleTestPush = useCallback(async () => {
     setPushBusy(true);
@@ -287,15 +291,15 @@ export default function App() {
       const res = await api.sendTestPush();
       showToast(
         res.ok
-          ? "已发出测试推送，请留意 iPhone 顶部通知"
-          : `测试推送未送达：${res.error || "请确认已允许系统通知"}`
+          ? t("push.test_ok")
+          : t("push.test_fail", { reason: res.error || t("push.test_fail_default") })
       );
     } catch (err: unknown) {
-      showToast(err instanceof ApiError ? err.message : "发送测试推送失败");
+      showToast(err instanceof ApiError ? err.message : t("push.test_err"));
     } finally {
       setPushBusy(false);
     }
-  }, [showToast]);
+  }, [showToast, t]);
 
   const handleToggleFaceId = useCallback(async () => {
     setFaceIdBusy(true);
@@ -304,7 +308,7 @@ export default function App() {
         await disableFaceIdLock();
         setFaceIdEnabled(false);
         setAppLocked(false);
-        showToast("已关闭 Face ID 应用锁");
+        showToast(t("faceid.disabled_ok"));
       } else {
         const res = await registerFaceIdLock();
         if (res.ok) setFaceIdEnabled(true);
@@ -315,16 +319,16 @@ export default function App() {
         err instanceof ApiError
           ? err.message
           : err instanceof Error && err.name === "NotAllowedError"
-          ? "已取消 Face ID 绑定"
-          : "Face ID 设置失败，请确认使用 HTTPS 访问"
+          ? t("faceid.bind_canceled")
+          : t("faceid.setup_failed")
       );
     } finally {
       setFaceIdBusy(false);
     }
-  }, [faceIdEnabled, showToast]);
+  }, [faceIdEnabled, showToast, t]);
 
   const handleHardReload = useCallback(async () => {
-    showToast("正在拉取最新版本并刷新…");
+    showToast(t("app.reloading"));
     try {
       if ("caches" in window) {
         const keys = await caches.keys();
@@ -373,12 +377,12 @@ export default function App() {
     }
     // Use cache-busting location.replace so iOS standalone PWA never reuses WebKit's stale navigation entry
     window.location.replace(`/?_r=${Date.now()}`);
-  }, [showToast]);
+  }, [showToast, t]);
 
   const handleAuthExpired = useCallback(() => {
     clearStoredToken();
     setPaired(false);
-    showToast("设备凭证已失效，请重新配对");
+    showToast(tRef.current("app.auth_expired"));
   }, [showToast]);
 
   const refreshHomeData = useCallback(
@@ -388,7 +392,7 @@ export default function App() {
       try {
         const [convRes, groupRes, projRes, statusRes] = await Promise.all([
           api.listConversations({ limit: 100, refresh: forceServerSync }),
-          api.listProjectsGrouped({ per_project: 3, refresh: false }),
+          api.listProjectsGrouped({ per_project: 3, refresh: forceServerSync }),
           api.listProjects(),
           api.systemStatus(),
         ]);
@@ -546,7 +550,7 @@ export default function App() {
         onReconnected: () => {
           if (!cancelled) {
             setConnectionState("connected");
-            showToast("网络已恢复连接");
+            showToast(tRef.current("app.reconnected"));
             refreshHomeData(false);
           }
         },
@@ -671,7 +675,7 @@ export default function App() {
       initialPrompt: string,
       initialAttachments: UploadedAttachment[]
     ) => {
-      showToast("已在电脑桌面端创建任务");
+      showToast(t("app.created_task"));
 
       // 1. Seed initial user turn into IndexedDB immediately so the brand-new ChatView
       //    displays the prompt bubble & live running pill in <16ms (cursor stays -1 so server step 0 cleanly replaces it)
@@ -731,7 +735,7 @@ export default function App() {
         if (!matched) {
           next.unshift({
             project_id: pid,
-            project_name: createdConv.project_name || "其他会话",
+            project_name: createdConv.project_name || t("home.other_chats"),
             primary_folder: "",
             total_count: 1,
             running_count: createdConv.run_state === "RUN_STATE_RUNNING" ? 1 : 0,
@@ -749,7 +753,7 @@ export default function App() {
       // 3. Silently sync HomeView in background without blocking entry
       window.setTimeout(() => void refreshHomeData(false), 1200);
     },
-    [refreshHomeData, showToast]
+    [refreshHomeData, showToast, t]
   );
 
   const handleUpdateConversation = useCallback(
@@ -817,20 +821,20 @@ export default function App() {
         if (patch.archived) {
           setNotifications((prev) => prev.filter((n) => n.conversation_id !== cid));
           if (activeConversationId === cid) setActiveConversationId(null);
-          showToast("已归档隐藏该会话");
+          showToast(t("app.archived_conv"));
         } else if (patch.pinned !== undefined) {
-          showToast(patch.pinned ? "已置顶到首页最上方" : "已取消置顶");
+          showToast(patch.pinned ? t("app.pinned_conv") : t("app.unpinned_conv"));
         } else if (patch.starred !== undefined) {
-          showToast(patch.starred ? "已标为星标会话" : "已取消星标");
+          showToast(patch.starred ? t("app.starred_conv") : t("app.unstarred_conv"));
         } else if (patch.title !== undefined) {
-          showToast("已保存新标题（桌面端已同步）");
+          showToast(t("app.renamed_conv"));
         }
         refreshHomeData(false);
       } catch (err: unknown) {
-        showToast(err instanceof ApiError ? err.message : "更新会话状态失败");
+        showToast(err instanceof ApiError ? err.message : t("app.update_conv_failed"));
       }
     },
-    [activeConversationId, refreshHomeData, showToast]
+    [activeConversationId, refreshHomeData, showToast, t]
   );
 
   const handleDecideApproval = useCallback(
@@ -838,12 +842,12 @@ export default function App() {
       try {
         await api.decideApproval(id, decision);
         setApprovals((prev) => prev.filter((a) => a.id !== id));
-        showToast(decision === "allow" ? "已允许执行" : "已拒绝执行");
+        showToast(decision === "allow" ? t("app.approval_allowed") : t("app.approval_denied"));
       } catch (err: unknown) {
-        showToast(err instanceof ApiError ? err.message : "审批操作失败");
+        showToast(err instanceof ApiError ? err.message : t("app.approval_failed"));
       }
     },
-    [showToast]
+    [showToast, t]
   );
 
   if (!paired) {
@@ -852,7 +856,7 @@ export default function App() {
         initialQrSecret={initialPairSecret}
         onPaired={() => {
           setPaired(true);
-          showToast("设备配对成功");
+          showToast(t("app.paired_ok"));
         }}
       />
     );
@@ -913,9 +917,10 @@ export default function App() {
                 .catch(() => {});
             }
             await refreshHomeData(true);
-            showToast("已同步最新会话列表");
+            showToast(t("app.synced_list"));
           }}
           onHardReload={handleHardReload}
+          onToast={showToast}
           updateAvailable={updateAvailable}
           syncing={syncing}
           connectionState={connectionState}
@@ -991,7 +996,7 @@ export default function App() {
         onClearNotifications={async () => {
           await api.clearNotifications().catch(() => {});
           setNotifications([]);
-          showToast("已全部标为已读");
+          showToast(t("app.marked_all_read"));
         }}
       />
 

@@ -6,6 +6,7 @@ import { api, ApiError } from "../lib/api";
 import { copyTextReliable } from "../lib/clipboard";
 import { formatBytes } from "../lib/format";
 import { renderSafeMarkdown } from "../lib/markdown";
+import { useI18n } from "../lib/i18n";
 
 interface DocViewerSheetProps {
   open: boolean;
@@ -26,6 +27,7 @@ export function DocViewerSheet({
   onClose,
   onToast,
 }: DocViewerSheetProps) {
+  const { lang, t } = useI18n();
   const [doc, setDoc] = useState<DocumentContentPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -55,7 +57,7 @@ export function DocViewerSheet({
       })
       .catch((err: unknown) => {
         if (active) {
-          setError(err instanceof ApiError ? err.message : "读取文档内容失败");
+          setError(err instanceof ApiError ? err.message : t("doc.read_failed"));
         }
       })
       .finally(() => {
@@ -68,22 +70,22 @@ export function DocViewerSheet({
 
   const renderedHtml = useMemo(() => {
     if (!doc || rawMode || !doc.is_markdown) return "";
-    return renderSafeMarkdown(doc.content);
-  }, [doc, rawMode]);
+    return renderSafeMarkdown(doc.content, lang);
+  }, [doc, rawMode, lang]);
 
   async function handleCopyAll() {
     if (!doc?.content) return;
     const ok = await copyTextReliable(doc.content);
     if (ok) {
       setCopied(true);
-      onToast(`已复制 ${doc.name} 全文`);
+      onToast(t("chat.copy_doc_ok", { label: doc.name }));
       window.setTimeout(() => setCopied(false), 1800);
     } else {
-      onToast("复制失败，请长按正文手动复制");
+      onToast(t("doc.copy_fail"));
     }
   }
 
-  const displayName = doc?.name || title || path.split("/").pop() || "文档预览";
+  const displayName = doc?.name || title || path.split("/").pop() || t("doc.default_title");
 
   return (
     <AnimatePresence>
@@ -131,7 +133,7 @@ export function DocViewerSheet({
             <button
               type="button"
               onClick={() => setDetent((d) => (d === "full" ? "half" : "full"))}
-              aria-label={detent === "full" ? "切换至半屏视图" : "展开至全屏视图"}
+              aria-label={detent === "full" ? t("sheet.to_half_aria") : t("sheet.to_full_aria")}
               className="w-full flex justify-center pt-2.5 pb-1.5 cursor-pointer"
             >
               <span className="w-10 h-1 rounded-full bg-[#1D1D1F]/22" aria-hidden="true" />
@@ -146,7 +148,7 @@ export function DocViewerSheet({
                   {doc && (
                     <div className="text-[11px] text-[#636366] tabular-nums">
                       {formatBytes(doc.size_bytes)}
-                      {doc.truncated ? " · 已截断前 1.5MB" : ""}
+                      {doc.truncated ? t("doc.truncated") : ""}
                     </div>
                   )}
                 </div>
@@ -160,7 +162,7 @@ export function DocViewerSheet({
                   <button
                     type="button"
                     onClick={() => setRawMode((v) => !v)}
-                    aria-label={rawMode ? "切换排版视图" : "查看 Markdown 源码"}
+                    aria-label={rawMode ? t("doc.switch_formatted_aria") : t("doc.switch_raw_aria")}
                     className={`inline-flex items-center gap-1 h-9 px-2.5 rounded-full text-[12px] font-medium cursor-pointer touch-manipulation ${
                       rawMode
                         ? "bg-[#1D1D1F] text-white"
@@ -168,7 +170,7 @@ export function DocViewerSheet({
                     }`}
                   >
                     <Code2 className="w-3.5 h-3.5" />
-                    {rawMode ? "排版" : "源码"}
+                    {rawMode ? t("doc.formatted") : t("doc.raw")}
                   </button>
                 )}
                 <button
@@ -178,12 +180,12 @@ export function DocViewerSheet({
                   className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-full bg-[#0071E3] disabled:opacity-45 text-white text-[12.5px] font-semibold shadow-[0_4px_12px_rgba(0,113,227,0.28)] active:scale-[0.96] cursor-pointer touch-manipulation"
                 >
                   {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                  {copied ? "已复制" : "复制全文"}
+                  {copied ? t("chat.copied") : t("doc.copy_all")}
                 </button>
                 <button
                   type="button"
                   onClick={onClose}
-                  aria-label="关闭文档预览"
+                  aria-label={t("doc.close_aria")}
                   className="w-10 h-10 -mr-1.5 rounded-full flex items-center justify-center text-[#515154] hover:bg-white/80 cursor-pointer touch-manipulation"
                 >
                   <X className="w-4 h-4" />
@@ -195,7 +197,7 @@ export function DocViewerSheet({
           <div className="flex-1 overflow-y-auto px-4 py-3.5 select-text">
             {loading && (
               <div className="py-12 text-center text-[13.5px] text-[#636366]">
-                正在从 Mac 读取文档…
+                {t("doc.loading")}
               </div>
             )}
             {error && (

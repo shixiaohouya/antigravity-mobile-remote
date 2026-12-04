@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { AnimatePresence, motion, useDragControls } from "framer-motion";
 import { ChevronDown, RefreshCw, Search, Sparkles, X } from "lucide-react";
 import type { SkillItem } from "../types";
+import { localizeSkillScopeBadge, useI18n, type MessageKey } from "../lib/i18n";
 
 interface SkillPickerSheetProps {
   open: boolean;
@@ -12,11 +13,11 @@ interface SkillPickerSheetProps {
   onSelect: (skill: SkillItem) => void;
 }
 
-const SCOPE_ORDER: Array<{ key: SkillItem["scope"]; title: string }> = [
-  { key: "workspace", title: "当前项目专属" },
-  { key: "user", title: "电脑个人技能" },
-  { key: "plugin", title: "已启用插件技能" },
-  { key: "builtin", title: "Antigravity 系统内置" },
+const SCOPE_ORDER: Array<{ key: SkillItem["scope"]; titleKey: MessageKey }> = [
+  { key: "workspace", titleKey: "skills.scope_workspace" },
+  { key: "user", titleKey: "skills.scope_user" },
+  { key: "plugin", titleKey: "skills.scope_plugin" },
+  { key: "builtin", titleKey: "skills.scope_builtin" },
 ];
 
 export function SkillPickerSheet({
@@ -27,6 +28,7 @@ export function SkillPickerSheet({
   onRefresh,
   onSelect,
 }: SkillPickerSheetProps) {
+  const { lang, t } = useI18n();
   const [query, setQuery] = useState("");
   const [showBuiltin, setShowBuiltin] = useState(false);
   const [detent, setDetent] = useState<"half" | "full">("half");
@@ -43,9 +45,10 @@ export function SkillPickerSheet({
       (s) =>
         s.name.toLowerCase().includes(q) ||
         s.description.toLowerCase().includes(q) ||
-        s.scope_label.toLowerCase().includes(q)
+        s.scope_label.toLowerCase().includes(q) ||
+        localizeSkillScopeBadge(s.scope, s.scope_label, lang).toLowerCase().includes(q)
     );
-  }, [skills, query]);
+  }, [skills, query, lang]);
 
   const grouped = useMemo(() => {
     const map: Record<string, SkillItem[]> = {
@@ -57,10 +60,12 @@ export function SkillPickerSheet({
     for (const s of filtered) {
       (map[s.scope] || map.user).push(s);
     }
-    return SCOPE_ORDER.map((g) => ({ ...g, items: map[g.key] || [] })).filter(
-      (g) => g.items.length > 0
-    );
-  }, [filtered]);
+    return SCOPE_ORDER.map((g) => ({
+      key: g.key,
+      title: t(g.titleKey),
+      items: map[g.key] || [],
+    })).filter((g) => g.items.length > 0);
+  }, [filtered, t]);
 
   return (
     <AnimatePresence>
@@ -108,7 +113,7 @@ export function SkillPickerSheet({
             <button
               type="button"
               onClick={() => setDetent((d) => (d === "full" ? "half" : "full"))}
-              aria-label={detent === "full" ? "切换至半屏视图" : "展开至全屏视图"}
+              aria-label={detent === "full" ? t("sheet.to_half_aria") : t("sheet.to_full_aria")}
               className="w-full flex justify-center pt-2.5 pb-1.5 cursor-pointer"
             >
               <span className="w-10 h-1 rounded-full bg-[#1D1D1F]/22" aria-hidden="true" />
@@ -117,7 +122,7 @@ export function SkillPickerSheet({
               <div className="flex items-center gap-2">
                 <Sparkles className="w-4 h-4 text-[#0071E3]" />
                 <h2 className="text-[16px] font-semibold text-[#1D1D1F]">
-                  调用电脑 Skill（{skills.length}）
+                  {t("skills.title", { count: skills.length })}
                 </h2>
               </div>
               <div
@@ -128,7 +133,7 @@ export function SkillPickerSheet({
                   <button
                     type="button"
                     onClick={onRefresh}
-                    aria-label="刷新技能列表"
+                    aria-label={t("skills.refresh_aria")}
                     className="w-10 h-10 rounded-full flex items-center justify-center text-[#515154] hover:bg-white/80 cursor-pointer touch-manipulation"
                   >
                     <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin text-[#0071E3]" : ""}`} />
@@ -137,7 +142,7 @@ export function SkillPickerSheet({
                 <button
                   type="button"
                   onClick={onClose}
-                  aria-label="关闭技能列表"
+                  aria-label={t("skills.close_aria")}
                   className="w-10 h-10 -mr-1.5 rounded-full flex items-center justify-center text-[#515154] hover:bg-white/80 cursor-pointer touch-manipulation"
                 >
                   <X className="w-4 h-4" />
@@ -153,19 +158,23 @@ export function SkillPickerSheet({
                 type="search"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索技能名或用途，如 laohu、游戏、视频…"
+                placeholder={t("skills.search_placeholder")}
                 className="w-full h-11 pl-9.5 pr-3.5 rounded-full bg-white/90 border border-[#0F172A]/10 text-[16px] text-[#1D1D1F] placeholder:text-[#636366] focus:outline-none focus:border-[#0071E3] focus:ring-2 focus:ring-[#0071E3]/15"
               />
             </div>
             <p className="mt-1.5 px-1 text-[11.5px] text-[#636366]">
-              点击技能即可插入 <code className="px-1 py-0.5 rounded bg-[#E8F1FD] text-[#0052A5]">/skill-name</code> 指令；也可直接在输入框打 <code className="px-1 py-0.5 rounded bg-[#E8F1FD] text-[#0052A5]">/</code> 快速联想。
+              {t("skills.tip_prefix")}
+              <code className="px-1 py-0.5 rounded bg-[#E8F1FD] text-[#0052A5]">/skill-name</code>
+              {t("skills.tip_mid")}
+              <code className="px-1 py-0.5 rounded bg-[#E8F1FD] text-[#0052A5]">/</code>
+              {t("skills.tip_suffix")}
             </p>
           </div>
 
           <div className="flex-1 overflow-y-auto px-4 pb-4 space-y-3.5">
             {grouped.length === 0 ? (
               <div className="py-10 text-center text-[13.5px] text-[#636366]">
-                {loading ? "正在扫描电脑技能目录…" : "没有匹配的技能"}
+                {loading ? t("skills.scanning") : t("skills.empty")}
               </div>
             ) : (
               grouped.map((group) => {
@@ -175,7 +184,9 @@ export function SkillPickerSheet({
                   <section key={group.key} className="space-y-1.5">
                     <div className="flex items-center justify-between px-1">
                       <span className="text-[12px] font-semibold text-[#515154]">
-                        {group.title}（{group.items.length}）
+                        {lang === "zh"
+                          ? `${group.title}（${group.items.length}）`
+                          : `${group.title} (${group.items.length})`}
                       </span>
                       {group.key === "builtin" && !query.trim() && (
                         <button
@@ -183,7 +194,7 @@ export function SkillPickerSheet({
                           onClick={() => setShowBuiltin((v) => !v)}
                           className="inline-flex items-center gap-1 text-[12px] font-medium text-[#0071E3] py-1 px-2 rounded-full cursor-pointer touch-manipulation"
                         >
-                          {showBuiltin ? "收起" : "展开查看"}
+                          {showBuiltin ? t("skills.collapse") : t("skills.expand")}
                           <ChevronDown
                             className={`w-3.5 h-3.5 transition-transform ${
                               showBuiltin ? "rotate-180" : ""
@@ -211,7 +222,7 @@ export function SkillPickerSheet({
                                 {s.slash_command}
                               </span>
                               <span className="shrink-0 text-[10.5px] font-medium px-2 py-0.5 rounded-full bg-[#F2F5FA] text-[#515154]">
-                                {s.scope_label}
+                                {localizeSkillScopeBadge(s.scope, s.scope_label, lang)}
                               </span>
                             </div>
                             {s.description && (

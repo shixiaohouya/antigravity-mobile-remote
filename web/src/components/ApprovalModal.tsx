@@ -2,19 +2,28 @@ import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Check, ShieldAlert, X } from "lucide-react";
 import type { PendingApprovalItem } from "../types";
+import { localizeRiskReason, translate, useI18n, type Lang } from "../lib/i18n";
 
 interface ApprovalModalProps {
   approvals: PendingApprovalItem[];
   onDecide: (approvalId: string, decision: "allow" | "deny") => Promise<void>;
 }
 
-function mapToolNameZh(toolName: string): string {
+function mapToolPermissionLabel(toolName: string, lang: Lang): string {
   const key = (toolName || "").trim().toLowerCase();
-  if (key === "run_command" || key === "bash" || key === "shell") return "终端命令执行权限";
-  if (key === "write_file" || key === "edit_file") return "本地文件写入权限";
-  if (key === "delete_file") return "本地文件删除权限";
-  if (key.startsWith("browser")) return "浏览器自动化操作权限";
-  return "敏感操作执行权限";
+  if (key === "run_command" || key === "bash" || key === "shell") {
+    return translate("approval.type_shell", undefined, lang);
+  }
+  if (key === "write_file" || key === "edit_file") {
+    return translate("approval.type_write", undefined, lang);
+  }
+  if (key === "delete_file") {
+    return translate("approval.type_delete", undefined, lang);
+  }
+  if (key.startsWith("browser")) {
+    return translate("approval.type_browser", undefined, lang);
+  }
+  return translate("approval.type_sensitive", undefined, lang);
 }
 
 /**
@@ -24,6 +33,7 @@ function mapToolNameZh(toolName: string): string {
  * automatically as soon as the user taps Allow or Deny.
  */
 export function ApprovalModal({ approvals, onDecide }: ApprovalModalProps) {
+  const { lang, t } = useI18n();
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const [decidingId, setDecidingId] = useState("");
 
@@ -32,8 +42,8 @@ export function ApprovalModal({ approvals, onDecide }: ApprovalModalProps) {
   useEffect(() => {
     if (!current) return;
     setNowSec(Math.floor(Date.now() / 1000));
-    const t = window.setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
-    return () => window.clearInterval(t);
+    const tmr = window.setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
+    return () => window.clearInterval(tmr);
   }, [current?.id]);
 
   async function handleChoice(decision: "allow" | "deny") {
@@ -47,9 +57,10 @@ export function ApprovalModal({ approvals, onDecide }: ApprovalModalProps) {
   }
 
   const remain = current ? Math.max(0, current.expires_at - nowSec) : 0;
-  const projectLabel = current?.project_name?.trim() || "Antigravity 桌面端";
-  const permissionDetail = current?.risk_reason?.trim() || mapToolNameZh(current?.tool_name || "");
-  const permissionType = mapToolNameZh(current?.tool_name || "");
+  const projectLabel = current?.project_name?.trim() || t("approval.default_project");
+  const permissionType = mapToolPermissionLabel(current?.tool_name || "", lang);
+  const permissionDetail =
+    localizeRiskReason(current?.risk_reason, lang) || permissionType;
   const busy = Boolean(current && decidingId === current.id);
 
   return (
@@ -79,7 +90,7 @@ export function ApprovalModal({ approvals, onDecide }: ApprovalModalProps) {
           <div
             role="alertdialog"
             aria-modal="true"
-            aria-label="权限审批请求"
+            aria-label={t("approval.title")}
             onPointerDown={(e) => e.preventDefault()}
             className="pointer-events-auto w-full max-w-[348px] rounded-[28px] lg-sheet border border-[#E0312B]/24 p-4.5 shadow-[0_24px_64px_rgba(15,23,42,0.28)] space-y-3"
           >
@@ -87,7 +98,7 @@ export function ApprovalModal({ approvals, onDecide }: ApprovalModalProps) {
             <div className="flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-[#C42520]">
                 <ShieldAlert className="w-4 h-4 shrink-0" />
-                权限审批请求
+                {t("approval.title")}
               </span>
               <div className="flex items-center gap-1.5 shrink-0">
                 {approvals.length > 1 && (
@@ -96,22 +107,25 @@ export function ApprovalModal({ approvals, onDecide }: ApprovalModalProps) {
                   </span>
                 )}
                 <span className="text-[12px] font-semibold tabular-nums px-2.5 py-0.5 rounded-full bg-[#FDECEB] text-[#C42520]">
-                  {remain}秒
+                  {t("approval.seconds", { sec: remain })}
                 </span>
               </div>
             </div>
 
-            {/* Clear Chinese Project + Permission Summary */}
+            {/* Clear Bilingual Project + Permission Summary */}
             <div className="rounded-[20px] bg-white/88 border border-[#0F172A]/8 px-3.5 py-3 space-y-1.5">
               <div className="text-[15px] font-semibold text-[#1D1D1F] leading-snug">
-                「{projectLabel}」正在请求{permissionType}
+                {t("approval.request_headline", {
+                  project: projectLabel,
+                  type: permissionType,
+                })}
               </div>
               <div className="text-[13px] font-medium text-[#C42520] leading-snug">
-                请求内容：{permissionDetail}
+                {t("approval.detail_prefix")}{permissionDetail}
               </div>
               {current.conversation_title && current.conversation_title !== projectLabel && (
                 <div className="text-[11.5px] text-[#636366] truncate">
-                  所属会话：{current.conversation_title}
+                  {t("approval.conv_prefix")}{current.conversation_title}
                 </div>
               )}
             </div>
@@ -133,7 +147,7 @@ export function ApprovalModal({ approvals, onDecide }: ApprovalModalProps) {
                 className="h-11 rounded-full bg-[#FDECEB] text-[#C42520] text-[14px] font-semibold inline-flex items-center justify-center gap-1 active:scale-[0.97] disabled:opacity-50 cursor-pointer touch-manipulation"
               >
                 <X className="w-4 h-4" />
-                拒绝
+                {t("approval.deny")}
               </button>
               <button
                 type="button"
@@ -143,7 +157,7 @@ export function ApprovalModal({ approvals, onDecide }: ApprovalModalProps) {
                 className="h-11 rounded-full bg-[#0071E3] text-white text-[14px] font-semibold shadow-[0_6px_16px_rgba(0,113,227,0.30)] inline-flex items-center justify-center gap-1 active:scale-[0.97] disabled:opacity-50 cursor-pointer touch-manipulation"
               >
                 <Check className="w-4 h-4" />
-                {busy ? "处理中…" : "允许执行"}
+                {busy ? t("approval.busy") : t("approval.allow")}
               </button>
             </div>
           </div>

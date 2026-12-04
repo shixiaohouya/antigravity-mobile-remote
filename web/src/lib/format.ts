@@ -1,3 +1,5 @@
+import { getActiveLang, translate, type Lang } from "./i18n";
+
 export function formatCompactTokens(n: number | undefined | null): string {
   const val = Number(n || 0);
   if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(val >= 10_000_000 ? 1 : 2)}M`;
@@ -15,16 +17,19 @@ export function formatLimitK(limit: number | undefined | null): string {
   return `${Math.round(val / 1_000)}K`;
 }
 
-export function formatRelativeTime(iso: string | undefined | null): string {
+export function formatRelativeTime(
+  iso: string | undefined | null,
+  lang: Lang = getActiveLang()
+): string {
   if (!iso) return "";
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return "";
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 45) return "刚刚";
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  if (diffSec < 45) return translate("time.just_now", undefined, lang);
+  if (diffSec < 3600) return translate("time.mins_ago", { n: Math.floor(diffSec / 60) }, lang);
+  if (diffSec < 86400) return translate("time.hours_ago", { n: Math.floor(diffSec / 3600) }, lang);
   const days = Math.floor(diffSec / 86400);
-  if (days < 7) return `${days} 天前`;
+  if (days < 7) return translate("time.days_ago", { n: days }, lang);
   const d = new Date(ts);
   return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, "0")}`;
 }

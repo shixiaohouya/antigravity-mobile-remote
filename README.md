@@ -9,7 +9,7 @@
   <p><i>苹果 iOS 27 液态玻璃 PWA · 锁屏系统推送 · 秒弹 Face ID 锁 · 电脑 Skill 随手调用 · .md 文档一键复制</i></p>
 
   <p>
-    <a href="https://github.com/shixiaohouya/antigravity-mobile-remote/releases/tag/v1.3.0"><img src="https://img.shields.io/badge/版本-v1.3.0-0071E3?style=flat-square" alt="版本 v1.3.0" /></a>
+    <a href="https://github.com/shixiaohouya/antigravity-mobile-remote/releases/tag/v1.4.0"><img src="https://img.shields.io/badge/版本-v1.4.0-0071E3?style=flat-square" alt="版本 v1.4.0" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/协议-MIT-1F9D45?style=flat-square" alt="MIT License" /></a>
     <img src="https://img.shields.io/badge/平台-macOS%20%2B%20iOS-1D1D1F?style=flat-square&logo=apple&logoColor=white" alt="macOS + iOS" />
     <img src="https://img.shields.io/badge/5G%20穿透-Cloudflare%20HTTP%2F2-F38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare HTTP/2" />
@@ -33,7 +33,7 @@
 | **原生相册（图片+视频）+ 文件 + 电脑 Skill** | 独立 **相册**（`accept="image/*,video/*"` 直呼系统图库选照片与 **100MB 视频** + `sips` HEIC 与 `ffmpeg` 视频首帧缩略图）+ **文件**（自动归档 `.mobile-inbox/`）+ **技能**（自动发现电脑工作区/全局/插件/内置全部 Skill，支持打 `/` 上下滑动联想与分类抽屉一键调用）。 |
 | **AI `.md` 文档 & 代码块一键复制** | 回复中的本地 `.md`/文本链接（含 Artifact）自动渲染为可点击文档胶囊，右侧直出 **「复制」** 一键复制全文，点文件名弹出液态玻璃阅读器（排版/源码切换）；正文每个代码块与文件改动抽屉同样支持一键复制。 |
 | **锁屏系统通知 + 秒弹 Face ID 锁** | 接入 iOS 16.4+ 原生 **Web Push（直走苹果 APNs，零三方中转）**，自动过滤子智能体幽灵通知；支持电脑端续聊自动消未读；内置 WebAuthn **Face ID 生物锁**（本机安全隔区 0ms 瞬时唤起 + 15 秒切出宽限 + Mac 6 位 PIN 兜底）。 |
-| **高密度三态项目列表 + 极速加载** | 与桌面端 1:1 同步归档的纯标题高密度列表（**蓝色转圈运行中 / 翠绿圆点运行完未读 / 任务完成自动排第一**）；防 SSE 缓冲 GZip + 首屏 60 步极速加载（按需加载更早记录）+ 新建对话秒进秒显 + IndexedDB `<0.3s` 切回秒开。 |
+| **高密度三态项目列表 + 中英双语切换** | 与桌面端 1:1 同步归档的纯标题高密度列表（**蓝色转圈运行中 / 翠绿圆点运行完未读 / 任务完成自动排第一**）；**内置完整中英双语界面**（首次访问自动匹配手机系统语言，首页顶栏提供 `EN` / `中` 胶囊一键无刷切换，展开状态卡支持 `自动 / 中文 / EN`）；防 SSE 缓冲 GZip + 首屏 60 步极速加载 + 新建秒进 + IndexedDB `<0.3s` 切回秒开。 |
 | **Wi-Fi ↔ 5G 自愈与官方插件闭环** | 开箱即用免费 Cloudflare HTTP/2 5G 穿透（可选永久域名）+ 免划掉 Network-First 一键热更新；标准 Antigravity Plugin（0 字节 `always_on` 规则）：Sidecar 自动启停、`PreInvocation` 活跃同步、`Stop` 完成推送、`PreToolUse` 独立居中中文审批窗。 |
 
 <p align="center">
@@ -82,7 +82,7 @@ flowchart LR
 
 ### 方式一（最省心推荐）：下载预编译 Release 包 + 发一段话给 Antigravity 自动装
 
-1. 前往 [**Releases 最新版**](https://github.com/shixiaohouya/antigravity-mobile-remote/releases/latest) 下载 **`Antigravity-Mobile-Remote-v1.3.0.zip`**（已内置编译好的 `web/dist/`，**免装 Node.js / pnpm**）。
+1. 前往 [**Releases 最新版**](https://github.com/shixiaohouya/antigravity-mobile-remote/releases/latest) 下载 **`Antigravity-Mobile-Remote-v1.4.0.zip`**（已内置编译好的 `web/dist/`，**免装 Node.js / pnpm**）。
 2. 解压到你 Mac 上一个不会乱删的常驻目录（如 `~/Applications/Antigravity-Mobile-Remote`），**用 Antigravity 打开该文件夹**，直接把下面这段话发给它：
 
 ```text
@@ -109,7 +109,7 @@ cd antigravity-mobile-remote
 ## 🌐 进阶：升级永久固定域名（可选）
 
 开箱默认走 Cloudflare 免费临时通道（`https://xxxx.trycloudflare.com`，零成本即可体验，重启 Mac 后网址会刷新）。如果你希望 iPhone 主屏幕永远固定一个专属网址（例如 `https://agy.yourdomain.com`，在家 Wi-Fi 与外出 5G 无感无缝切换），按 4 步文档升级即可：
-- 完整教程：[docs/永久固定域名配置指南.md](./docs/永久固定域名配置指南.md)（可直接让你的 Antigravity 按文档带你一步步配好）
+- 完整教程（含 Clash Verge / Mihomo TUN 模式防 `Error 1033` 永久放行配置）：[docs/永久固定域名配置指南.md](./docs/永久固定域名配置指南.md)（可直接让你的 Antigravity 按文档带你一步步配好）
 
 ---
 
@@ -136,6 +136,7 @@ antigravity-mobile-remote/
 - [x] **`v1.1.0`**：左边缘右滑返回、AI `.md` 文档与代码块一键复制 + 在线阅读器、零延迟 Face ID 应用锁、苹果 APNs 锁屏系统推送、手机端 `/` 呼出电脑全部 Skill
 - [x] **`v1.2.0` · iOS 原生手感与微交互精雕**：会话列表两段左滑置顶/归档、附件大图双指缩放与单指下滑关闭、底部抽屉半屏/全屏双档停靠、下拉阻尼刷新、灵动岛风格动态状态胶囊与冷载扫光骨架屏
 - [x] **`v1.3.0` · 极致流畅与全链路同步升级**：独立居中中文权限审批窗（与铃铛解耦）、首页三态高密度纯标题列表、120fps rAF 惯性右滑（零松手卡顿且保持原滚动位置）、防 SSE 缓冲 GZip + 首屏 60 步 20× 极速加载、新建对话秒进、iPhone 相册 100MB 视频上传 + 首帧缩略图、`/` 技能可滑动选择、`PreInvocation` 电脑续聊消未读、子智能体防误报、归档与桌面端 1:1 同步及免划掉一键热更新
+- [x] **`v1.4.0` · 全站中英双语版 + 80× 极速刷新**：全站 15 个组件原生中英双语（自动识别手机系统语言 + 首页顶栏 `EN` / `中` 胶囊 0 延迟无重连切换 + 状态卡“自动 / 中文 / EN”三档）、快扫/深扫分层解耦与单飞去重（后端同步从 `21.6～40s` 压至 `0.27s`）+ 10 秒 LS 状态缓存、补齐中英版 VPN / Clash TUN 模式防 `Error 1033` 永久放行教程
 - [ ] **`v2.0.0` · 多引擎统一遥控（Multi-Agent）**：自动探测本机已安装工具，按需扩展支持 **Claude Code**（`--resume` 流式续聊 + 原生 Hooks 推送审批 + Claude Skills）与 **Codex CLI**（`codex exec resume` 流式输出），实现一台 iPhone 统管 Mac 多套 AI 编程助手
 
 ---

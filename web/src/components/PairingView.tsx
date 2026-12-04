@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Lock, Smartphone, ArrowRight } from "lucide-react";
 import { api, ApiError, detectConnectionKind } from "../lib/api";
+import { useI18n } from "../lib/i18n";
 
 interface PairingViewProps {
   initialQrSecret?: string;
@@ -8,11 +9,21 @@ interface PairingViewProps {
 }
 
 export function PairingView({ initialQrSecret, onPaired }: PairingViewProps) {
+  const { lang, toggleLang, t } = useI18n();
   const [pin, setPin] = useState("");
-  const [deviceName, setDeviceName] = useState("我的 iPhone");
+  const [deviceName, setDeviceName] = useState(() => t("pair.default_device"));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const conn = detectConnectionKind();
+  const conn = detectConnectionKind(lang);
+
+  useEffect(() => {
+    setDeviceName((prev) => {
+      if (prev === "我的 iPhone" || prev === "My iPhone") {
+        return t("pair.default_device");
+      }
+      return prev;
+    });
+  }, [lang, t]);
 
   useEffect(() => {
     if (!initialQrSecret) return;
@@ -29,7 +40,7 @@ export function PairingView({ initialQrSecret, onPaired }: PairingViewProps) {
       })
       .catch((err: unknown) => {
         if (!cancelled) {
-          setError(err instanceof ApiError ? err.message : "二维码已失效，请输入 6 位 PIN 码");
+          setError(err instanceof ApiError ? err.message : t("pair.qr_expired"));
           setBusy(false);
         }
       });
@@ -42,7 +53,7 @@ export function PairingView({ initialQrSecret, onPaired }: PairingViewProps) {
     e.preventDefault();
     const cleanPin = pin.replace(/\D/g, "").slice(0, 6);
     if (cleanPin.length !== 6) {
-      setError("请输入 Mac 终端显示的 6 位数字配对码");
+      setError(t("pair.pin_invalid"));
       return;
     }
     setBusy(true);
@@ -51,28 +62,39 @@ export function PairingView({ initialQrSecret, onPaired }: PairingViewProps) {
       await api.pair({ pin: cleanPin, device_name: deviceName.trim() || "iPhone" });
       onPaired();
     } catch (err: unknown) {
-      setError(err instanceof ApiError ? err.message : "配对失败，请检查配对码是否过期");
+      setError(err instanceof ApiError ? err.message : t("pair.failed"));
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <main className="min-h-full flex flex-col justify-center px-5 py-8 safe-top safe-bottom lg-canvas">
+    <main className="min-h-full flex flex-col justify-center px-5 py-8 safe-top safe-bottom lg-canvas relative">
+      <button
+        type="button"
+        onClick={() => toggleLang()}
+        aria-label={t("lang.switch_aria")}
+        className="fixed top-3 right-4 z-20 safe-top w-11 h-11 rounded-full lg-pill flex items-center justify-center text-[12.5px] font-semibold text-[#1D1D1F] active:scale-[0.94] transition-transform cursor-pointer touch-manipulation"
+      >
+        {lang === "zh" ? "EN" : "中"}
+      </button>
+
       <div className="w-full max-w-sm mx-auto lg-dock rounded-[28px] p-6">
-        <div className="flex items-center justify-between mb-6">
-          <div className="flex items-center gap-3">
-            <div className="w-11 h-11 rounded-2xl bg-[#E8F2FD] text-[#0071E3] flex items-center justify-center shadow-[inset_0_1px_0_rgba(255,255,255,0.9)]">
+        <div className="flex items-center justify-between gap-2 mb-6">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-11 h-11 rounded-2xl bg-[#E8F2FD] text-[#0071E3] flex items-center justify-center shadow-[inset_0_1px_0_rgba(255,255,255,0.9)] shrink-0">
               <Lock className="w-5 h-5" />
             </div>
-            <div>
-              <h1 className="text-[18px] font-semibold tracking-tight text-[#1D1D1F] leading-tight">
-                Antigravity 手机遥控
+            <div className="min-w-0">
+              <h1 className="text-[18px] font-semibold tracking-tight text-[#1D1D1F] leading-tight truncate">
+                {t("app.brand_pair")}
               </h1>
-              <p className="text-[12.5px] text-[#515154] mt-0.5">私人设备加密绑定</p>
+              <p className="text-[12.5px] text-[#515154] mt-0.5 truncate">
+                {t("app.brand_pair_sub")}
+              </p>
             </div>
           </div>
-          <span className="inline-flex items-center gap-1.5 text-[12px] font-medium px-3 py-1 rounded-full bg-[#E6F7EC] text-[#177A35]">
+          <span className="inline-flex items-center gap-1.5 text-[12px] font-medium px-3 py-1 rounded-full bg-[#E6F7EC] text-[#177A35] shrink-0">
             <span className="w-1.5 h-1.5 rounded-full bg-[#1F9D45]" />
             {conn.label}
           </span>
@@ -84,7 +106,7 @@ export function PairingView({ initialQrSecret, onPaired }: PairingViewProps) {
               htmlFor="pair-pin"
               className="block text-[13px] font-medium text-[#515154] mb-1.5"
             >
-              6 位配对 PIN 码（查看 Mac 终端输出）
+              {t("pair.pin_label")}
             </label>
             <input
               id="pair-pin"
@@ -92,7 +114,7 @@ export function PairingView({ initialQrSecret, onPaired }: PairingViewProps) {
               inputMode="numeric"
               maxLength={6}
               autoComplete="one-time-code"
-              placeholder="例如 931906"
+              placeholder={t("pair.pin_placeholder")}
               value={pin}
               onChange={(e) => setPin(e.target.value.replace(/\D/g, "").slice(0, 6))}
               className="w-full h-12 px-4 rounded-2xl bg-white/85 border border-[#0F172A]/10 text-[20px] tracking-[0.28em] text-center font-semibold tabular-nums text-[#1D1D1F] placeholder:text-[#636366] placeholder:opacity-100 focus:outline-none focus:border-[#0071E3] focus:ring-2 focus:ring-[#0071E3]/15 transition-all"
@@ -104,7 +126,7 @@ export function PairingView({ initialQrSecret, onPaired }: PairingViewProps) {
               htmlFor="device-name"
               className="block text-[13px] font-medium text-[#515154] mb-1.5"
             >
-              设备备注名
+              {t("pair.device_label")}
             </label>
             <div className="relative">
               <Smartphone className="w-4 h-4 text-[#636366] absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -130,13 +152,13 @@ export function PairingView({ initialQrSecret, onPaired }: PairingViewProps) {
             disabled={busy || pin.length !== 6}
             className="w-full h-12 rounded-full bg-[#0071E3] hover:bg-[#0058B3] active:scale-[0.98] disabled:opacity-45 text-white font-semibold text-[15px] shadow-[0_6px_18px_rgba(0,113,227,0.28)] flex items-center justify-center gap-2 transition-[transform,opacity,background-color] duration-200 cursor-pointer touch-manipulation"
           >
-            {busy ? "正在安全绑定…" : "绑定并进入控制台"}
+            {busy ? t("pair.submitting") : t("pair.submit")}
             {!busy && <ArrowRight className="w-4 h-4" />}
           </button>
         </form>
 
         <p className="mt-5 text-[12px] text-[#636366] leading-relaxed text-center">
-          仅直连您本人的 Mac 桌面端 Antigravity，绑定后可点击 Safari 底部「分享 → 添加到主屏幕」获得原生体验。
+          {t("pair.footer")}
         </p>
       </div>
     </main>

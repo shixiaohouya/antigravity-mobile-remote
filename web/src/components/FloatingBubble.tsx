@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { Bell, Trash2, X } from "lucide-react";
 import type { AgentNotification } from "../types";
+import { translate, useI18n, type Lang } from "../lib/i18n";
 
 interface NotificationBellButtonProps {
   notifications: AgentNotification[];
@@ -17,6 +18,7 @@ export function NotificationBellButton({
   open,
   onToggle,
 }: NotificationBellButtonProps) {
+  const { t } = useI18n();
   const unreadCount = notifications.filter((n) => !n.read).length;
 
   if (!open && unreadCount === 0) {
@@ -27,7 +29,7 @@ export function NotificationBellButton({
     <button
       type="button"
       onClick={onToggle}
-      aria-label="展开桌面未读通知"
+      aria-label={t("notif.bell_aria")}
       aria-expanded={open}
       className={`relative shrink-0 h-11 w-11 rounded-full flex items-center justify-center active:scale-[0.94] transition-transform cursor-pointer touch-manipulation select-none ${
         open
@@ -53,12 +55,12 @@ interface FloatingBubbleProps {
   onClearNotifications: () => Promise<void>;
 }
 
-function formatAgo(unixSec: number): string {
+function formatAgo(unixSec: number, lang: Lang): string {
   const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSec);
-  if (diff < 45) return "刚刚";
-  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
-  return `${Math.floor(diff / 86400)} 天前`;
+  if (diff < 45) return translate("time.just_now", undefined, lang);
+  if (diff < 3600) return translate("time.mins_ago", { n: Math.floor(diff / 60) }, lang);
+  if (diff < 86400) return translate("time.hours_ago", { n: Math.floor(diff / 3600) }, lang);
+  return translate("time.days_ago", { n: Math.floor(diff / 86400) }, lang);
 }
 
 export function FloatingBubble({
@@ -68,6 +70,7 @@ export function FloatingBubble({
   onOpenConversation,
   onClearNotifications,
 }: FloatingBubbleProps) {
+  const { lang, t } = useI18n();
   const unreadNotifications = notifications.filter((n) => !n.read);
 
   return (
@@ -99,7 +102,7 @@ export function FloatingBubble({
           <div className="rounded-[24px] lg-sheet p-3 space-y-2">
             <div className="flex items-center justify-between gap-2 px-1">
               <span className="text-[13.5px] font-semibold text-[#1D1D1F]">
-                未读通知（{unreadNotifications.length}）
+                {t("notif.title", { count: unreadNotifications.length })}
               </span>
               <div className="flex items-center gap-1.5">
                 {unreadNotifications.length > 0 && (
@@ -112,13 +115,13 @@ export function FloatingBubble({
                     className="inline-flex items-center gap-1 h-8 px-2.5 rounded-full bg-white/80 border border-[#0F172A]/8 text-[12px] font-medium text-[#515154] active:scale-[0.96] cursor-pointer touch-manipulation"
                   >
                     <Trash2 className="w-3 h-3" />
-                    全部已读
+                    {t("notif.clear_all")}
                   </button>
                 )}
                 <button
                   type="button"
                   onClick={onClose}
-                  aria-label="关闭通知面板"
+                  aria-label={t("notif.close_aria")}
                   className="w-8 h-8 rounded-full bg-white/80 border border-[#0F172A]/8 text-[#515154] flex items-center justify-center active:scale-[0.94] cursor-pointer touch-manipulation"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -128,7 +131,7 @@ export function FloatingBubble({
 
             {unreadNotifications.length === 0 ? (
               <div className="py-5 text-center text-[12.5px] text-[#636366]">
-                暂无未读桌面通知
+                {t("notif.empty")}
               </div>
             ) : (
               <div className="space-y-2">
@@ -156,7 +159,7 @@ export function FloatingBubble({
                         </span>
                       </div>
                       <span className="text-[11.5px] tabular-nums text-[#636366] shrink-0">
-                        {formatAgo(item.created_at)}
+                        {formatAgo(item.created_at, lang)}
                       </span>
                     </div>
                     <p className="mt-1 text-[12.5px] text-[#515154] line-clamp-2 leading-relaxed">

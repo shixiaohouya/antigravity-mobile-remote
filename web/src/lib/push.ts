@@ -3,6 +3,7 @@
  */
 
 import { api } from "./api";
+import { translate } from "./i18n";
 
 function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
   const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
@@ -28,7 +29,7 @@ export function getPushEnvironmentSupport(): {
   if (!window.isSecureContext) {
     return {
       supported: false,
-      reason: "系统推送需在 HTTPS 域名下使用（局域网 HTTP 暂不支持）",
+      reason: translate("push.need_https"),
     };
   }
   if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
@@ -36,12 +37,12 @@ export function getPushEnvironmentSupport(): {
     if (isIos && !isStandalonePwa()) {
       return {
         supported: false,
-        reason: "请先在 Safari 点「分享 → 添加到主屏幕」后，从主屏幕图标打开再开启推送",
+        reason: translate("push.need_homescreen"),
       };
     }
     return {
       supported: false,
-      reason: "当前浏览器暂不支持 Web Push 推送（需 iOS 16.4+ 主屏幕 App）",
+      reason: translate("push.unsupported_browser"),
     };
   }
   return { supported: true };
@@ -60,20 +61,20 @@ export async function getCurrentPushSubscription(): Promise<PushSubscription | n
 export async function enableSystemPush(): Promise<{ ok: boolean; message: string }> {
   const env = getPushEnvironmentSupport();
   if (!env.supported) {
-    return { ok: false, message: env.reason || "当前环境不支持系统推送" };
+    return { ok: false, message: env.reason || translate("push.unsupported") };
   }
 
   const perm = await Notification.requestPermission();
   if (perm !== "granted") {
     return {
       ok: false,
-      message: "未获得系统通知权限，请在 iPhone「设置 → 通知」中允许本 App 通知",
+      message: translate("push.perm_denied"),
     };
   }
 
   const cfg = await api.getPushConfig();
   if (!cfg.vapid_public_key) {
-    return { ok: false, message: "Mac 端未返回推送公钥" };
+    return { ok: false, message: translate("push.no_vapid") };
   }
 
   const reg = await navigator.serviceWorker.ready;
@@ -87,14 +88,14 @@ export async function enableSystemPush(): Promise<{ ok: boolean; message: string
 
   const json = sub.toJSON();
   if (!json.endpoint || !json.keys?.p256dh || !json.keys?.auth) {
-    return { ok: false, message: "浏览器推送订阅信息不完整，请重试" };
+    return { ok: false, message: translate("push.incomplete_sub") };
   }
 
   await api.subscribePush({
     endpoint: json.endpoint,
     keys: { p256dh: json.keys.p256dh, auth: json.keys.auth },
   });
-  return { ok: true, message: "已开启系统推送，锁屏也能收到任务完成通知" };
+  return { ok: true, message: translate("push.enabled_ok") };
 }
 
 export async function disableSystemPush(): Promise<{ ok: boolean; message: string }> {
@@ -105,8 +106,8 @@ export async function disableSystemPush(): Promise<{ ok: boolean; message: strin
       await sub.unsubscribe().catch(() => {});
     }
     await api.unsubscribePush(endpoint);
-    return { ok: true, message: "已关闭系统推送通知" };
+    return { ok: true, message: translate("push.disabled_ok") };
   } catch {
-    return { ok: false, message: "关闭推送失败，请稍后重试" };
+    return { ok: false, message: translate("push.disable_failed") };
   }
 }
