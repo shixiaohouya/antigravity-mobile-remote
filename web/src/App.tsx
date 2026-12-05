@@ -547,10 +547,12 @@ export default function App() {
         onStateChange: (st) => {
           if (!cancelled) setConnectionState(st);
         },
-        onReconnected: () => {
+        onReconnected: (wasVisibleDisconnect) => {
           if (!cancelled) {
             setConnectionState("connected");
-            showToast(tRef.current("app.reconnected"));
+            if (wasVisibleDisconnect) {
+              showToast(tRef.current("app.reconnected"));
+            }
             refreshHomeData(false);
           }
         },
@@ -559,9 +561,7 @@ export default function App() {
 
     connectEvents();
 
-    function onOffline() {
-      setConnectionState("reconnecting");
-    }
+    let lastWakeAt = Date.now();
 
     function onVisibilityChange() {
       if (document.visibilityState === "hidden") {
@@ -573,6 +573,7 @@ export default function App() {
         return;
       }
       if (document.visibilityState === "visible") {
+        lastWakeAt = Date.now();
         // Re-lock with Face ID if backgrounded for >= 15s (avoids locking during brief iOS Photo/File pickers)
         if (
           faceIdEnabledRef.current &&
@@ -590,27 +591,24 @@ export default function App() {
         connectEvents();
       }
     }
-    function onForegroundWake() {
-      if (document.visibilityState === "visible") {
-        if (activeConversationIdRef.current) {
-          markConversationReadNow(activeConversationIdRef.current);
-        }
-        refreshHomeData(false);
-        connectEvents();
+    function onPageShow(ev: PageTransitionEvent) {
+      if (!ev.persisted || document.visibilityState !== "visible") return;
+      if (Date.now() - lastWakeAt < 800 && closeEvents) return;
+      lastWakeAt = Date.now();
+      if (activeConversationIdRef.current) {
+        markConversationReadNow(activeConversationIdRef.current);
       }
+      refreshHomeData(false);
+      connectEvents();
     }
     document.addEventListener("visibilitychange", onVisibilityChange);
-    window.addEventListener("pageshow", onForegroundWake);
-    window.addEventListener("online", onForegroundWake);
-    window.addEventListener("offline", onOffline);
+    window.addEventListener("pageshow", onPageShow);
 
     return () => {
       cancelled = true;
       if (closeEvents) closeEvents();
       document.removeEventListener("visibilitychange", onVisibilityChange);
-      window.removeEventListener("pageshow", onForegroundWake);
-      window.removeEventListener("online", onForegroundWake);
-      window.removeEventListener("offline", onOffline);
+      window.removeEventListener("pageshow", onPageShow);
     };
   }, [paired, refreshHomeData, markConversationReadNow, showToast]);
 

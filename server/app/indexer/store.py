@@ -27,6 +27,20 @@ def _decode_folder_uri(uri: str) -> str:
     return uri
 
 
+def extract_parent_conversation_id(item: dict[str, Any]) -> str:
+    """Identify child/subagent/workflow conversations via parentConversationId
+    OR rootConversationId != conversation id (used by run_workflow child agents)."""
+    cid = str(item.get("id") or "").strip()
+    meta = item.get("metadata") or {}
+    parent_id = str(meta.get("parentConversationId") or "").strip()
+    if parent_id:
+        return parent_id
+    root_id = str(meta.get("rootConversationId") or "").strip()
+    if root_id and cid and root_id != cid:
+        return root_id
+    return ""
+
+
 class ConversationIndexStore:
     """Thread-safe WAL SQLite store that incrementally indexes ~/.gemini/antigravity/brain."""
 
@@ -183,7 +197,7 @@ class ConversationIndexStore:
                 starred = 1 if ann.get("starred") else 0
                 archived = 1 if ann.get("archived") else 0
                 tags = ann.get("tags") or meta.get("tags") or []
-                parent_id = str(meta.get("parentConversationId") or "")
+                parent_id = extract_parent_conversation_id(item)
 
                 transcript_path = (
                     self.settings.brain_dir / cid / ".system_generated" / "logs" / "transcript.jsonl"
@@ -233,46 +247,92 @@ class ConversationIndexStore:
                 updated += 1
         return updated
 
-    def sync_transcripts(self, only_conversation_id: Optional[str] = None) -> dict[str, int]:
-        """Incrementally parse modified transcript.jsonl files into SQLite."""
+    def prune_non_live_conversations(self, authoritative_live_ids: set[str]) -> list[str]:
+        """Remove stale subagent/orphan/deleted rows not present in full desktop ListConversations.
+        Returns the list of removed conversation IDs."""
+        if not authoritative_live_ids:
+            return []
+        with self._lock, self._connect() as conn:
+            existing_ids = [
+                str(row["id"]) for row in conn.execute("SELECT id FROM conversations").fetchall()
+            ]
+            stale_ids = [cid for cid in existing_ids if cid not in authoritative_live_ids]
+            if not stale_ids:
+                return []
+            # Delete in chunks well below SQLite's parameter limit
+            chunk_size = 400
+            for i in range(0, len(stale_ids), chunk_size):
+                chunk = stale_ids[i : i + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                conn.execute(
+                    f"DELETE FROM conversations WHERE id IN ({placeholders})",
+                    chunk,
+                )
+            return stale_ids
+
+    def sync_transcripts(
+        self,
+        only_conversation_id: Optional[str] = None,
+        *,
+        only_existing: bool = False,
+    ) -> dict[str, int]:
+        """Incrementally parse modified transcript.jsonl files into SQLite.
+
+        When `only_existing=True` (normal online mode backed by desktop ListConversations),
+        only updates already-indexed top-level conversations so historical subagent/workflow
+        directories under `brain/` are never re-inserted as bogus main conversations.
+        """
         brain_dir = self.settings.brain_dir
         if not brain_dir.exists():
             return {"scanned": 0, "parsed": 0}
 
-        if only_conversation_id:
-            candidates = [
-                brain_dir
-                / only_conversation_id
-                / ".system_generated"
-                / "logs"
-                / "transcript.jsonl"
-            ]
-            candidates = [p for p in candidates if p.exists()]
-        else:
-            candidates = list(brain_dir.glob("*/.system_generated/logs/transcript.jsonl"))
-
         with self._lock, self._connect() as conn:
-            existing: dict[str, tuple[int, int, str]] = {
+            existing: dict[str, tuple[int, int, str, str]] = {
                 row["id"]: (
                     int(row["transcript_mtime_ns"] or 0),
                     int(row["transcript_size"] or 0),
                     str(row["title"] or ""),
+                    str(row["parent_conversation_id"] or ""),
                 )
                 for row in conn.execute(
-                    "SELECT id, transcript_mtime_ns, transcript_size, title FROM conversations"
+                    "SELECT id, transcript_mtime_ns, transcript_size, title, parent_conversation_id FROM conversations"
                 )
             }
+
+            if only_conversation_id:
+                cand = (
+                    brain_dir
+                    / only_conversation_id
+                    / ".system_generated"
+                    / "logs"
+                    / "transcript.jsonl"
+                )
+                candidates = [cand] if cand.exists() else []
+            elif only_existing:
+                candidates = []
+                for cid, meta_tuple in existing.items():
+                    if meta_tuple[3]:  # skip known child/subagent rows
+                        continue
+                    cand = brain_dir / cid / ".system_generated" / "logs" / "transcript.jsonl"
+                    if cand.exists():
+                        candidates.append(cand)
+            else:
+                candidates = list(brain_dir.glob("*/.system_generated/logs/transcript.jsonl"))
 
             parsed = 0
             for t_path in candidates:
                 cid = t_path.parent.parent.parent.name
+                prev = existing.get(cid)
+                if only_existing and prev is None:
+                    continue
+                if prev and prev[3]:
+                    continue
                 try:
                     st = t_path.stat()
                 except OSError:
                     continue
                 mtime_ns = st.st_mtime_ns
                 size = st.st_size
-                prev = existing.get(cid)
                 if prev and prev[0] == mtime_ns and prev[1] == size:
                     continue
 
@@ -652,7 +712,7 @@ class ConversationIndexStore:
     def get_counts(self) -> dict[str, int]:
         with self._lock, self._connect() as conn:
             c_cnt = conn.execute(
-                "SELECT COUNT(*) FROM conversations WHERE archived = 0"
+                "SELECT COUNT(*) FROM conversations WHERE archived = 0 AND (parent_conversation_id = '' OR parent_conversation_id IS NULL)"
             ).fetchone()[0]
             p_cnt = conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
         return {"conversations": int(c_cnt), "projects": int(p_cnt)}

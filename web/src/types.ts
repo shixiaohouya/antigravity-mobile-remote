@@ -107,6 +107,16 @@ export interface LiveActivity {
   updated_at: string;
 }
 
+export interface ActiveSubagentItem {
+  id: string;
+  title: string;
+  model: string;
+  status_label: string;
+  step_count: number;
+  started_at: string;
+  updated_at: string;
+}
+
 export interface StepsPayload {
   conversation_id: string;
   steps: TranscriptStep[];
@@ -116,6 +126,7 @@ export interface StepsPayload {
   context: ContextMetrics;
   modified_files: ModifiedFile[];
   live_activity?: LiveActivity | null;
+  active_subagents?: ActiveSubagentItem[];
 }
 
 export interface UploadedAttachment {
@@ -216,6 +227,49 @@ export interface DocumentContentPayload {
   size_bytes: number;
   truncated: boolean;
   content: string;
+}
+
+export type FilePreviewKind =
+  | "image"
+  | "video"
+  | "audio"
+  | "pdf"
+  | "html"
+  | "text"
+  | "other";
+
+export interface FileInfoPayload {
+  path: string;
+  name: string;
+  ext: string;
+  kind: FilePreviewKind;
+  mime_type: string;
+  size_bytes: number;
+  can_copy_text: boolean;
+  pdf_render_available?: boolean;
+  pdf_page_count?: number;
+  video_hls_available?: boolean;
+  video_recommend_smooth?: boolean;
+}
+
+export interface PreviewTicketPayload {
+  ticket: string;
+  kind: "html" | "raw" | "hls";
+  filename: string;
+  url: string;
+  expires_in: number;
+}
+
+export interface VideoHlsPayload extends PreviewTicketPayload {
+  kind: "hls";
+  state: "transcoding" | "ready";
+  ready_segments: number;
+}
+
+export interface VideoOpenPayload {
+  info: FileInfoPayload;
+  native_url: string;
+  hls: VideoHlsPayload | null;
 }
 
 export interface PushConfigPayload {

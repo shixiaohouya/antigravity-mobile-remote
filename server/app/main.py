@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import io
 import json
-import mimetypes
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,18 +15,32 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request,
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
-from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 
 from app.adapters.desktop_bridge import DesktopBridge, DesktopBridgeError
 from app.attachments import build_prompt_with_attachments, save_uploaded_file
 from app.auth import AuthManager, extract_token, is_localhost_request
 from app.config import PROJECT_ROOT, Settings, detect_lan_ipv4, load_settings
-from app.docs_reader import read_safe_document
+from app.docs_reader import read_safe_document, resolve_authorized_path
 from app.events import EventHub
-from app.indexer.store import ConversationIndexStore
+from app.indexer.store import ConversationIndexStore, extract_parent_conversation_id
+from app.media_preview import (
+    PreviewTicketManager,
+    build_content_disposition,
+    build_file_info,
+    classify_file_kind,
+    ensure_heic_jpeg,
+    ensure_image_thumbnail,
+    ensure_video_thumbnail,
+    extract_conversation_referenced_paths,
+    extract_first_video_path_from_text,
+    guess_mime_type,
+    render_pdf_page,
+)
 from app.push import WebPushManager
 from app.skills import SkillRegistry
+from app.subagent_tracker import SubagentTracker, extract_unfinished_spawned_children
+from app.video_stream import VideoTranscodeManager, build_capped_range_response
 from app.webauthn_lock import FaceIdLockManager, resolve_webauthn_rp
 
 
@@ -52,6 +64,7 @@ class SendMessageRequest(BaseModel):
     content: str = ""
     attachment_ids: list[str] = Field(default_factory=list)
     title: Optional[str] = None
+    model: Optional[str] = None
 
 
 class UpdateConversationRequest(BaseModel):
@@ -121,8 +134,37 @@ class PinUnlockRequest(BaseModel):
     pin: str = Field(min_length=6, max_length=6)
 
 
+class PreviewTicketRequest(BaseModel):
+    path: str = Field(min_length=1)
+    conversation_id: str = ""
+    project_id: str = ""
+    mode: str = Field(default="auto", pattern="^(auto|html|raw)$")
+
+
+class VideoHlsRequest(BaseModel):
+    path: str = Field(min_length=1)
+    conversation_id: str = ""
+    project_id: str = ""
+
+
+class VideoOpenRequest(BaseModel):
+    path: str = Field(min_length=1)
+    conversation_id: str = ""
+    project_id: str = ""
+    prefer_hls: bool = True
+
+
 class NonSSEGZipMiddleware:
-    """Apply GZip compression to JSON/static responses while strictly bypassing SSE `/stream` routes."""
+    """Apply GZip compression to JSON/static responses while bypassing SSE & binary range streams."""
+
+    _BYPASS_PREFIXES = (
+        "/api/files/raw",
+        "/api/files/pdf/",
+        "/api/files/video/",
+        "/api/media/file",
+        "/api/attachments/",
+        "/api/preview/",
+    )
 
     def __init__(self, app: Any, minimum_size: int = 500, compresslevel: int = 5) -> None:
         self.app = app
@@ -131,7 +173,7 @@ class NonSSEGZipMiddleware:
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") == "http":
             path = str(scope.get("path") or "")
-            if not path.endswith("/stream"):
+            if not path.endswith("/stream") and not path.startswith(self._BYPASS_PREFIXES):
                 await self.gzip(scope, receive, send)
                 return
         await self.app(scope, receive, send)
@@ -148,6 +190,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     skills_registry = SkillRegistry(cfg)
     push_mgr = WebPushManager(cfg.data_dir / "webpush.json")
     faceid_mgr = FaceIdLockManager(cfg.data_dir / "webauthn.json")
+    preview_tickets = PreviewTicketManager()
+    video_mgr = VideoTranscodeManager(cfg.thumbs_dir)
+    subagent_tracker = SubagentTracker(cfg.brain_dir)
 
     deep_sync_lock = asyncio.Lock()
     quick_sync_task: Optional[asyncio.Task[dict[str, Any]]] = None
@@ -171,7 +216,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             )
         except Exception as exc:
             ls_error = str(exc)
-        t_stats = await asyncio.to_thread(store.sync_transcripts)
+        t_stats = await asyncio.to_thread(
+            store.sync_transcripts, only_existing=(live_merged > 0)
+        )
         res = {
             "mode": "quick",
             "projects": len(projects_map),
@@ -202,11 +249,13 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             if quick_sync_task is task and task.done():
                 quick_sync_task = None
 
-    async def deep_sync(*, max_pages: int = 3) -> dict[str, Any]:
-        """Low-frequency deep historical sync (startup + every 5 min); isolated from quick_sync."""
+    async def deep_sync(*, max_pages: int = 20) -> dict[str, Any]:
+        """Low-frequency deep historical sync (startup + every 5 min); isolated from quick_sync.
+        Reconciles against full desktop ListConversations to prune stale subagent/orphan rows."""
         async with deep_sync_lock:
             projects_map = await asyncio.to_thread(store.sync_projects)
             live_merged = 0
+            pruned = 0
             ls_error = ""
             try:
                 live_items = await bridge.list_conversations_live(
@@ -218,13 +267,36 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 live_merged = await asyncio.to_thread(
                     store.merge_live_conversations, live_items, projects_map
                 )
+                if bridge.last_list_was_complete and live_items:
+                    authoritative_ids = {
+                        str(it.get("id") or "").strip()
+                        for it in live_items
+                        if isinstance(it, dict)
+                        and str(it.get("id") or "").strip()
+                        and not extract_parent_conversation_id(it)
+                    }
+                    if authoritative_ids:
+                        pruned_ids = await asyncio.to_thread(
+                            store.prune_non_live_conversations, authoritative_ids
+                        )
+                        pruned = len(pruned_ids)
+                        if pruned_ids:
+                            pruned_set = set(pruned_ids)
+                            await asyncio.to_thread(
+                                events.mark_read_where,
+                                lambda n: str(n.get("conversation_id") or "").strip() in pruned_set,
+                            )
+                            await asyncio.to_thread(_cleanup_subagent_unread)
             except Exception as exc:
                 ls_error = str(exc)
-            t_stats = await asyncio.to_thread(store.sync_transcripts)
+            t_stats = await asyncio.to_thread(
+                store.sync_transcripts, only_existing=(live_merged > 0)
+            )
             return {
                 "mode": "deep",
                 "projects": len(projects_map),
                 "live_merged": live_merged,
+                "pruned_stale": pruned,
                 "transcripts_scanned": t_stats["scanned"],
                 "transcripts_parsed": t_stats["parsed"],
                 "ls_error": ls_error,
@@ -237,9 +309,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             await quick_sync(force=True)
         except Exception:
             pass
-        # 2. One initial deep sync in background without blocking foreground quick_sync
+        # 2. One initial full deep sync in background to align 1:1 with desktop & prune subagents
         try:
-            await deep_sync(max_pages=4)
+            await deep_sync(max_pages=20)
             last_deep_ts = time.monotonic()
         except Exception:
             pass
@@ -249,7 +321,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             try:
                 now = time.monotonic()
                 if (now - last_deep_ts) >= 300.0:
-                    await deep_sync(max_pages=3)
+                    await deep_sync(max_pages=20)
                     last_deep_ts = time.monotonic()
                 else:
                     await quick_sync(force=False)
@@ -271,12 +343,17 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     async def _is_subagent_conversation(
         cid: str, conv: Optional[dict[str, Any]] = None
-    ) -> tuple[bool, Optional[dict[str, Any]]]:
+    ) -> tuple[bool, Optional[dict[str, Any]], dict[str, str]]:
+        """Return (is_subagent, local_conv_row, subagent_meta{parent_id, title, started_at})."""
         if not cid:
-            return False, conv
+            return False, conv, {}
         cur = conv if conv is not None else await asyncio.to_thread(store.get_conversation, cid)
         if cur and cur.get("parent_conversation_id"):
-            return True, cur
+            return True, cur, {
+                "parent_id": str(cur.get("parent_conversation_id") or ""),
+                "title": str(cur.get("title") or cur.get("summary") or ""),
+                "started_at": str(cur.get("created_at") or ""),
+            }
         needs_live = cur is None or (
             not cur.get("parent_conversation_id")
             and (not cur.get("project_id") or cur.get("title") in ("", "(未命名会话)"))
@@ -285,16 +362,86 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             try:
                 live = await bridge.get_conversation_live(cid)
                 if isinstance(live, dict) and live.get("id"):
+                    parent_id = extract_parent_conversation_id(live)
+                    if parent_id:
+                        meta = live.get("metadata") or {}
+                        ann = live.get("annotations") or {}
+                        st = live.get("state") or {}
+                        # Record parent link only if already present (so it stays hidden); never insert new subagent rows
+                        if cur is not None:
+                            await asyncio.to_thread(store.merge_live_conversations, [live])
+                        return True, cur, {
+                            "parent_id": parent_id,
+                            "title": str(ann.get("title") or st.get("summary") or ""),
+                            "started_at": str(meta.get("createTime") or ""),
+                        }
                     await asyncio.to_thread(store.merge_live_conversations, [live])
                     cur = await asyncio.to_thread(store.get_conversation, cid)
-                    meta = live.get("metadata") or {}
-                    if meta.get("parentConversationId"):
-                        return True, cur
             except Exception:
                 pass
         if cur and cur.get("parent_conversation_id"):
-            return True, cur
-        return False, cur
+            return True, cur, {
+                "parent_id": str(cur.get("parent_conversation_id") or ""),
+                "title": str(cur.get("title") or cur.get("summary") or ""),
+                "started_at": str(cur.get("created_at") or ""),
+            }
+        return False, cur, {}
+
+    async def _collect_active_subagents(
+        parent_id: str, *, discover_from_transcript: bool = False
+    ) -> list[dict[str, Any]]:
+        """Return currently running subagents under `parent_id`, verifying stale entries cleanly."""
+        if not parent_id:
+            return []
+
+        if discover_from_transcript:
+            p_path = cfg.brain_dir / parent_id / ".system_generated" / "logs" / "transcript.jsonl"
+            if p_path.exists():
+                try:
+                    from app.indexer.transcript_parser import read_jsonl
+
+                    rows = await asyncio.to_thread(read_jsonl, p_path)
+                    candidates = extract_unfinished_spawned_children(rows)
+                    existing_ids = {
+                        item["id"]
+                        for item in await asyncio.to_thread(
+                            subagent_tracker.list_for_parent, parent_id
+                        )
+                    }
+                    for cand in candidates:
+                        cid = cand["child_id"]
+                        if cid in existing_ids:
+                            continue
+                        try:
+                            live = await bridge.get_conversation_live(cid, timeout=0.55)
+                            if (live.get("state") or {}).get("runState") == "RUN_STATE_RUNNING":
+                                ann = live.get("annotations") or {}
+                                st = live.get("state") or {}
+                                meta = live.get("metadata") or {}
+                                await asyncio.to_thread(
+                                    subagent_tracker.mark_running,
+                                    parent_id=parent_id,
+                                    child_id=cid,
+                                    title=cand.get("role")
+                                    or str(ann.get("title") or st.get("summary") or ""),
+                                    model=cand.get("model") or "",
+                                    started_at=str(meta.get("createTime") or cand.get("started_at") or ""),
+                                )
+                        except Exception:
+                            continue
+                except Exception:
+                    pass
+
+        stale_ids = await asyncio.to_thread(subagent_tracker.get_stale_candidates, parent_id)
+        for stale_cid in stale_ids:
+            try:
+                live = await bridge.get_conversation_live(stale_cid, timeout=0.8)
+                if (live.get("state") or {}).get("runState") != "RUN_STATE_RUNNING":
+                    await asyncio.to_thread(subagent_tracker.mark_stopped, stale_cid)
+            except Exception:
+                pass
+
+        return await asyncio.to_thread(subagent_tracker.list_for_parent, parent_id)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -308,6 +455,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         try:
             yield
         finally:
+            video_mgr.shutdown()
             task.cancel()
             try:
                 await task
@@ -316,7 +464,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     app = FastAPI(
         title="Antigravity Mobile Bridge",
-        version="1.4.0",
+        version="1.5.0",
         lifespan=lifespan,
     )
     app.state.settings = cfg
@@ -327,6 +475,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.state.skills = skills_registry
     app.state.push = push_mgr
     app.state.faceid = faceid_mgr
+    app.state.preview_tickets = preview_tickets
+    app.state.video_mgr = video_mgr
+    app.state.subagent_tracker = subagent_tracker
 
     app.add_middleware(NonSSEGZipMiddleware, minimum_size=500, compresslevel=5)
     app.add_middleware(
@@ -350,7 +501,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return {
             "ok": True,
             "service": "antigravity-mobile-bridge",
-            "version": "1.4.0",
+            "version": "1.5.0",
         }
 
     @app.post("/api/runtime/heartbeat")
@@ -375,8 +526,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         snippet = ""
 
         if cid:
-            is_sub, conv = await _is_subagent_conversation(cid)
+            is_sub, conv, _sub_meta = await _is_subagent_conversation(cid)
             if is_sub:
+                await asyncio.to_thread(subagent_tracker.mark_stopped, cid)
                 return {"ok": True, "skipped": "subagent"}
             await asyncio.to_thread(store.sync_transcripts, cid)
             if body.fully_idle:
@@ -391,11 +543,15 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 title = conv.get("title") or title
                 project_name = conv.get("project_name") or ""
                 snippet = conv.get("summary") or ""
-            # Prefer latest assistant text if available
+            # Prefer latest assistant text if available & lightly prewarm first large video if present
             steps_data = await asyncio.to_thread(store.get_steps, cid, after_step=-1, limit=20)
             for s in reversed(steps_data.get("steps") or []):
                 if s.get("kind") == "assistant" and s.get("content", "").strip():
-                    snippet = " ".join(str(s["content"]).split())[:160]
+                    latest_reply_text = str(s["content"])
+                    snippet = " ".join(latest_reply_text.split())[:160]
+                    first_vid = extract_first_video_path_from_text(latest_reply_text)
+                    if first_vid:
+                        asyncio.create_task(_maybe_prewarm_video_path(first_vid, cid))
                     break
 
         if body.error:
@@ -439,8 +595,17 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         if not cid:
             return {"ok": True, "marked_read": 0}
 
-        is_sub, _ = await _is_subagent_conversation(cid)
+        is_sub, _, sub_meta = await _is_subagent_conversation(cid)
         if is_sub:
+            parent_id = str(sub_meta.get("parent_id") or "").strip()
+            if parent_id:
+                await asyncio.to_thread(
+                    subagent_tracker.mark_running,
+                    parent_id=parent_id,
+                    child_id=cid,
+                    title=str(sub_meta.get("title") or ""),
+                    started_at=str(sub_meta.get("started_at") or ""),
+                )
             return {"ok": True, "skipped": "subagent", "marked_read": 0}
 
         marked = events.mark_conversation_read(cid)
@@ -460,7 +625,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         title = "Antigravity 会话"
         project_name = ""
         if cid:
-            _, conv = await _is_subagent_conversation(cid)
+            _, conv, _ = await _is_subagent_conversation(cid)
             if conv:
                 title = conv.get("title") or title
                 project_name = conv.get("project_name") or ""
@@ -523,7 +688,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     if await request.is_disconnected():
                         break
                     try:
-                        msg = await asyncio.wait_for(q.get(), timeout=10.0)
+                        msg = await asyncio.wait_for(q.get(), timeout=8.0)
                         yield f"event: {msg['event']}\ndata: {json.dumps(msg['data'], ensure_ascii=False)}\n\n"
                     except asyncio.TimeoutError:
                         yield "event: ping\ndata: {}\n\n"
@@ -651,7 +816,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         _device: dict[str, Any] = Depends(require_auth),
     ) -> dict[str, Any]:
         if deep:
-            return await deep_sync(max_pages=3)
+            return await deep_sync(max_pages=20)
         return await quick_sync(force=True)
 
     @app.get("/api/projects")
@@ -979,6 +1144,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         except Exception:
             pass
         payload["run_state"] = run_state
+        payload["active_subagents"] = await _collect_active_subagents(
+            conversation_id, discover_from_transcript=True
+        )
         return payload
 
     @app.get("/api/conversations/{conversation_id}/stream")
@@ -1002,11 +1170,17 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             last_run_state = ""
             last_ctx_sig = ""
             last_act_sig = ""
+            last_sub_sig = ""
             last_file_sig: tuple[int, int] = (-1, -1)
             cached_ctx: dict[str, Any] = {}
             cached_mod_files: list[dict[str, Any]] = []
             cached_live_activity: Any = None
+            cached_subagents: list[dict[str, Any]] = []
             ticks = 0
+            last_emit_ts = time.monotonic()
+            # Flush an immediate initial ping so mobile EventSource.onopen resolves in 1 RTT
+            # instead of blocking behind desktop LS live-state / subagent discovery calls.
+            yield "event: ping\ndata: {}\n\n"
             while True:
                 if await request.is_disconnected():
                     break
@@ -1023,8 +1197,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 ctx = cached_ctx
                 mod_files = cached_mod_files
                 live_activity = cached_live_activity
+                transcript_changed = file_sig != last_file_sig
 
-                if file_sig != last_file_sig:
+                if transcript_changed:
                     data = await asyncio.to_thread(
                         store.get_steps, conversation_id, after_step=cursor, limit=100
                     )
@@ -1037,6 +1212,18 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     cached_ctx = ctx
                     cached_mod_files = mod_files
                     cached_live_activity = live_activity
+                    # Silently prewarm at most 1 large video from newly arrived assistant reply
+                    if steps:
+                        for st_item in reversed(steps):
+                            if st_item.get("kind") == "assistant" and st_item.get("content"):
+                                first_vid = extract_first_video_path_from_text(
+                                    str(st_item["content"])
+                                )
+                                if first_vid:
+                                    asyncio.create_task(
+                                        _maybe_prewarm_video_path(first_vid, conversation_id)
+                                    )
+                                break
 
                 # Poll live runState every ~2.0s (every 5 ticks) with short 1.5s timeout
                 run_state = last_run_state or "RUN_STATE_IDLE"
@@ -1049,18 +1236,28 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     except Exception:
                         pass
 
+                # Refresh active subagents immediately on transcript change or every ~1.2s (3 ticks)
+                if transcript_changed or ticks % 3 == 0:
+                    cached_subagents = await _collect_active_subagents(
+                        conversation_id,
+                        discover_from_transcript=(ticks == 0 or transcript_changed),
+                    )
+
                 ctx_sig = json.dumps(ctx, sort_keys=True)
                 act_sig = json.dumps(live_activity, sort_keys=True, ensure_ascii=False)
+                sub_sig = json.dumps(cached_subagents, sort_keys=True, ensure_ascii=False)
                 if (
                     steps
                     or run_state != last_run_state
                     or ctx_sig != last_ctx_sig
                     or act_sig != last_act_sig
+                    or sub_sig != last_sub_sig
                 ):
                     cursor = max(cursor, latest_idx)
                     last_run_state = run_state
                     last_ctx_sig = ctx_sig
                     last_act_sig = act_sig
+                    last_sub_sig = sub_sig
                     event_payload = {
                         "conversation_id": conversation_id,
                         "steps": steps,
@@ -1069,10 +1266,14 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                         "context": ctx,
                         "modified_files": mod_files,
                         "live_activity": live_activity,
+                        "active_subagents": cached_subagents,
                     }
+                    last_emit_ts = time.monotonic()
                     yield f"event: update\ndata: {json.dumps(event_payload, ensure_ascii=False)}\n\n"
-                elif ticks % 25 == 0:
-                    # Explicit heartbeat event every ~10s so mobile detects Wi-Fi <-> 5G silent stalls
+                elif (time.monotonic() - last_emit_ts) >= 8.0:
+                    # Wall-clock 8s heartbeat (immune to desktop LS call latency) so mobile
+                    # watchdogs never false-trigger while still detecting true Wi-Fi <-> 5G stalls.
+                    last_emit_ts = time.monotonic()
                     yield "event: ping\ndata: {}\n\n"
 
                 ticks += 1
@@ -1107,7 +1308,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
         try:
             res = await bridge.send_message(
-                conversation_id, final_prompt, title=body.title
+                conversation_id, final_prompt, title=body.title, model=body.model
             )
         except DesktopBridgeError as exc:
             raise HTTPException(status_code=502, detail=str(exc))
@@ -1148,26 +1349,36 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "git": git_info,
         }
 
-    @app.get("/api/files/content")
-    async def get_document_content(
-        path: str = Query(...),
-        conversation_id: str = Query(default=""),
-        project_id: str = Query(default=""),
-        _device: dict[str, Any] = Depends(require_auth),
-    ) -> dict[str, Any]:
-        """Read a whitelisted local Markdown/text document for mobile preview & one-tap copy."""
+    async def _collect_conversation_access(
+        conversation_id: str = "",
+        project_id: str = "",
+        *,
+        include_transcript_refs: bool = False,
+    ) -> tuple[list[str], list[str]]:
+        """Collect whitelisted project folders and explicit file paths for a conversation."""
         folders: list[str] = []
         exact_paths: list[str] = []
 
-        target_pid = project_id.strip()
-        if conversation_id:
-            conv = await asyncio.to_thread(store.get_conversation, conversation_id)
+        target_pid = (project_id or "").strip()
+        cid = (conversation_id or "").strip()
+        if cid:
+            conv = await asyncio.to_thread(store.get_conversation, cid)
             if conv:
                 if not target_pid:
                     target_pid = str(conv.get("project_id") or "")
                 for mf in conv.get("modified_files") or []:
                     if isinstance(mf, dict) and mf.get("path"):
                         exact_paths.append(str(mf["path"]))
+            if include_transcript_refs:
+                try:
+                    steps_data = await asyncio.to_thread(
+                        store.get_steps, cid, after_step=-1, limit=500
+                    )
+                    exact_paths.extend(
+                        extract_conversation_referenced_paths(steps_data.get("steps") or [])
+                    )
+                except Exception:
+                    pass
 
         if target_pid:
             proj = await asyncio.to_thread(store.get_project, target_pid)
@@ -1177,15 +1388,380 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 for fld in proj.get("folders") or []:
                     if fld:
                         folders.append(str(fld))
+        return folders, exact_paths
 
-        return await asyncio.to_thread(
-            read_safe_document,
-            path,
-            settings=cfg,
-            conversation_id=conversation_id,
-            project_folders=folders,
-            allowed_exact_paths=exact_paths,
+    async def _authorize_conversation_file(
+        raw_path: str,
+        conversation_id: str = "",
+        project_id: str = "",
+        *,
+        allow_rules_skills_md: bool = True,
+    ) -> Path:
+        """<1ms fast-path authorization against project/inbox/modified_files;
+        only scans transcript.jsonl lazily on 403 for cross-directory cited links."""
+        folders, exact_paths = await _collect_conversation_access(
+            conversation_id, project_id, include_transcript_refs=False
         )
+        try:
+            return await asyncio.to_thread(
+                resolve_authorized_path,
+                raw_path,
+                settings=cfg,
+                conversation_id=conversation_id,
+                project_folders=folders,
+                allowed_exact_paths=exact_paths,
+                allow_rules_skills_md=allow_rules_skills_md,
+                allow_mobile_inbox=True,
+            )
+        except HTTPException as exc:
+            if exc.status_code == 403 and (conversation_id or "").strip():
+                folders_full, exact_full = await _collect_conversation_access(
+                    conversation_id, project_id, include_transcript_refs=True
+                )
+                return await asyncio.to_thread(
+                    resolve_authorized_path,
+                    raw_path,
+                    settings=cfg,
+                    conversation_id=conversation_id,
+                    project_folders=folders_full,
+                    allowed_exact_paths=exact_full,
+                    allow_rules_skills_md=allow_rules_skills_md,
+                    allow_mobile_inbox=True,
+                )
+            raise
+
+    async def _maybe_prewarm_video_path(raw_path: str, conversation_id: str) -> None:
+        try:
+            resolved = await _authorize_conversation_file(
+                raw_path, conversation_id, "", allow_rules_skills_md=False
+            )
+            if classify_file_kind(resolved) == "video":
+                await asyncio.to_thread(ensure_video_thumbnail, resolved, cfg.thumbs_dir)
+                await asyncio.to_thread(video_mgr.prewarm_hls_background, resolved)
+        except Exception:
+            pass
+
+    @app.get("/api/files/content")
+    async def get_document_content(
+        path: str = Query(...),
+        conversation_id: str = Query(default=""),
+        project_id: str = Query(default=""),
+        _device: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        """Read a whitelisted local Markdown/text document for mobile preview & one-tap copy."""
+        folders, exact_paths = await _collect_conversation_access(
+            conversation_id, project_id, include_transcript_refs=False
+        )
+        try:
+            return await asyncio.to_thread(
+                read_safe_document,
+                path,
+                settings=cfg,
+                conversation_id=conversation_id,
+                project_folders=folders,
+                allowed_exact_paths=exact_paths,
+            )
+        except HTTPException as exc:
+            if exc.status_code == 403 and conversation_id.strip():
+                folders_full, exact_full = await _collect_conversation_access(
+                    conversation_id, project_id, include_transcript_refs=True
+                )
+                return await asyncio.to_thread(
+                    read_safe_document,
+                    path,
+                    settings=cfg,
+                    conversation_id=conversation_id,
+                    project_folders=folders_full,
+                    allowed_exact_paths=exact_full,
+                )
+            raise
+
+    @app.get("/api/files/info")
+    async def get_file_info(
+        path: str = Query(...),
+        conversation_id: str = Query(default=""),
+        project_id: str = Query(default=""),
+        _device: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        """Inspect whitelisted file metadata (type, size, PDF page count & render availability)."""
+        resolved = await _authorize_conversation_file(
+            path, conversation_id, project_id, allow_rules_skills_md=True
+        )
+        return await asyncio.to_thread(build_file_info, resolved)
+
+    @app.api_route("/api/files/raw", methods=["GET", "HEAD"])
+    async def get_file_raw(
+        request: Request,
+        path: str = Query(...),
+        conversation_id: str = Query(default=""),
+        project_id: str = Query(default=""),
+        thumb: bool = Query(default=False),
+        download: bool = Query(default=False),
+        _device: dict[str, Any] = Depends(require_auth),
+    ) -> Response:
+        """Stream any whitelisted image/video/audio/PDF/file with capped 2MB Range (206) & thumbs."""
+        resolved = await _authorize_conversation_file(
+            path, conversation_id, project_id, allow_rules_skills_md=True
+        )
+
+        kind = classify_file_kind(resolved)
+        if thumb and kind == "image":
+            thumb_file = await asyncio.to_thread(ensure_image_thumbnail, resolved, cfg.thumbs_dir)
+            if thumb_file is not None:
+                return FileResponse(
+                    thumb_file,
+                    media_type="image/jpeg",
+                    headers={"Cache-Control": "private, max-age=86400"},
+                )
+
+        if thumb and kind == "video":
+            vthumb = await asyncio.to_thread(ensure_video_thumbnail, resolved, cfg.thumbs_dir)
+            if vthumb is not None:
+                return FileResponse(
+                    vthumb,
+                    media_type="image/jpeg",
+                    headers={"Cache-Control": "private, max-age=86400"},
+                )
+            raise HTTPException(status_code=404, detail="视频封面暂不可用")
+
+        if not download and resolved.suffix.lower() in (".heic", ".heif"):
+            jpg_file = await asyncio.to_thread(ensure_heic_jpeg, resolved, cfg.thumbs_dir)
+            if jpg_file is not None:
+                return FileResponse(
+                    jpg_file,
+                    media_type="image/jpeg",
+                    headers={"Cache-Control": "private, max-age=86400"},
+                )
+
+        mime = guess_mime_type(resolved)
+        headers = {
+            "Cache-Control": "private, max-age=3600",
+            "Content-Disposition": build_content_disposition(resolved.name, download=download),
+        }
+        if not download and kind in ("video", "audio"):
+            return build_capped_range_response(
+                request,
+                resolved,
+                media_type=mime,
+                headers=headers,
+            )
+        return FileResponse(resolved, media_type=mime, headers=headers)
+
+    @app.post("/api/preview/video/open")
+    async def open_video_preview_bundle(
+        body: VideoOpenRequest,
+        _device: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        """Single-RTT video opener: returns file info, native raw ticket, and ready HLS stream in one call."""
+        resolved = await _authorize_conversation_file(
+            body.path, body.conversation_id, body.project_id, allow_rules_skills_md=False
+        )
+        info = await asyncio.to_thread(build_file_info, resolved)
+        if info["kind"] != "video":
+            raise HTTPException(status_code=415, detail="该文件不是视频文件")
+
+        raw_ticket = preview_tickets.issue(resolved, mode="raw")
+        hls_payload: Optional[dict[str, Any]] = None
+        if body.prefer_hls and info.get("video_recommend_smooth") and info.get("video_hls_available"):
+            try:
+                job_info = await asyncio.to_thread(video_mgr.start_or_get_hls, resolved)
+                hls_ticket = preview_tickets.issue_hls(job_info["job_dir"], resolved.name)
+                hls_payload = {
+                    **hls_ticket,
+                    "state": job_info["state"],
+                    "ready_segments": job_info["ready_segments"],
+                }
+            except HTTPException:
+                hls_payload = None
+
+        return {
+            "info": info,
+            "native_url": raw_ticket["url"],
+            "hls": hls_payload,
+        }
+
+    @app.post("/api/preview/video/hls")
+    async def start_video_hls_stream(
+        body: VideoHlsRequest,
+        _device: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        """Start or reuse Apple Silicon 1s-segment HLS live transcoding for instant iOS playback."""
+        resolved = await _authorize_conversation_file(
+            body.path, body.conversation_id, body.project_id, allow_rules_skills_md=False
+        )
+        if classify_file_kind(resolved) != "video":
+            raise HTTPException(status_code=415, detail="该文件不是视频文件")
+
+        job_info = await asyncio.to_thread(video_mgr.start_or_get_hls, resolved)
+        ticket_info = preview_tickets.issue_hls(job_info["job_dir"], resolved.name)
+        return {
+            **ticket_info,
+            "state": job_info["state"],
+            "ready_segments": job_info["ready_segments"],
+        }
+
+    @app.api_route("/api/preview/hls/{ticket}/{asset:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    async def serve_video_hls_asset(request: Request, ticket: str, asset: str) -> Response:
+        """Serve ephemeral-ticket HLS playlist (index.m3u8) and immutable 2s `.ts` segments."""
+        candidate = preview_tickets.resolve_hls_asset(ticket, asset)
+        if candidate.name == "index.m3u8":
+            text = await asyncio.to_thread(candidate.read_text, encoding="utf-8", errors="ignore")
+            is_done = "#EXT-X-ENDLIST" in text
+            # Force Apple AVFoundation to start playback at t=0 even while EVENT transcoding
+            # is still appending segments (otherwise iOS seeks to the live edge!).
+            if not is_done and "#EXT-X-START:" not in text:
+                if "#EXT-X-PLAYLIST-TYPE:EVENT" in text:
+                    text = text.replace(
+                        "#EXT-X-PLAYLIST-TYPE:EVENT",
+                        "#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-START:TIME-OFFSET=0,PRECISE=YES",
+                        1,
+                    )
+                elif "#EXT-X-MEDIA-SEQUENCE:" in text:
+                    text = text.replace(
+                        "#EXT-X-MEDIA-SEQUENCE:0",
+                        "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-START:TIME-OFFSET=0,PRECISE=YES",
+                        1,
+                    )
+            cache_header = (
+                "private, max-age=3600"
+                if is_done
+                else "no-store, no-cache, must-revalidate, max-age=0"
+            )
+            payload_bytes = text.encode("utf-8")
+            resp_headers = {
+                "Cache-Control": cache_header,
+                "Content-Length": str(len(payload_bytes)),
+                "Referrer-Policy": "no-referrer",
+                "X-Robots-Tag": "noindex, nofollow",
+            }
+            if request.method.upper() == "HEAD":
+                return Response(
+                    content=b"",
+                    media_type="application/vnd.apple.mpegurl",
+                    headers=resp_headers,
+                )
+            return Response(
+                content=payload_bytes,
+                media_type="application/vnd.apple.mpegurl",
+                headers=resp_headers,
+            )
+        return FileResponse(
+            candidate,
+            media_type="video/mp2t",
+            headers={
+                "Cache-Control": "private, max-age=86400",
+                "Referrer-Policy": "no-referrer",
+                "X-Robots-Tag": "noindex, nofollow",
+            },
+        )
+
+    @app.api_route("/api/files/video/smooth", methods=["GET", "HEAD"])
+    async def get_smooth_mp4_video(
+        request: Request,
+        path: str = Query(...),
+        conversation_id: str = Query(default=""),
+        project_id: str = Query(default=""),
+        _device: dict[str, Any] = Depends(require_auth),
+    ) -> Response:
+        """Fallback 720p faststart MP4 stream for desktop browsers without native HLS support."""
+        resolved = await _authorize_conversation_file(
+            path, conversation_id, project_id, allow_rules_skills_md=False
+        )
+        if classify_file_kind(resolved) != "video":
+            raise HTTPException(status_code=415, detail="该文件不是视频文件")
+        smooth_mp4 = await asyncio.to_thread(video_mgr.ensure_smooth_mp4, resolved)
+        return build_capped_range_response(
+            request,
+            smooth_mp4,
+            media_type="video/mp4",
+            headers={
+                "Cache-Control": "private, max-age=86400",
+                "Content-Disposition": build_content_disposition(
+                    f"{resolved.stem}_720p.mp4", download=False
+                ),
+            },
+        )
+
+    @app.get("/api/files/pdf/page")
+    async def get_pdf_rendered_page(
+        path: str = Query(...),
+        page: int = Query(default=1, ge=1),
+        dpi: int = Query(default=144, ge=72, le=220),
+        conversation_id: str = Query(default=""),
+        project_id: str = Query(default=""),
+        _device: dict[str, Any] = Depends(require_auth),
+    ) -> FileResponse:
+        """Mac-side on-demand PDF page rasterizer (Scheme A): zero heavy pdf.js on phone."""
+        resolved = await _authorize_conversation_file(
+            path, conversation_id, project_id, allow_rules_skills_md=False
+        )
+        if resolved.suffix.lower() != ".pdf":
+            raise HTTPException(status_code=415, detail="该文件不是 PDF 文档")
+        page_jpg = await asyncio.to_thread(
+            render_pdf_page,
+            resolved,
+            page=page,
+            thumbs_dir=cfg.thumbs_dir,
+            dpi=dpi,
+        )
+        return FileResponse(
+            page_jpg,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "private, max-age=86400"},
+        )
+
+    @app.post("/api/preview/ticket")
+    async def issue_preview_ticket(
+        body: PreviewTicketRequest,
+        _device: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        """Issue an ephemeral ticket for sandboxed HTML relative assets or Safari native handoff."""
+        resolved = await _authorize_conversation_file(
+            body.path, body.conversation_id, body.project_id, allow_rules_skills_md=True
+        )
+        return preview_tickets.issue(resolved, mode=body.mode)
+
+    @app.get("/api/preview/html/{ticket}/{subpath:path}", include_in_schema=False)
+    async def serve_html_preview_asset(ticket: str, subpath: str) -> FileResponse:
+        """Serve a ticket-scoped HTML page and its sibling relative CSS/JS/image assets safely."""
+        candidate = preview_tickets.resolve_html_asset(ticket, subpath)
+        mime = guess_mime_type(candidate)
+        return FileResponse(
+            candidate,
+            media_type=mime,
+            headers={
+                "Cache-Control": "private, no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Robots-Tag": "noindex, nofollow",
+                "Access-Control-Allow-Origin": "*",
+            },
+        )
+
+    @app.api_route("/api/preview/raw/{ticket}/{filename:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    async def serve_raw_preview_ticket(
+        request: Request,
+        ticket: str,
+        filename: str,
+        download: bool = Query(default=False),
+    ) -> Response:
+        """Serve a single ticket-authorized file for Safari native viewer or download."""
+        _ = filename
+        rec = preview_tickets.resolve_raw_file(ticket)
+        mime = guess_mime_type(rec.entry_path)
+        headers = {
+            "Cache-Control": "private, no-store",
+            "Referrer-Policy": "no-referrer",
+            "X-Robots-Tag": "noindex, nofollow",
+            "Content-Disposition": build_content_disposition(rec.filename, download=download),
+        }
+        if not download and classify_file_kind(rec.entry_path) in ("video", "audio"):
+            return build_capped_range_response(
+                request,
+                rec.entry_path,
+                media_type=mime,
+                headers=headers,
+            )
+        return FileResponse(rec.entry_path, media_type=mime, headers=headers)
 
     # ---------- Multi-modal Attachments & Media Thumbnails ----------
 
@@ -1278,33 +1854,21 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         if not allowed or not resolved.is_file():
             raise HTTPException(status_code=404, detail="图片或附件不可访问")
 
-        mime = mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
-        if thumb and mime.startswith("image/"):
-            key = hashlib.sha256(f"{s}:{resolved.stat().st_mtime_ns}".encode()).hexdigest()[:20]
-            thumb_file = cfg.thumbs_dir / f"m_{key}.jpg"
-            if not thumb_file.exists():
-                def _make_thumb() -> bool:
-                    try:
-                        with Image.open(resolved) as img:
-                            img = ImageOps.exif_transpose(img)
-                            if img.mode not in ("RGB", "L"):
-                                img = img.convert("RGB")
-                            img.thumbnail((640, 640), Image.Resampling.LANCZOS)
-                            thumb_file.parent.mkdir(parents=True, exist_ok=True)
-                            img.save(thumb_file, format="JPEG", quality=82, optimize=True)
-                        return True
-                    except Exception:
-                        return False
-
-                if await asyncio.to_thread(_make_thumb):
-                    return FileResponse(
-                        thumb_file,
-                        media_type="image/jpeg",
-                        headers={"Cache-Control": "private, max-age=86400"},
-                    )
-            else:
+        mime = guess_mime_type(resolved)
+        if thumb and classify_file_kind(resolved) == "image":
+            thumb_file = await asyncio.to_thread(ensure_image_thumbnail, resolved, cfg.thumbs_dir)
+            if thumb_file is not None:
                 return FileResponse(
                     thumb_file,
+                    media_type="image/jpeg",
+                    headers={"Cache-Control": "private, max-age=86400"},
+                )
+
+        if resolved.suffix.lower() in (".heic", ".heif"):
+            jpg_file = await asyncio.to_thread(ensure_heic_jpeg, resolved, cfg.thumbs_dir)
+            if jpg_file is not None:
+                return FileResponse(
+                    jpg_file,
                     media_type="image/jpeg",
                     headers={"Cache-Control": "private, max-age=86400"},
                 )

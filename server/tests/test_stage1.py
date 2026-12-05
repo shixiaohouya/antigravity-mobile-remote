@@ -464,6 +464,7 @@ def test_blue_note_echo_strip_live_activity_and_quick_send_resilience(
 ) -> None:
     monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
     monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+    monkeypatch.setattr("app.main.is_localhost_request", lambda _req: True)
 
     # 1. Bracket-safe echo hint stripping on user message containing `[!NOTE]`
     user_row = {
@@ -891,6 +892,759 @@ def test_fast_quick_sync_single_flight_and_ls_status_cache(tmp_path: Path, monke
         assert s1.status_code == 200 and s2.status_code == 200
         assert s2.json()["desktop_bridge"]["ls_reachable"] is True
         assert status_calls <= 1
+
+
+def test_rich_media_preview_image_video_html_and_pdf_scheme_a(tmp_path: Path, monkeypatch) -> None:
+    """End-to-end tests for lightweight media preview: image thumbs, video 206 Range,
+    sandboxed HTML relative assets + traversal defense, and Scheme A PDF page rendering."""
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+
+    cfg = _make_test_settings(tmp_path)
+    proj_dir = tmp_path / "media_project"
+    proj_dir.mkdir()
+    (cfg.projects_dir / "proj-media.json").write_text(
+        json.dumps(
+            {
+                "id": "proj-media",
+                "name": "媒体测试项目",
+                "projectResources": {"resources": [{"folderUri": f"file://{proj_dir}"}]},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Create real project image, fake MP4 byte stream, HTML + sibling JS + secret .env, and real 2-page PDF
+    img_path = proj_dir / "chart.png"
+    Image.new("RGB", (1200, 800), color=(24, 114, 210)).save(img_path, format="PNG")
+
+    video_path = proj_dir / "demo clip.mp4"
+    video_bytes = b"\x00\x00\x00\x18ftypmp42" + bytes(range(256)) * 8
+    video_path.write_bytes(video_bytes)
+
+    html_dir = proj_dir / "report_site"
+    html_dir.mkdir()
+    html_path = html_dir / "index.html"
+    html_path.write_text(
+        '<!doctype html><html><head><script src="./app.js"></script></head><body>OK</body></html>',
+        encoding="utf-8",
+    )
+    (html_dir / "app.js").write_text("window.__DEMO_OK = true;\n", encoding="utf-8")
+    (html_dir / ".env").write_text("SECRET_TOKEN=must_never_leak\n", encoding="utf-8")
+
+    pdf_path = proj_dir / "论文测试.pdf"
+    p1 = Image.new("RGB", (400, 560), color=(250, 250, 250))
+    p2 = Image.new("RGB", (400, 560), color=(235, 244, 255))
+    p1.save(pdf_path, format="PDF", save_all=True, append_images=[p2])
+
+    # Cross-directory file explicitly referenced in conversation vs unreferenced sibling
+    ext_dir = tmp_path / "external_docs"
+    ext_dir.mkdir()
+    cited_pdf = ext_dir / "cited_paper.pdf"
+    p1.save(cited_pdf, format="PDF")
+    uncited_secret = ext_dir / "other_private.txt"
+    uncited_secret.write_text("do not leak", encoding="utf-8")
+
+    logs_dir = cfg.brain_dir / "conv-media" / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    (logs_dir / "transcript.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "step_index": 0,
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "status": "DONE",
+                        "created_at": "2026-12-05T05:00:00Z",
+                        "content": "<USER_REQUEST>\n帮我生成预览产物\n</USER_REQUEST>",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "step_index": 1,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "created_at": "2026-12-05T05:00:02Z",
+                        "content": f"已生成参考论文：[cited_paper.pdf](file://{cited_pdf})",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        pin = app.state.auth.get_active_pairing()["pin"]
+        token = client.post("/api/auth/pair", json={"pin": pin, "device_name": "Phone"}).json()["token"]
+        headers = {"X-AGY-Token": token}
+
+        # Image info + thumbnail + raw
+        info_img = client.get(
+            "/api/files/info",
+            params={"path": f"file://{img_path}", "project_id": "proj-media"},
+            headers=headers,
+        )
+        assert info_img.status_code == 200
+        assert info_img.json()["kind"] == "image"
+
+        thumb_resp = client.get(
+            "/api/files/raw",
+            params={"path": str(img_path), "project_id": "proj-media", "thumb": "1"},
+            headers=headers,
+        )
+        assert thumb_resp.status_code == 200
+        assert thumb_resp.headers["content-type"].startswith("image/jpeg")
+        assert thumb_resp.content[:3] == b"\xff\xd8\xff"
+
+        # Video HTTP 206 Partial Content Range streaming (uncompressed)
+        range_resp = client.get(
+            "/api/files/raw",
+            params={"path": str(video_path), "project_id": "proj-media"},
+            headers={**headers, "Range": "bytes=0-31", "Accept-Encoding": "gzip"},
+        )
+        assert range_resp.status_code == 206
+        assert len(range_resp.content) == 32
+        assert range_resp.content == video_bytes[:32]
+        assert "gzip" not in range_resp.headers.get("content-encoding", "").lower()
+
+        # HTML ephemeral ticket serves entry HTML + sibling app.js, while blocking .env & ../ traversal
+        ticket_resp = client.post(
+            "/api/preview/ticket",
+            json={"path": str(html_path), "project_id": "proj-media", "mode": "html"},
+            headers=headers,
+        )
+        assert ticket_resp.status_code == 200
+        t_data = ticket_resp.json()
+        assert t_data["kind"] == "html"
+        assert t_data["url"].startswith(f"/api/preview/html/{t_data['ticket']}/")
+
+        html_get = client.get(t_data["url"])
+        assert html_get.status_code == 200
+        assert "<body>OK</body>" in html_get.text
+        assert html_get.headers.get("access-control-allow-origin") == "*"
+        assert html_get.headers.get("referrer-policy") == "no-referrer"
+
+        sibling_js = client.get(f"/api/preview/html/{t_data['ticket']}/app.js")
+        assert sibling_js.status_code == 200
+        assert "__DEMO_OK" in sibling_js.text
+
+        blocked_env = client.get(f"/api/preview/html/{t_data['ticket']}/.env")
+        assert blocked_env.status_code == 403
+
+        blocked_traversal = client.get(
+            f"/api/preview/html/{t_data['ticket']}/..%2Fchart.png"
+        )
+        assert blocked_traversal.status_code == 403
+
+        # PDF Scheme A: inspect metadata + render page 1 & page 2 + reject out-of-range page + raw ticket
+        pdf_info_resp = client.get(
+            "/api/files/info",
+            params={"path": str(pdf_path), "project_id": "proj-media"},
+            headers=headers,
+        )
+        assert pdf_info_resp.status_code == 200
+        pdf_info = pdf_info_resp.json()
+        assert pdf_info["kind"] == "pdf"
+        if pdf_info["pdf_render_available"]:
+            assert pdf_info["pdf_page_count"] == 2
+            page1 = client.get(
+                "/api/files/pdf/page",
+                params={"path": str(pdf_path), "page": 1, "dpi": 120, "project_id": "proj-media"},
+                headers=headers,
+            )
+            assert page1.status_code == 200
+            assert page1.headers["content-type"].startswith("image/jpeg")
+            assert page1.content[:3] == b"\xff\xd8\xff"
+
+            page_oob = client.get(
+                "/api/files/pdf/page",
+                params={"path": str(pdf_path), "page": 9, "project_id": "proj-media"},
+                headers=headers,
+            )
+            assert page_oob.status_code == 404
+
+        raw_ticket = client.post(
+            "/api/preview/ticket",
+            json={"path": str(pdf_path), "project_id": "proj-media", "mode": "raw"},
+            headers=headers,
+        )
+        assert raw_ticket.status_code == 200
+        raw_url = raw_ticket.json()["url"]
+        inline_pdf = client.get(raw_url)
+        assert inline_pdf.status_code == 200
+        assert inline_pdf.headers["content-type"].startswith("application/pdf")
+        assert "inline;" in inline_pdf.headers.get("content-disposition", "")
+
+        dl_pdf = client.get(f"{raw_url}?download=1")
+        assert dl_pdf.status_code == 200
+        assert "attachment;" in dl_pdf.headers.get("content-disposition", "")
+
+        # Cross-directory file explicitly cited in this conversation is accessible, uncited sibling stays 403
+        cited_resp = client.get(
+            "/api/files/info",
+            params={"path": str(cited_pdf), "conversation_id": "conv-media"},
+            headers=headers,
+        )
+        assert cited_resp.status_code == 200
+        assert cited_resp.json()["kind"] == "pdf"
+
+        uncited_resp = client.get(
+            "/api/files/info",
+            params={"path": str(uncited_secret), "conversation_id": "conv-media"},
+            headers=headers,
+        )
+        assert uncited_resp.status_code == 403
+
+
+def test_video_hls_live_slicing_smooth_mp4_and_capped_range(tmp_path: Path, monkeypatch) -> None:
+    """Verify Scheme 2: open-ended Range 2MB capping, Apple Silicon HLS 2s slicing,
+    traversal defense on HLS ticket assets, and desktop 720p MP4 smooth fallback."""
+    import subprocess
+    from app.video_stream import DEFAULT_OPEN_RANGE_CHUNK, find_ffmpeg_bin
+
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+
+    cfg = _make_test_settings(tmp_path)
+    proj_dir = tmp_path / "video_proj"
+    proj_dir.mkdir()
+    (cfg.projects_dir / "proj-vid.json").write_text(
+        json.dumps(
+            {
+                "id": "proj-vid",
+                "name": "视频加速测试",
+                "projectResources": {"resources": [{"folderUri": f"file://{proj_dir}"}]},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. 3.5 MB synthetic MP4 blob to verify open-ended `Range: bytes=0-` gets capped at 2 MB
+    big_blob = proj_dir / "big_stream.mp4"
+    total_size = 3_500_000
+    big_blob.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"A" * (total_size - 12))
+
+    # 2. Real 4s 1080p MP4 (if ffmpeg is available) for live HLS + smooth MP4 verification
+    ffmpeg_bin = find_ffmpeg_bin()
+    real_vid = proj_dir / "sample_1080p.mp4"
+    if ffmpeg_bin:
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30:duration=4",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+                "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+                str(real_vid),
+            ],
+            check=True,
+            timeout=20,
+        )
+
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        pin = app.state.auth.get_active_pairing()["pin"]
+        token = client.post("/api/auth/pair", json={"pin": pin, "device_name": "iPhone"}).json()["token"]
+        headers = {"X-AGY-Token": token}
+
+        # Open-ended Range must be capped at DEFAULT_OPEN_RANGE_CHUNK (2 MB)
+        r_open = client.get(
+            "/api/files/raw",
+            params={"path": str(big_blob), "project_id": "proj-vid"},
+            headers={**headers, "Range": "bytes=0-"},
+        )
+        assert r_open.status_code == 206
+        assert len(r_open.content) == DEFAULT_OPEN_RANGE_CHUNK
+        assert r_open.headers["content-range"] == f"bytes 0-{DEFAULT_OPEN_RANGE_CHUNK - 1}/{total_size}"
+
+        if ffmpeg_bin and real_vid.exists():
+            # Video info reports HLS capability
+            info = client.get(
+                "/api/files/info",
+                params={"path": str(real_vid), "project_id": "proj-vid"},
+                headers=headers,
+            ).json()
+            assert info["kind"] == "video"
+            assert info["video_hls_available"] is True
+
+            # Start HLS live-slicing -> first 2s segment ready immediately
+            hls_resp = client.post(
+                "/api/preview/video/hls",
+                json={"path": str(real_vid), "project_id": "proj-vid"},
+                headers=headers,
+            )
+            assert hls_resp.status_code == 200
+            hls_data = hls_resp.json()
+            assert hls_data["kind"] == "hls"
+            assert hls_data["ready_segments"] >= 1
+            ticket = hls_data["ticket"]
+
+            # Playlist served as application/vnd.apple.mpegurl without requiring device token
+            m3u8 = client.get(hls_data["url"])
+            assert m3u8.status_code == 200
+            assert "mpegurl" in m3u8.headers["content-type"].lower()
+            assert "#EXTM3U" in m3u8.text
+            assert "seg_00000.ts" in m3u8.text
+
+            # First 2-second TS segment begins with MPEG-TS sync byte 0x47
+            seg0 = client.get(f"/api/preview/hls/{ticket}/seg_00000.ts")
+            assert seg0.status_code == 200
+            assert seg0.headers["content-type"].startswith("video/mp2t")
+            assert len(seg0.content) > 1000
+            assert seg0.content[0] == 0x47
+
+            # Traversal / arbitrary asset names strictly rejected with 403
+            bad_asset = client.get(f"/api/preview/hls/{ticket}/secret.txt")
+            assert bad_asset.status_code == 403
+
+            # Desktop fallback smooth 720p MP4 streams with 206 Range
+            smooth_resp = client.get(
+                "/api/files/video/smooth",
+                params={"path": str(real_vid), "project_id": "proj-vid"},
+                headers={**headers, "Range": "bytes=0-63"},
+            )
+            assert smooth_resp.status_code == 206
+            assert smooth_resp.headers["content-type"].startswith("video/mp4")
+            assert len(smooth_resp.content) == 64
+            assert b"ftyp" in smooth_resp.content
+
+            # Video poster thumbnail via /api/files/raw?thumb=1 returns valid JPEG
+            vthumb = client.get(
+                "/api/files/raw",
+                params={"path": str(real_vid), "project_id": "proj-vid", "thumb": "1"},
+                headers=headers,
+            )
+            assert vthumb.status_code == 200
+            assert vthumb.headers["content-type"].startswith("image/jpeg")
+            assert vthumb.content[:3] == b"\xff\xd8\xff"
+
+            # Single-RTT bundled open endpoint returns info + native ticket in 1 call
+            open_resp = client.post(
+                "/api/preview/video/open",
+                json={"path": str(real_vid), "project_id": "proj-vid", "prefer_hls": True},
+                headers=headers,
+            )
+            assert open_resp.status_code == 200
+            open_data = open_resp.json()
+            assert open_data["info"]["kind"] == "video"
+            assert open_data["native_url"].startswith("/api/preview/raw/")
+
+
+def test_workflow_root_id_subagent_blocked_and_deep_sync_prunes_orphans(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Ensure run_workflow subagents (only rootConversationId != id, no parentConversationId)
+    are skipped by hooks/lists, and full deep_sync prunes stale orphan subagents without
+    re-inserting historical brain/ subagent folders."""
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+    monkeypatch.setattr("app.main.is_localhost_request", lambda _req: True)
+
+    cfg = _make_test_settings(tmp_path)
+    proj_dir = tmp_path / "demo_analytics"
+    proj_dir.mkdir()
+    (cfg.projects_dir / "proj-demo.json").write_text(
+        json.dumps(
+            {
+                "id": "proj-demo",
+                "name": "demo-research-analytics",
+                "projectResources": {"resources": [{"folderUri": f"file://{proj_dir}"}]},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # Create disk transcripts for 1 real root conversation + 2 historical workflow subagents
+    for cid, prompt in (
+        ("conv-root-1", "研究数据筛选与统计分析主任务"),
+        ("conv-wf-stale", "你是批量数据抽取专员，历史残留在库里的子任务"),
+        ("conv-wf-disk-orphan", "你是仅存在于 brain/ 磁盘目录的历史子任务"),
+    ):
+        logs_dir = cfg.brain_dir / cid / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True)
+        (logs_dir / "transcript.jsonl").write_text(
+            json.dumps(
+                {
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": "2026-12-04T12:00:00Z",
+                    "content": f"<USER_REQUEST>\n{prompt}\n</USER_REQUEST>",
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    app = create_app(cfg)
+
+    # Simulate legacy stale subagent already sitting in SQLite under proj-demo with empty parent_id
+    app.state.store.merge_live_conversations(
+        [
+            {
+                "id": "conv-wf-stale",
+                "metadata": {"projectId": "proj-demo", "createTime": "2026-12-04T18:00:00Z"},
+                "annotations": {"title": "残留子任务"},
+                "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-04T18:05:00Z"},
+            }
+        ]
+    )
+
+    async def fake_list_live(
+        *, page_size: int = 100, max_pages: int = 5, include_archived: bool = False, timeout: float = 15.0
+    ):
+        app.state.bridge.last_list_was_complete = True
+        return [
+            {
+                "id": "conv-root-1",
+                "metadata": {
+                    "projectId": "proj-demo",
+                    "rootConversationId": "conv-root-1",
+                    "createTime": "2026-12-04T12:00:00Z",
+                },
+                "annotations": {"title": "研究数据分析主会话"},
+                "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-04T19:10:00Z"},
+            }
+        ]
+
+    async def fake_get_live(cid: str, *, timeout: float = 15.0):
+        if cid == "conv-wf-new":
+            return {
+                "id": "conv-wf-new",
+                "metadata": {
+                    "projectId": "proj-demo",
+                    "rootConversationId": "conv-root-1",
+                    "createTime": "2026-12-05T10:00:00Z",
+                },
+                "annotations": {},
+                "state": {"summary": "你是新派发的 workflow 子智能体", "runState": "RUN_STATE_RUNNING"},
+            }
+        return {}
+
+    monkeypatch.setattr(app.state.bridge, "list_conversations_live", fake_list_live)
+    monkeypatch.setattr(app.state.bridge, "get_conversation_live", fake_get_live)
+
+    with TestClient(app) as client:
+        pin = app.state.auth.get_active_pairing()["pin"]
+        token = client.post("/api/auth/pair", json={"pin": pin, "device_name": "iPhone"}).json()["token"]
+        headers = {"X-AGY-Token": token}
+
+        # 1. New run_workflow subagent (only rootConversationId != id) triggers activity & stop hooks
+        act = client.post("/api/hooks/activity", json={"conversation_id": "conv-wf-new"})
+        assert act.status_code == 200
+        assert act.json().get("skipped") == "subagent"
+
+        stp = client.post(
+            "/api/hooks/stop",
+            json={"conversation_id": "conv-wf-new", "fully_idle": True},
+        )
+        assert stp.status_code == 200
+        assert stp.json().get("skipped") == "subagent"
+        assert client.get("/api/events/pending", headers=headers).json()["unread_count"] == 0
+        assert app.state.store.get_conversation("conv-wf-new") is None
+
+        # 2. Re-inject a stale subagent row and verify full deep_sync prunes it cleanly
+        app.state.store.merge_live_conversations(
+            [
+                {
+                    "id": "conv-wf-stale",
+                    "metadata": {"projectId": "proj-demo", "createTime": "2026-12-04T18:00:00Z"},
+                    "annotations": {"title": "残留子任务"},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-04T18:05:00Z"},
+                }
+            ]
+        )
+        sync_resp = client.post("/api/system/sync?deep=true", headers=headers)
+        assert sync_resp.status_code == 200
+        assert sync_resp.json()["pruned_stale"] >= 1
+
+        convs = client.get("/api/conversations", headers=headers).json()["conversations"]
+        ids = [c["id"] for c in convs]
+        assert ids == ["conv-root-1"]
+
+        grouped = client.get("/api/projects/grouped", headers=headers).json()["groups"]
+        assert len(grouped) == 1
+        assert grouped[0]["project_name"] == "demo-research-analytics"
+        assert grouped[0]["total_count"] == 1
+        assert grouped[0]["conversations"][0]["id"] == "conv-root-1"
+
+
+def test_in_chat_model_switch_and_active_subagent_tracking(tmp_path: Path, monkeypatch) -> None:
+    """Verify in-chat model switching (`--as-user --model=...` + fallback) and real-time
+    active_subagents reporting inside parent conversation `/steps`."""
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+    monkeypatch.setattr("app.main.is_localhost_request", lambda _req: True)
+
+    cfg = _make_test_settings(tmp_path)
+    # Parent transcript spawning a named subagent role
+    parent_logs = cfg.brain_dir / "conv-parent" / ".system_generated" / "logs"
+    parent_logs.mkdir(parents=True)
+    (parent_logs / "transcript.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-05T10:00:00Z",
+                        "content": "<USER_REQUEST>\n分析仪表盘首屏设计\n</USER_REQUEST>",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-05T10:00:05Z",
+                        "model": "claude-opus-5-5-high",
+                        "tool_calls": [
+                            {
+                                "name": "invoke_subagent",
+                                "args": {
+                                    "Role": '"UI首屏方案一 视觉审查"',
+                                    "Model": '"claude-opus-5-5-high"',
+                                    "TypeName": '"self"',
+                                },
+                            }
+                        ],
+                    }
+                ),
+                json.dumps(
+                    {
+                        "step_index": 2,
+                        "type": "GENERIC",
+                        "created_at": "2026-12-05T10:00:06Z",
+                        "content": 'Created the following subagent:\n{\n  "conversationId": "conv-child-1"\n}',
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Child transcript showing real-time activity + model
+    child_logs = cfg.brain_dir / "conv-child-1" / ".system_generated" / "logs"
+    child_logs.mkdir(parents=True)
+    (child_logs / "transcript.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-05T10:00:06Z",
+                        "content": "<USER_REQUEST>\n执行首屏方案一\n</USER_REQUEST>",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-05T10:00:10Z",
+                        "model": "claude-opus-5-5-high",
+                        "tool_calls": [
+                            {"name": "read_file", "args": {"Path": '"/tmp/dashboard_preview_1440.png"'}}
+                        ],
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    app = create_app(cfg)
+
+    async def fake_get_live(cid: str, *, timeout: float = 15.0):
+        if cid == "conv-child-1":
+            return {
+                "id": "conv-child-1",
+                "metadata": {
+                    "rootConversationId": "conv-parent",
+                    "createTime": "2026-12-05T10:00:06Z",
+                },
+                "annotations": {},
+                "state": {"runState": "RUN_STATE_RUNNING"},
+            }
+        return {
+            "id": cid,
+            "metadata": {"rootConversationId": cid},
+            "state": {"runState": "RUN_STATE_RUNNING"},
+        }
+
+    sent_calls: list[dict] = []
+
+    async def fake_send_message(conversation_id: str, prompt_text: str, *, title=None, model=None):
+        sent_calls.append(
+            {"conversation_id": conversation_id, "prompt_text": prompt_text, "model": model}
+        )
+        return {"ok": True, "conversation_id": conversation_id, "model": model, "as_user": bool(model)}
+
+    monkeypatch.setattr(app.state.bridge, "get_conversation_live", fake_get_live)
+    monkeypatch.setattr(app.state.bridge, "send_message", fake_send_message)
+
+    with TestClient(app) as client:
+        pin = app.state.auth.get_active_pairing()["pin"]
+        token = client.post("/api/auth/pair", json={"pin": pin, "device_name": "iPhone"}).json()["token"]
+        headers = {"X-AGY-Token": token}
+
+        # 1. Subagent activity hook registers it under parent without polluting main list
+        act = client.post("/api/hooks/activity", json={"conversation_id": "conv-child-1"})
+        assert act.status_code == 200
+        assert act.json().get("skipped") == "subagent"
+
+        steps = client.get("/api/conversations/conv-parent/steps", headers=headers).json()
+        subs = steps.get("active_subagents") or []
+        assert len(subs) == 1
+        assert subs[0]["id"] == "conv-child-1"
+        assert subs[0]["title"] == "UI首屏方案一 视觉审查"
+        assert subs[0]["model"] == "claude-opus-5-5-high"
+        assert "dashboard_preview_1440.png" in subs[0]["status_label"]
+
+        # 2. Subagent stop hook clears it immediately from active_subagents
+        stp = client.post(
+            "/api/hooks/stop",
+            json={"conversation_id": "conv-child-1", "fully_idle": True},
+        )
+        assert stp.status_code == 200
+        assert stp.json().get("skipped") == "subagent"
+
+        # Mark child idle in fake_get_live so transcript rediscovery also sees it stopped
+        async def fake_get_live_idle(cid: str, *, timeout: float = 15.0):
+            return {"id": cid, "metadata": {"rootConversationId": "conv-parent"}, "state": {"runState": "RUN_STATE_IDLE"}}
+
+        monkeypatch.setattr(app.state.bridge, "get_conversation_live", fake_get_live_idle)
+        steps_after = client.get("/api/conversations/conv-parent/steps", headers=headers).json()
+        assert steps_after.get("active_subagents") == []
+
+        # 3. Sending a message with an explicit `model` forwards it cleanly to DesktopBridge
+        msg_resp = client.post(
+            "/api/conversations/conv-parent/messages",
+            headers=headers,
+            json={"content": "请改用 Opus 继续完善", "model": "claude-opus-5-5-high"},
+        )
+        assert msg_resp.status_code == 200
+        assert len(sent_calls) == 1
+        assert sent_calls[0]["model"] == "claude-opus-5-5-high"
+        assert sent_calls[0]["prompt_text"] == "请改用 Opus 继续完善"
+
+
+def test_hls_event_ext_x_start_and_media_head_support(tmp_path: Path, monkeypatch) -> None:
+    """Verify HEAD support on media/HLS endpoints and #EXT-X-START injection for live EVENT playlists."""
+    cfg = _make_test_settings(tmp_path)
+    proj_dir = tmp_path / "demo_video_proj"
+    proj_dir.mkdir(parents=True)
+    vid_file = proj_dir / "sample.mp4"
+    vid_file.write_bytes(b"\x00" * (1024 * 64))
+
+    hls_dir = cfg.thumbs_dir / "video_cache" / "hls_test_event"
+    hls_dir.mkdir(parents=True)
+    (hls_dir / "seg_00000.ts").write_bytes(b"\x47" * 188 * 10)
+    (hls_dir / "seg_00001.ts").write_bytes(b"\x47" * 188 * 10)
+    (hls_dir / "index.m3u8").write_text(
+        "#EXTM3U\n"
+        "#EXT-X-VERSION:6\n"
+        "#EXT-X-TARGETDURATION:2\n"
+        "#EXT-X-MEDIA-SEQUENCE:0\n"
+        "#EXT-X-PLAYLIST-TYPE:EVENT\n"
+        "#EXT-X-INDEPENDENT-SEGMENTS\n"
+        "#EXTINF:2.000000,\n"
+        "seg_00000.ts\n"
+        "#EXTINF:2.000000,\n"
+        "seg_00001.ts\n",
+        encoding="utf-8",
+    )
+
+    # Register project so vid_file is whitelisted
+    (cfg.projects_dir / "demo_video_proj.json").write_text(
+        json.dumps(
+            {
+                "id": "demo_video_proj",
+                "name": "Demo Video",
+                "projectResources": {"resources": [{"folderUri": f"file://{proj_dir}"}]},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    app = create_app(cfg)
+    monkeypatch.setattr(
+        "app.video_stream.VideoTranscodeManager.start_or_get_hls",
+        lambda self, src, wait_first_segment_sec=6.0: {
+            "job_key": "test_event",
+            "job_dir": hls_dir,
+            "state": "transcoding",
+            "ready_segments": 2,
+        },
+    )
+
+    with TestClient(app) as client:
+        pin = app.state.auth.get_active_pairing()["pin"]
+        token = client.post("/api/auth/pair", json={"pin": pin, "device_name": "iPhone"}).json()["token"]
+        headers = {"X-AGY-Token": token}
+
+        # Issue HLS stream via /api/preview/video/hls
+        res = client.post(
+            "/api/preview/video/hls",
+            headers=headers,
+            json={"path": str(vid_file), "project_id": "demo_video_proj"},
+        )
+        assert res.status_code == 200
+        hls_url = res.json()["url"]
+        seg_url = hls_url.replace("index.m3u8", "seg_00000.ts")
+
+        # In-progress EVENT playlist must inject #EXT-X-START:TIME-OFFSET=0 so iOS starts at t=0
+        m3u8_get = client.get(hls_url)
+        assert m3u8_get.status_code == 200
+        assert "#EXT-X-START:TIME-OFFSET=0,PRECISE=YES" in m3u8_get.text
+        assert "no-store" in m3u8_get.headers.get("cache-control", "")
+
+        # HEAD on m3u8, .ts, /api/files/raw, and /api/preview/raw must NOT return 405
+        m3u8_head = client.head(hls_url)
+        assert m3u8_head.status_code == 200
+        assert int(m3u8_head.headers.get("content-length", "0")) == len(m3u8_get.content)
+
+        seg_head = client.head(seg_url)
+        assert seg_head.status_code == 200
+        assert seg_head.headers.get("accept-ranges") == "bytes"
+
+        raw_head = client.head(
+            "/api/files/raw",
+            params={"path": str(vid_file), "project_id": "demo_video_proj"},
+            headers={**headers, "Range": "bytes=0-1023"},
+        )
+        assert raw_head.status_code == 206
+        assert raw_head.headers.get("content-length") == "1024"
+
+        ticket_resp = client.post(
+            "/api/preview/ticket",
+            headers=headers,
+            json={"path": str(vid_file), "project_id": "demo_video_proj", "mode": "raw"},
+        )
+        assert ticket_resp.status_code == 200
+        raw_ticket_head = client.head(
+            ticket_resp.json()["url"],
+            headers={"Range": "bytes=0-511"},
+        )
+        assert raw_ticket_head.status_code == 206
+        assert raw_ticket_head.headers.get("content-length") == "512"
+
+
+
+
+
 
 
 

@@ -2,6 +2,25 @@
 
 All notable changes to **Antigravity Mobile Remote** are documented in this file.
 
+## [v1.5.0] - 2026-12-05
+
+### Highlights & Upgrades
+- **Zero-Bloat Multi-Modal Media Preview & Apple Silicon 540p HLS Live Streaming (`media_preview.py`, `video_stream.py`, `MediaPreviewSheet.tsx`)**:
+  - Added lazy-loaded Liquid Glass preview sheet (`6.38 KB` gzip chunk, zero new npm/pip dependencies) across AI replies, attachment bubbles, and modified files: supports images/HEIC, Mac-rendered PDF pages (`pdftoppm`/`pdfinfo` Scheme A with 260-page LRU cache), sandboxed HTML previews with relative sibling assets via ephemeral tickets, and audio/video playback.
+  - Built Apple Silicon `h264_videotoolbox` + `aac_at` **540p (960px) 24fps `650k` 2s independent-segment HLS** (`~720 kbps` total, 3.5× smaller than 720p and safely under mobile Cloudflare Tunnel throughput, generating 2 segments in `~0.6s`) plus single-RTT `/api/preview/video/open`, `<1ms` fast-path file auth, `2 MB` capped HTTP `206` Range streaming, background single-flight prewarm for the first large video in a new reply, `GET + HEAD` route support, and automatic `#EXT-X-START:TIME-OFFSET=0,PRECISE=YES` injection on in-progress `EVENT` playlists so iOS AVFoundation always starts at `0:00`.
+  - Eliminated Frame-0 raw MP4 hijacking via strict `loadedPath === path` gating and introduced an isolated `ManagedVideoPlayer` that synchronously runs `pause(); removeAttribute("src"); load()` on close/switch to abort zombie iOS `.ts` downloads immediately, with a crisp one-tap Play fallback when iOS blocks unmuted async autoplay.
+- **Scheme A Bottom Liquid Glass Media Gallery (`markdown.ts`, `MarkdownBlock.tsx`, `index.css`)**:
+  - Kept prose clean with compact inline media chips while automatically rendering a deduplicated 1-column / 2-column 4:3 Liquid Glass thumbnail gallery (with cached JPEG image/video posters and frosted play badges) below each assistant reply.
+- **In-Chat Model Switching, Live Subagent Cards & Minimalist `+` Composer (`desktop_bridge.py`, `subagent_tracker.py`, `ModelPickerSheet.tsx`, `ChatView.tsx`)**:
+  - Enabled switching models directly inside any active conversation via Sidecar-native `agentapi send-message --as-user --model=<id>`.
+  - Added real-time parent-scoped active subagent tracking (top-bar `· N subagents running` badge + nested running subagent cards in the live progress panel) and consolidated Photos / Files / Skills into a minimalist `+` popover next to the model picker pill and circular SVG context progress ring.
+- **Root-Cause Subagent Leak Fix (`store.py`, `main.py`)**:
+  - Extended `extract_parent_conversation_id()` to catch `run_workflow` children via `rootConversationId != id`, restricted online `sync_transcripts(only_existing=True)` from re-inserting orphan `brain/` subagent folders, and added authoritative `deep_sync()` pruning to keep mobile lists 1:1 aligned with desktop.
+- **Seamless Wi-Fi ↔ 5G Handoff & Zero-502 Keep-Alive (`run.py`, `main.py`, `api.ts`, `App.tsx`, `ChatView.tsx`, `sw.js`)**:
+  - Raised Uvicorn `timeout_keep_alive=120` (exceeding `cloudflared`'s 90s origin pool timeout) to eliminate intermittent `http: server closed idle connection` 502 drops.
+  - Upgraded both SSE streams to flush an immediate initial `event: ping` and use strict wall-clock 8-second heartbeats (immune to desktop LS latency drift).
+  - Unified frontend SSE management under `createResilientEventSource` with a 2.8s silent handoff grace window (zero "Reconnecting" flicker on normal Wi-Fi ↔ 5G switches), 6.5s hung-`CONNECTING` fast recovery, 350ms post-`online` route-settle debounce, exponential backoff, and deduplicated `visibilitychange`/`pageshow` wakes; bumped Service Worker to `agy-mobile-shell-v12.18` (16/16 backend tests passing).
+
 ## [v1.4.0] - 2026-12-05
 
 ### Highlights & Upgrades

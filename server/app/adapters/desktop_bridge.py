@@ -36,6 +36,7 @@ class DesktopBridge:
         self._ls_status_cache: Optional[dict[str, Any]] = None
         self._ls_status_cache_ts: float = 0.0
         self._ls_status_cache_addr: str = ""
+        self.last_list_was_complete: bool = False
 
     def _ls_headers_and_base(self) -> tuple[str, dict[str, str]]:
         addr, csrf = self.settings.get_ls_credentials()
@@ -138,6 +139,7 @@ class DesktopBridge:
     ) -> list[dict[str, Any]]:
         all_items: list[dict[str, Any]] = []
         page_token = ""
+        self.last_list_was_complete = False
         for _ in range(max_pages):
             body: dict[str, Any] = {
                 "pageSize": min(max(page_size, 1), 100),
@@ -153,6 +155,7 @@ class DesktopBridge:
                 all_items.extend(items)
             page_token = str(data.get("nextPageToken") or "")
             if not page_token or not items:
+                self.last_list_was_complete = True
                 break
         return all_items
 
@@ -202,8 +205,14 @@ class DesktopBridge:
         prompt_text: str,
         *,
         title: Optional[str] = None,
+        model: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Send a message to an existing desktop conversation via official `agentapi send-message`."""
+        """Send a message to an existing desktop conversation via official `agentapi send-message`.
+
+        When `model` is specified, uses the Sidecar-native `--as-user --model=<id>` mode to
+        switch models seamlessly inside the existing conversation (automatically falling back
+        to legacy agent message mode if `--as-user` is unavailable outside a Sidecar host).
+        """
         if not prompt_text.strip():
             raise DesktopBridgeError("发送内容不能为空")
 
@@ -213,6 +222,54 @@ class DesktopBridge:
             extra_env["ANTIGRAVITY_LS_ADDRESS"] = addr
         if csrf:
             extra_env["ANTIGRAVITY_CSRF_TOKEN"] = csrf
+
+        clean_model = (model or "").strip()
+        raw_body = prompt_text.strip()
+
+        async def _exec(cmd: list[str]) -> tuple[int, str, str]:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=clean_local_env(extra_env),
+            )
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=20.0)
+            except asyncio.TimeoutError:
+                proc.kill()
+                raise DesktopBridgeError("调用 agentapi send-message 超时（20s）")
+            return (
+                int(proc.returncode or 0),
+                stdout_b.decode("utf-8", errors="replace").strip(),
+                stderr_b.decode("utf-8", errors="replace").strip(),
+            )
+
+        # Sidecar native `--as-user --model=<id>`: real user turn with live in-chat model switching
+        if clean_model:
+            user_cmd = [
+                self.settings.agentapi_bin,
+                "send-message",
+                "--as-user",
+                f"--model={clean_model}",
+                conversation_id,
+                raw_body,
+            ]
+            rc, stdout_s, stderr_s = await _exec(user_cmd)
+            if rc == 0:
+                return {
+                    "ok": True,
+                    "conversation_id": conversation_id,
+                    "model": clean_model,
+                    "as_user": True,
+                    "stdout": stdout_s,
+                    "stderr": stderr_s,
+                }
+            # Only fall back if environment lacks sidecar `--as-user` privilege
+            err_lower = f"{stderr_s} {stdout_s}".lower()
+            if "sidecar" not in err_lower and "as-user" not in err_lower and "unknown flag" not in err_lower:
+                raise DesktopBridgeError(
+                    f"切换模型发送失败 (code={rc}): {stderr_s or stdout_s}"
+                )
 
         cmd = [self.settings.agentapi_bin, "send-message"]
         cmd.append(f"--title={title or 'MobileBridge'}")
@@ -225,34 +282,23 @@ class DesktopBridge:
             "> 附件：[文件名](file:///本地绝对路径)（仅当本次带有附件时附上此行）\n"
             "然后空一行正常作答]"
         )
-        body = prompt_text.strip()
+        body = raw_body
         if not body.startswith("[来自手机端]"):
             body = f"[来自手机端]\n{body}"
         if "[桌面端回显规范：" not in body and not body.endswith("/compact"):
             body = f"{body}{quote_hint}"
         cmd.extend([conversation_id, body])
 
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=clean_local_env(extra_env),
-        )
-        try:
-            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=20.0)
-        except asyncio.TimeoutError:
-            proc.kill()
-            raise DesktopBridgeError("调用 agentapi send-message 超时（20s）")
-
-        stdout_s = stdout_b.decode("utf-8", errors="replace").strip()
-        stderr_s = stderr_b.decode("utf-8", errors="replace").strip()
-        if proc.returncode != 0:
+        rc, stdout_s, stderr_s = await _exec(cmd)
+        if rc != 0:
             raise DesktopBridgeError(
-                f"agentapi send-message 失败 (code={proc.returncode}): {stderr_s or stdout_s}"
+                f"agentapi send-message 失败 (code={rc}): {stderr_s or stdout_s}"
             )
         return {
             "ok": True,
             "conversation_id": conversation_id,
+            "model": clean_model or None,
+            "as_user": False,
             "stdout": stdout_s,
             "stderr": stderr_s,
         }

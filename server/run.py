@@ -63,6 +63,9 @@ def main() -> None:
         log_level="info",
         access_log=True,
         timeout_graceful_shutdown=2,
+        # Keep origin HTTP/1.1 keep-alive sockets open longer than cloudflared's 90s pool timeout
+        # to eliminate intermittent "http: server closed idle connection" 502 drops.
+        timeout_keep_alive=120,
     )
 
 

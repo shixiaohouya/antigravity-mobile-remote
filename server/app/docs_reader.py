@@ -82,15 +82,17 @@ def _is_forbidden_secret(path: Path) -> bool:
     return False
 
 
-def read_safe_document(
+def resolve_authorized_path(
     raw_path: str,
     *,
     settings: Settings,
     conversation_id: str = "",
     project_folders: Optional[Iterable[str]] = None,
     allowed_exact_paths: Optional[Iterable[str]] = None,
-) -> dict[str, Any]:
-    """Read a whitelisted Markdown/text document associated with a conversation safely."""
+    allow_rules_skills_md: bool = False,
+    allow_mobile_inbox: bool = True,
+) -> Path:
+    """Resolve and authorize a local file path against the conversation/project whitelist."""
     resolved = normalize_requested_path(raw_path)
 
     if _is_forbidden_secret(resolved):
@@ -98,10 +100,6 @@ def read_safe_document(
 
     if not resolved.exists() or not resolved.is_file():
         raise HTTPException(status_code=404, detail="文件不存在或已被移动")
-
-    ext = resolved.suffix.lower()
-    if ext and ext not in ALLOWED_TEXT_EXTENSIONS and not resolved.name.lower().endswith(".example"):
-        raise HTTPException(status_code=415, detail=f"暂不支持在线预览该文件类型：{ext}")
 
     allowed_roots: list[Path] = []
     if conversation_id:
@@ -112,8 +110,10 @@ def read_safe_document(
                 allowed_roots.append(Path(folder).expanduser().resolve())
             except Exception:
                 pass
-    # Allow reading Antigravity rules/skills Markdown files referenced in conversation replies
-    if ext in (".md", ".markdown"):
+    if allow_mobile_inbox:
+        allowed_roots.append(settings.fallback_inbox_dir.resolve())
+    ext = resolved.suffix.lower()
+    if allow_rules_skills_md and ext in (".md", ".markdown"):
         allowed_roots.append((settings.antigravity_config_dir / "rules").resolve())
         allowed_roots.append((settings.antigravity_config_dir / "skills").resolve())
 
@@ -125,9 +125,47 @@ def read_safe_document(
             except Exception:
                 pass
 
-    authorized = resolved in exact_set or any(_is_within(resolved, root) for root in allowed_roots)
+    resolved_str = str(resolved)
+    in_mobile_inbox = allow_mobile_inbox and (
+        "/.mobile-inbox/" in resolved_str
+        or (
+            _is_within(resolved, settings.brain_dir.resolve())
+            and "/.user_uploaded/" in resolved_str
+        )
+    )
+    authorized = (
+        resolved in exact_set
+        or in_mobile_inbox
+        or any(_is_within(resolved, root) for root in allowed_roots)
+    )
     if not authorized:
         raise HTTPException(status_code=403, detail="该文件不在当前会话可访问范围内")
+
+    return resolved
+
+
+def read_safe_document(
+    raw_path: str,
+    *,
+    settings: Settings,
+    conversation_id: str = "",
+    project_folders: Optional[Iterable[str]] = None,
+    allowed_exact_paths: Optional[Iterable[str]] = None,
+) -> dict[str, Any]:
+    """Read a whitelisted Markdown/text document associated with a conversation safely."""
+    resolved = resolve_authorized_path(
+        raw_path,
+        settings=settings,
+        conversation_id=conversation_id,
+        project_folders=project_folders,
+        allowed_exact_paths=allowed_exact_paths,
+        allow_rules_skills_md=True,
+        allow_mobile_inbox=True,
+    )
+
+    ext = resolved.suffix.lower()
+    if ext and ext not in ALLOWED_TEXT_EXTENSIONS and not resolved.name.lower().endswith(".example"):
+        raise HTTPException(status_code=415, detail=f"暂不支持在线预览该文件类型：{ext}")
 
     size = resolved.stat().st_size
     truncated = size > MAX_TEXT_READ_BYTES

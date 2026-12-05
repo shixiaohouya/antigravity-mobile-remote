@@ -37,21 +37,41 @@ export function formatRelativeTime(
 export function prettifyModel(slug: string | null | undefined): string {
   if (!slug) return "Antigravity";
   const s = slug.toLowerCase();
+  const effortMap: Record<string, string> = {
+    xhigh: "XHigh",
+    high: "High",
+    medium: "Medium",
+    low: "Low",
+  };
+  const suffix = effortMap[s.split("-").pop() || ""] || "";
+
   if (s.includes("gemini-4-neon")) {
-    const eff = s.split("-").pop() || "";
-    const map: Record<string, string> = {
-      xhigh: "XHigh",
-      high: "High",
-      medium: "Medium",
-      low: "Low",
-    };
-    return `Gemini 4 Neon${map[eff] ? ` · ${map[eff]}` : ""}`;
+    return `Gemini 4 Neon${suffix ? ` ${suffix}` : ""}`;
   }
-  if (s.includes("gemini-4-carbon")) return "Gemini 4 Carbon";
-  if (s.includes("gemini-4-hydrogen")) return "Gemini 4 Hydrogen";
-  if (s.includes("claude-opus")) return "Claude Opus 5.5";
-  if (s.includes("claude-sonnet")) return "Claude Sonnet 5.5";
+  if (s.includes("gemini-4-carbon")) {
+    return `Gemini 4 Carbon${suffix ? ` ${suffix}` : ""}`;
+  }
+  if (s.includes("gemini-4-hydrogen")) {
+    return `Gemini 4 Hydrogen${suffix ? ` ${suffix}` : ""}`;
+  }
+  if (s.includes("gemini-pro-orchestrator-neon")) return "Orchestrator Neon";
+  if (s.includes("gemini-pro-orchestrator-argon")) return "Orchestrator Argon";
+  if (s.includes("gemini-pro-orchestrator")) return "Orchestrator Carbon";
+  if (s.includes("claude-opus-5-5") || s.includes("claude-opus")) {
+    return `Claude Opus 5.5${suffix ? ` ${suffix}` : ""}`;
+  }
+  if (s.includes("claude-sonnet-5-5") || s.includes("claude-sonnet")) {
+    return `Claude Sonnet 5.5${suffix ? ` ${suffix}` : ""}`;
+  }
   return slug;
+}
+
+export function formatElapsedCompact(totalSeconds: number): string {
+  const sec = Math.max(0, Math.floor(totalSeconds));
+  if (sec < 60) return `${sec}s`;
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${mins}m${String(rem).padStart(2, "0")}s`;
 }
 
 export function formatBytes(bytes: number): string {

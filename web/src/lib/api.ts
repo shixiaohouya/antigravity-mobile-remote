@@ -8,9 +8,11 @@ import type {
   ConversationItem,
   DocumentContentPayload,
   FaceIdStatusPayload,
+  FileInfoPayload,
   FilesDiffPayload,
   ModelItem,
   PendingApprovalItem,
+  PreviewTicketPayload,
   ProjectConversationGroup,
   ProjectItem,
   PushConfigPayload,
@@ -18,6 +20,8 @@ import type {
   StepsPayload,
   SystemStatus,
   UploadedAttachment,
+  VideoHlsPayload,
+  VideoOpenPayload,
 } from "../types";
 import { getActiveLang, translate, type Lang } from "./i18n";
 
@@ -180,6 +184,204 @@ export function withAuthToken(url: string): string {
   return `${url}${sep}token=${encodeURIComponent(token)}`;
 }
 
+function createResilientEventSource(config: {
+  buildUrl: () => string;
+  attachListeners: (es: EventSource, markAlive: () => void) => void;
+  onStateChange?: (state: ConnectionState) => void;
+  onReconnected?: (wasVisibleDisconnect: boolean) => void;
+}): () => void {
+  const CONNECT_TIMEOUT_MS = 6_500;
+  const STALL_WATCHDOG_MS = 18_500;
+  const UI_RECONNECT_GRACE_MS = 2_800;
+  const BACKOFF_STEPS_MS = [450, 900, 1800, 3500];
+
+  let closed = false;
+  let es: EventSource | null = null;
+  let reconnectTimer: number | null = null;
+  let connectTimer: number | null = null;
+  let graceTimer: number | null = null;
+  let netSettleTimer: number | null = null;
+  let lastBeat = Date.now();
+  let hasConnectedOnce = false;
+  let needsReconnectSync = false;
+  let visibleDisconnected = false;
+  let retryAttempt = 0;
+
+  const clearTimer = (id: number | null) => {
+    if (id !== null) window.clearTimeout(id);
+    return null;
+  };
+
+  const scheduleVisibleReconnecting = () => {
+    if (closed || visibleDisconnected || graceTimer !== null) return;
+    graceTimer = window.setTimeout(() => {
+      graceTimer = null;
+      if (!closed && document.visibilityState === "visible") {
+        visibleDisconnected = true;
+        config.onStateChange?.("reconnecting");
+      }
+    }, UI_RECONNECT_GRACE_MS);
+  };
+
+  const closeCurrentSocket = () => {
+    connectTimer = clearTimer(connectTimer);
+    if (es) {
+      try {
+        es.close();
+      } catch {
+        // ignore
+      }
+      es = null;
+    }
+  };
+
+  const scheduleReconnect = (delayMs?: number) => {
+    if (closed) return;
+    reconnectTimer = clearTimer(reconnectTimer);
+    const base =
+      delayMs !== undefined
+        ? delayMs
+        : BACKOFF_STEPS_MS[Math.min(retryAttempt, BACKOFF_STEPS_MS.length - 1)];
+    const jitter = delayMs !== undefined ? 0 : Math.floor(Math.random() * 250);
+    retryAttempt = Math.min(retryAttempt + 1, BACKOFF_STEPS_MS.length);
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      if (!closed && document.visibilityState === "visible") {
+        connect();
+      }
+    }, base + jitter);
+  };
+
+  const connect = () => {
+    if (closed || document.visibilityState !== "visible") return;
+    reconnectTimer = clearTimer(reconnectTimer);
+    closeCurrentSocket();
+
+    const nextEs = new EventSource(config.buildUrl());
+    es = nextEs;
+
+    // Guard against iOS Wi-Fi <-> 5G hung sockets stuck in EventSource.CONNECTING
+    connectTimer = window.setTimeout(() => {
+      connectTimer = null;
+      if (closed || es !== nextEs) return;
+      if (nextEs.readyState !== EventSource.OPEN) {
+        if (hasConnectedOnce) needsReconnectSync = true;
+        scheduleVisibleReconnecting();
+        closeCurrentSocket();
+        scheduleReconnect();
+      }
+    }, CONNECT_TIMEOUT_MS);
+
+    const markAlive = () => {
+      if (closed || es !== nextEs) return;
+      lastBeat = Date.now();
+      connectTimer = clearTimer(connectTimer);
+      graceTimer = clearTimer(graceTimer);
+      retryAttempt = 0;
+      const wasVisible = visibleDisconnected;
+      visibleDisconnected = false;
+      config.onStateChange?.("connected");
+      if (hasConnectedOnce && needsReconnectSync) {
+        needsReconnectSync = false;
+        config.onReconnected?.(wasVisible);
+      }
+      hasConnectedOnce = true;
+    };
+
+    nextEs.onopen = () => {
+      markAlive();
+    };
+
+    nextEs.addEventListener("ping", () => {
+      markAlive();
+    });
+
+    config.attachListeners(nextEs, markAlive);
+
+    nextEs.onerror = () => {
+      if (closed || es !== nextEs) return;
+      if (hasConnectedOnce) needsReconnectSync = true;
+      scheduleVisibleReconnecting();
+      closeCurrentSocket();
+      // If browser explicitly reports offline, let the `online` event reconnect cleanly
+      // (with a gentle fallback poll in case iOS skips firing `online`).
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        scheduleReconnect(2500);
+        return;
+      }
+      scheduleReconnect();
+    };
+  };
+
+  connect();
+
+  // Heartbeat watchdog: server sends wall-clock ping every 8s; 18.5s silence means half-open TCP stall
+  const watchdog = window.setInterval(() => {
+    if (closed || document.visibilityState !== "visible") return;
+    if (es && es.readyState === EventSource.OPEN && Date.now() - lastBeat > STALL_WATCHDOG_MS) {
+      if (hasConnectedOnce) needsReconnectSync = true;
+      scheduleVisibleReconnecting();
+      closeCurrentSocket();
+      retryAttempt = 0;
+      connect();
+    }
+  }, 2500);
+
+  const triggerNetworkHandoff = (forceRecycle: boolean) => {
+    if (closed || document.visibilityState !== "visible") return;
+    netSettleTimer = clearTimer(netSettleTimer);
+    // Wait 350ms for iOS route table + DNS handoff between Wi-Fi and 5G to finish before dialing
+    netSettleTimer = window.setTimeout(() => {
+      netSettleTimer = null;
+      if (closed || document.visibilityState !== "visible") return;
+      const freshlyAlive =
+        es !== null && es.readyState === EventSource.OPEN && Date.now() - lastBeat < 1500;
+      if (!forceRecycle && freshlyAlive) return;
+      if (hasConnectedOnce) needsReconnectSync = true;
+      scheduleVisibleReconnecting();
+      retryAttempt = 0;
+      connect();
+    }, 350);
+  };
+
+  const onOnline = () => {
+    triggerNetworkHandoff(true);
+  };
+
+  const onOffline = () => {
+    if (closed || document.visibilityState !== "visible") return;
+    if (hasConnectedOnce) needsReconnectSync = true;
+    scheduleVisibleReconnecting();
+    closeCurrentSocket();
+  };
+
+  const netInfo = (
+    navigator as Navigator & {
+      connection?: EventTarget;
+    }
+  ).connection;
+  const onNetChange = () => {
+    triggerNetworkHandoff(false);
+  };
+
+  window.addEventListener("online", onOnline);
+  window.addEventListener("offline", onOffline);
+  netInfo?.addEventListener?.("change", onNetChange);
+
+  return () => {
+    closed = true;
+    window.clearInterval(watchdog);
+    reconnectTimer = clearTimer(reconnectTimer);
+    connectTimer = clearTimer(connectTimer);
+    graceTimer = clearTimer(graceTimer);
+    netSettleTimer = clearTimer(netSettleTimer);
+    window.removeEventListener("online", onOnline);
+    window.removeEventListener("offline", onOffline);
+    netInfo?.removeEventListener?.("change", onNetChange);
+    closeCurrentSocket();
+  };
+}
+
 export const api = {
   async pair(payload: { pin?: string; qr_secret?: string; device_name: string }) {
     const resp = await fetch("/api/auth/pair", {
@@ -246,6 +448,108 @@ export const api = {
     if (params.conversation_id) sp.set("conversation_id", params.conversation_id);
     if (params.project_id) sp.set("project_id", params.project_id);
     return apiFetch<DocumentContentPayload>(`/api/files/content?${sp.toString()}`);
+  },
+
+  getFileInfo: (params: {
+    path: string;
+    conversation_id?: string;
+    project_id?: string;
+  }) => {
+    const sp = new URLSearchParams();
+    sp.set("path", params.path);
+    if (params.conversation_id) sp.set("conversation_id", params.conversation_id);
+    if (params.project_id) sp.set("project_id", params.project_id);
+    return apiFetch<FileInfoPayload>(`/api/files/info?${sp.toString()}`);
+  },
+
+  issuePreviewTicket: (payload: {
+    path: string;
+    conversation_id?: string;
+    project_id?: string;
+    mode?: "auto" | "html" | "raw";
+  }) =>
+    apiFetch<PreviewTicketPayload>("/api/preview/ticket", {
+      method: "POST",
+      body: JSON.stringify({
+        path: payload.path,
+        conversation_id: payload.conversation_id || "",
+        project_id: payload.project_id || "",
+        mode: payload.mode || "auto",
+      }),
+    }),
+
+  openVideoPreview: (payload: {
+    path: string;
+    conversation_id?: string;
+    project_id?: string;
+    prefer_hls?: boolean;
+  }) =>
+    apiFetch<VideoOpenPayload>("/api/preview/video/open", {
+      method: "POST",
+      body: JSON.stringify({
+        path: payload.path,
+        conversation_id: payload.conversation_id || "",
+        project_id: payload.project_id || "",
+        prefer_hls: payload.prefer_hls ?? true,
+      }),
+    }),
+
+  startVideoHls: (payload: {
+    path: string;
+    conversation_id?: string;
+    project_id?: string;
+  }) =>
+    apiFetch<VideoHlsPayload>("/api/preview/video/hls", {
+      method: "POST",
+      body: JSON.stringify({
+        path: payload.path,
+        conversation_id: payload.conversation_id || "",
+        project_id: payload.project_id || "",
+      }),
+    }),
+
+  buildSmoothVideoUrl: (params: {
+    path: string;
+    conversation_id?: string;
+    project_id?: string;
+  }) => {
+    const sp = new URLSearchParams();
+    sp.set("path", params.path);
+    if (params.conversation_id) sp.set("conversation_id", params.conversation_id);
+    if (params.project_id) sp.set("project_id", params.project_id);
+    return withAuthToken(`/api/files/video/smooth?${sp.toString()}`);
+  },
+
+  buildFileRawUrl: (params: {
+    path: string;
+    conversation_id?: string;
+    project_id?: string;
+    thumb?: boolean;
+    download?: boolean;
+  }) => {
+    const sp = new URLSearchParams();
+    sp.set("path", params.path);
+    if (params.conversation_id) sp.set("conversation_id", params.conversation_id);
+    if (params.project_id) sp.set("project_id", params.project_id);
+    if (params.thumb) sp.set("thumb", "1");
+    if (params.download) sp.set("download", "1");
+    return withAuthToken(`/api/files/raw?${sp.toString()}`);
+  },
+
+  buildPdfPageUrl: (params: {
+    path: string;
+    page: number;
+    dpi?: number;
+    conversation_id?: string;
+    project_id?: string;
+  }) => {
+    const sp = new URLSearchParams();
+    sp.set("path", params.path);
+    sp.set("page", String(params.page));
+    if (params.dpi) sp.set("dpi", String(params.dpi));
+    if (params.conversation_id) sp.set("conversation_id", params.conversation_id);
+    if (params.project_id) sp.set("project_id", params.project_id);
+    return withAuthToken(`/api/files/pdf/page?${sp.toString()}`);
   },
 
   getPushConfig: (endpoint?: string) => {
@@ -355,7 +659,7 @@ export const api = {
 
   sendMessage: (
     conversationId: string,
-    payload: { content: string; attachment_ids?: string[] }
+    payload: { content: string; attachment_ids?: string[]; model?: string }
   ) =>
     apiFetch<{ ok: boolean; conversation_id: string }>(
       `/api/conversations/${encodeURIComponent(conversationId)}/messages`,
@@ -397,102 +701,28 @@ export const api = {
     onUpdate: (payload: StepsPayload) => void,
     opts?: {
       onStateChange?: (state: ConnectionState) => void;
-      onReconnected?: () => void;
+      onReconnected?: (wasVisibleDisconnect: boolean) => void;
     }
   ): () => void {
-    let closed = false;
-    let es: EventSource | null = null;
-    let reconnectTimer: number | null = null;
-    let lastBeat = Date.now();
-    let hasConnectedOnce = false;
-
-    const connect = () => {
-      if (closed) return;
-      if (es) {
-        es.close();
-        es = null;
-      }
-      const afterStep = getAfterStep();
-      const url = withAuthToken(
-        `/api/conversations/${encodeURIComponent(conversationId)}/stream?after_step=${afterStep}`
-      );
-      const nextEs = new EventSource(url);
-      es = nextEs;
-      lastBeat = Date.now();
-
-      const markAlive = () => {
-        lastBeat = Date.now();
-        opts?.onStateChange?.("connected");
-      };
-
-      nextEs.onopen = () => {
-        if (closed) return;
-        markAlive();
-        if (hasConnectedOnce) {
-          opts?.onReconnected?.();
-        }
-        hasConnectedOnce = true;
-      };
-
-      nextEs.addEventListener("ping", () => {
-        if (!closed) markAlive();
-      });
-
-      nextEs.addEventListener("update", (ev) => {
-        if (closed) return;
-        markAlive();
-        try {
-          const parsed = JSON.parse((ev as MessageEvent).data) as StepsPayload;
-          onUpdate(parsed);
-        } catch {
-          // ignore malformed chunk
-        }
-      });
-
-      nextEs.onerror = () => {
-        if (closed) return;
-        opts?.onStateChange?.("reconnecting");
-        nextEs.close();
-        if (es === nextEs) es = null;
-        if (reconnectTimer) window.clearTimeout(reconnectTimer);
-        reconnectTimer = window.setTimeout(() => {
-          if (!closed && document.visibilityState === "visible") {
-            connect();
+    return createResilientEventSource({
+      buildUrl: () =>
+        withAuthToken(
+          `/api/conversations/${encodeURIComponent(conversationId)}/stream?after_step=${getAfterStep()}`
+        ),
+      attachListeners: (nextEs, markAlive) => {
+        nextEs.addEventListener("update", (ev) => {
+          markAlive();
+          try {
+            const parsed = JSON.parse((ev as MessageEvent).data) as StepsPayload;
+            onUpdate(parsed);
+          } catch {
+            // ignore malformed chunk
           }
-        }, 1200);
-      };
-    };
-
-    connect();
-
-    // Heartbeat watchdog: detect silent half-open TCP stalls when iPhone switches Wi-Fi <-> 5G
-    const watchdog = window.setInterval(() => {
-      if (closed || document.visibilityState !== "visible") return;
-      if (Date.now() - lastBeat > 19_000) {
-        opts?.onStateChange?.("reconnecting");
-        connect();
-      }
-    }, 4000);
-
-    const netInfo = (
-      navigator as Navigator & {
-        connection?: EventTarget;
-      }
-    ).connection;
-    const onNetChange = () => {
-      if (closed || document.visibilityState !== "visible") return;
-      opts?.onStateChange?.("reconnecting");
-      connect();
-    };
-    netInfo?.addEventListener?.("change", onNetChange);
-
-    return () => {
-      closed = true;
-      window.clearInterval(watchdog);
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
-      netInfo?.removeEventListener?.("change", onNetChange);
-      if (es) es.close();
-    };
+        });
+      },
+      onStateChange: opts?.onStateChange,
+      onReconnected: opts?.onReconnected,
+    });
   },
 
   getPendingEvents: () =>
@@ -537,145 +767,66 @@ export const api = {
     onApprovalResolved?: (data: { id: string; decision: string }) => void;
     onCleared?: () => void;
     onStateChange?: (state: ConnectionState) => void;
-    onReconnected?: () => void;
+    onReconnected?: (wasVisibleDisconnect: boolean) => void;
   }): () => void {
-    let closed = false;
-    let es: EventSource | null = null;
-    let reconnectTimer: number | null = null;
-    let lastBeat = Date.now();
-    let hasConnectedOnce = false;
-
-    const connect = () => {
-      if (closed) return;
-      if (es) {
-        es.close();
-        es = null;
-      }
-      const url = withAuthToken("/api/events/stream");
-      const nextEs = new EventSource(url);
-      es = nextEs;
-      lastBeat = Date.now();
-
-      const markAlive = () => {
-        lastBeat = Date.now();
-        handlers.onStateChange?.("connected");
-      };
-
-      nextEs.onopen = () => {
-        if (closed) return;
-        markAlive();
-        if (hasConnectedOnce) {
-          handlers.onReconnected?.();
-        }
-        hasConnectedOnce = true;
-      };
-
-      nextEs.addEventListener("ping", () => {
-        if (!closed) markAlive();
-      });
-
-      nextEs.addEventListener("init", (ev) => {
-        if (closed) return;
-        markAlive();
-        try {
-          handlers.onInit?.(JSON.parse((ev as MessageEvent).data));
-        } catch {
-          // ignore
-        }
-      });
-      nextEs.addEventListener("notification", (ev) => {
-        if (closed) return;
-        markAlive();
-        try {
-          handlers.onNotification?.(JSON.parse((ev as MessageEvent).data));
-        } catch {
-          // ignore
-        }
-      });
-      nextEs.addEventListener("notifications_read", (ev) => {
-        if (closed) return;
-        markAlive();
-        try {
-          handlers.onNotificationsRead?.(JSON.parse((ev as MessageEvent).data));
-        } catch {
-          // ignore
-        }
-      });
-      nextEs.addEventListener("conversation_state", (ev) => {
-        if (closed) return;
-        markAlive();
-        try {
-          handlers.onConversationState?.(JSON.parse((ev as MessageEvent).data));
-        } catch {
-          // ignore
-        }
-      });
-      nextEs.addEventListener("approval_request", (ev) => {
-        if (closed) return;
-        markAlive();
-        try {
-          handlers.onApprovalRequest?.(JSON.parse((ev as MessageEvent).data));
-        } catch {
-          // ignore
-        }
-      });
-      nextEs.addEventListener("approval_resolved", (ev) => {
-        if (closed) return;
-        markAlive();
-        try {
-          handlers.onApprovalResolved?.(JSON.parse((ev as MessageEvent).data));
-        } catch {
-          // ignore
-        }
-      });
-      nextEs.addEventListener("notifications_cleared", () => {
-        if (closed) return;
-        markAlive();
-        handlers.onCleared?.();
-      });
-
-      nextEs.onerror = () => {
-        if (closed) return;
-        handlers.onStateChange?.("reconnecting");
-        nextEs.close();
-        if (es === nextEs) es = null;
-        if (reconnectTimer) window.clearTimeout(reconnectTimer);
-        reconnectTimer = window.setTimeout(() => {
-          if (!closed && document.visibilityState === "visible") {
-            connect();
+    return createResilientEventSource({
+      buildUrl: () => withAuthToken("/api/events/stream"),
+      attachListeners: (nextEs, markAlive) => {
+        nextEs.addEventListener("init", (ev) => {
+          markAlive();
+          try {
+            handlers.onInit?.(JSON.parse((ev as MessageEvent).data));
+          } catch {
+            // ignore
           }
-        }, 1200);
-      };
-    };
-
-    connect();
-
-    const watchdog = window.setInterval(() => {
-      if (closed || document.visibilityState !== "visible") return;
-      if (Date.now() - lastBeat > 19_000) {
-        handlers.onStateChange?.("reconnecting");
-        connect();
-      }
-    }, 4000);
-
-    const netInfo = (
-      navigator as Navigator & {
-        connection?: EventTarget;
-      }
-    ).connection;
-    const onNetChange = () => {
-      if (closed || document.visibilityState !== "visible") return;
-      handlers.onStateChange?.("reconnecting");
-      connect();
-    };
-    netInfo?.addEventListener?.("change", onNetChange);
-
-    return () => {
-      closed = true;
-      window.clearInterval(watchdog);
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
-      netInfo?.removeEventListener?.("change", onNetChange);
-      if (es) es.close();
-    };
+        });
+        nextEs.addEventListener("notification", (ev) => {
+          markAlive();
+          try {
+            handlers.onNotification?.(JSON.parse((ev as MessageEvent).data));
+          } catch {
+            // ignore
+          }
+        });
+        nextEs.addEventListener("notifications_read", (ev) => {
+          markAlive();
+          try {
+            handlers.onNotificationsRead?.(JSON.parse((ev as MessageEvent).data));
+          } catch {
+            // ignore
+          }
+        });
+        nextEs.addEventListener("conversation_state", (ev) => {
+          markAlive();
+          try {
+            handlers.onConversationState?.(JSON.parse((ev as MessageEvent).data));
+          } catch {
+            // ignore
+          }
+        });
+        nextEs.addEventListener("approval_request", (ev) => {
+          markAlive();
+          try {
+            handlers.onApprovalRequest?.(JSON.parse((ev as MessageEvent).data));
+          } catch {
+            // ignore
+          }
+        });
+        nextEs.addEventListener("approval_resolved", (ev) => {
+          markAlive();
+          try {
+            handlers.onApprovalResolved?.(JSON.parse((ev as MessageEvent).data));
+          } catch {
+            // ignore
+          }
+        });
+        nextEs.addEventListener("notifications_cleared", () => {
+          markAlive();
+          handlers.onCleared?.();
+        });
+      },
+      onStateChange: handlers.onStateChange,
+      onReconnected: handlers.onReconnected,
+    });
   },
 };

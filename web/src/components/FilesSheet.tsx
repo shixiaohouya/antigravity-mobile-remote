@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 import { AnimatePresence, motion, useDragControls } from "framer-motion";
-import { Check, Copy, Eye, FileCode2, GitBranch, X } from "lucide-react";
-import type { FilesDiffPayload, ModifiedFile } from "../types";
+import { Check, Copy, Eye, FileCode2, FileText, Film, GitBranch, Globe, Image as ImageIcon, Music, X } from "lucide-react";
+import type { FilePreviewKind, FilesDiffPayload, ModifiedFile } from "../types";
 import { api } from "../lib/api";
 import { copyTextReliable } from "../lib/clipboard";
+import { classifyFileKind, isTextCopyableKind } from "../lib/fileKinds";
 import { useI18n } from "../lib/i18n";
 
 interface FilesSheetProps {
@@ -11,7 +12,7 @@ interface FilesSheetProps {
   onClose: () => void;
   conversationId: string;
   initialFiles: ModifiedFile[];
-  onPreviewFile?: (path: string, name: string) => void;
+  onPreviewFile?: (path: string, name: string, kind: FilePreviewKind) => void;
   onCopyFile?: (path: string, name: string) => Promise<boolean>;
   onToast?: (msg: string) => void;
 }
@@ -153,7 +154,36 @@ export function FilesSheet({
               </div>
             ) : (
               <div className="bg-white/88 rounded-2xl border border-white/95 shadow-[0_2px_12px_rgba(15,23,42,0.04)] divide-y divide-[#0F172A]/6">
-                {files.map((f) => (
+                {files.map((f) => {
+                  const kind = classifyFileKind(f.name || f.path);
+                  const canCopy = isTextCopyableKind(kind);
+                  const previewLabel =
+                    kind === "image"
+                      ? t("files.preview_image")
+                      : kind === "video"
+                        ? t("files.preview_video")
+                        : kind === "pdf"
+                          ? t("files.preview_pdf")
+                          : kind === "html"
+                            ? t("files.preview_html")
+                            : kind === "audio"
+                              ? t("files.preview_audio")
+                              : t("files.preview");
+                  const previewIcon =
+                    kind === "image" ? (
+                      <ImageIcon className="w-3.5 h-3.5 text-[#0071E3]" />
+                    ) : kind === "video" ? (
+                      <Film className="w-3.5 h-3.5 text-[#0071E3]" />
+                    ) : kind === "pdf" ? (
+                      <FileText className="w-3.5 h-3.5 text-[#C42520]" />
+                    ) : kind === "html" ? (
+                      <Globe className="w-3.5 h-3.5 text-[#0071E3]" />
+                    ) : kind === "audio" ? (
+                      <Music className="w-3.5 h-3.5 text-[#0071E3]" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5 text-[#0071E3]" />
+                    );
+                  return (
                   <div key={f.path} className="px-3.5 py-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[14px] font-medium text-[#1D1D1F] truncate">
@@ -168,19 +198,19 @@ export function FilesSheet({
                     <div className="text-[11.5px] text-[#636366] font-mono truncate mt-0.5">
                       {f.path}
                     </div>
-                    {(onPreviewFile || onCopyFile) && (
+                    {(onPreviewFile || (onCopyFile && canCopy)) && (
                       <div className="mt-2 flex items-center gap-2">
                         {onPreviewFile && (
                           <button
                             type="button"
-                            onClick={() => onPreviewFile(f.path, f.name)}
+                            onClick={() => onPreviewFile(f.path, f.name, kind)}
                             className="inline-flex items-center gap-1 h-8 px-3 rounded-full bg-[#F2F5FA] hover:bg-[#E8F2FD] text-[12px] font-medium text-[#1D1D1F] active:scale-[0.96] cursor-pointer touch-manipulation"
                           >
-                            <Eye className="w-3.5 h-3.5 text-[#0071E3]" />
-                            {t("files.preview")}
+                            {previewIcon}
+                            {previewLabel}
                           </button>
                         )}
-                        {onCopyFile && (
+                        {onCopyFile && canCopy && (
                           <button
                             type="button"
                             onClick={() => void handleCopySingleFile(f.path, f.name)}
@@ -202,7 +232,8 @@ export function FilesSheet({
                       </div>
                     )}
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
 
