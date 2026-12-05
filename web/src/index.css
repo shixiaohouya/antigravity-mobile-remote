@@ -559,6 +559,12 @@ body {
   animation: agy-shimmer 1.45s ease-in-out infinite;
 }
 
+/* Skip offscreen layout & paint for older conversation turns in long chats */
+.agy-turn-virtual {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 180px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import re
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -179,6 +180,67 @@ class NonSSEGZipMiddleware:
         await self.app(scope, receive, send)
 
 
+_PBTXT_TS_BLOCK_RE = re.compile(r"([a-z_]+)\s*:\s*\{([^}]*)\}")
+_PBTXT_SECONDS_RE = re.compile(r"\bseconds\s*:\s*(\d+)")
+_PBTXT_NANOS_RE = re.compile(r"\bnanos\s*:\s*(\d+)")
+_PBTXT_ARCHIVED_RE = re.compile(r"\barchived\s*:\s*true\b")
+
+
+def _parse_desktop_annotation_state(text: str) -> tuple[Optional[float], bool, Optional[float]]:
+    """Parse read-only Antigravity Desktop annotation pbtxt into (last_user_view_ts, archived, archival_ts)."""
+    view_ts: Optional[float] = None
+    archival_ts: Optional[float] = None
+    for field_name, block in _PBTXT_TS_BLOCK_RE.findall(text):
+        if field_name not in ("last_user_view_time", "archival_status_timestamp"):
+            continue
+        sec_m = _PBTXT_SECONDS_RE.search(block)
+        if not sec_m:
+            continue
+        nanos_m = _PBTXT_NANOS_RE.search(block)
+        ts = int(sec_m.group(1)) + (int(nanos_m.group(1)) / 1_000_000_000.0 if nanos_m else 0.0)
+        if field_name == "last_user_view_time":
+            view_ts = ts
+        else:
+            archival_ts = ts
+    archived = bool(_PBTXT_ARCHIVED_RE.search(text))
+    return view_ts, archived, archival_ts
+
+
+def _read_desktop_annotation_state(
+    annotations_dir: Path,
+    conversation_id: str,
+    cache: Optional[dict[str, tuple[int, Optional[float], bool, Optional[float]]]] = None,
+) -> tuple[Optional[float], bool, Optional[float]]:
+    """Read-only lookup of Desktop last_user_view_time with mtime_ns caching (zero write, ~5us cached)."""
+    cid = (conversation_id or "").strip()
+    if not cid or "/" in cid or "\\" in cid or ".." in cid:
+        return None, False, None
+    pbtxt_path = annotations_dir / f"{cid}.pbtxt"
+    try:
+        mtime_ns = pbtxt_path.stat().st_mtime_ns
+    except OSError:
+        if cache is not None:
+            cache.pop(cid, None)
+        return None, False, None
+
+    if cache is not None:
+        cached = cache.get(cid)
+        if cached is not None and cached[0] == mtime_ns:
+            return cached[1], cached[2], cached[3]
+
+    try:
+        raw = pbtxt_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None, False, None
+
+    view_ts, archived, archival_ts = _parse_desktop_annotation_state(raw)
+    if cache is not None:
+        if len(cache) >= 256:
+            cache.clear()
+        cache[cid] = (mtime_ns, view_ts, archived, archival_ts)
+    return view_ts, archived, archival_ts
+
+
 # ---------- App Factory ----------
 
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
@@ -193,6 +255,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     preview_tickets = PreviewTicketManager()
     video_mgr = VideoTranscodeManager(cfg.thumbs_dir)
     subagent_tracker = SubagentTracker(cfg.brain_dir)
+    annotations_dir = cfg.antigravity_app_data_dir / "annotations"
+    desktop_view_cache: dict[str, tuple[int, Optional[float], bool, Optional[float]]] = {}
 
     deep_sync_lock = asyncio.Lock()
     quick_sync_task: Optional[asyncio.Task[dict[str, Any]]] = None
@@ -341,6 +405,54 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
         return events.mark_read_where(_is_phantom)
 
+    def _find_desktop_read_notification_ids(unread_items: list[dict[str, Any]]) -> list[str]:
+        matched_ids: list[str] = []
+        for n in unread_items:
+            nid = str(n.get("id") or "").strip()
+            cid = str(n.get("conversation_id") or "").strip()
+            if not nid or not cid:
+                continue
+            raw_ts = n.get("created_at_ts")
+            if raw_ts is not None:
+                try:
+                    threshold = float(raw_ts)
+                except (TypeError, ValueError):
+                    threshold = float(n.get("created_at") or 0) + 1.0
+            else:
+                # Legacy integer-only notification: require strict next-second view to avoid same-second false clear
+                threshold = float(n.get("created_at") or 0) + 1.0
+
+            view_ts, archived, archival_ts = _read_desktop_annotation_state(
+                annotations_dir, cid, desktop_view_cache
+            )
+            if (view_ts is not None and view_ts >= threshold) or (
+                archived and (archival_ts is None or archival_ts >= threshold)
+            ):
+                matched_ids.append(nid)
+        return matched_ids
+
+    async def _reconcile_desktop_read_notifications() -> int:
+        """Clear mobile unread items already viewed/archived on Mac Desktop (read-only + event-loop SSE push)."""
+        if not events.has_unread:
+            return 0
+        unread_snapshot = events.list_notifications(only_unread=True)
+        matched_ids = await asyncio.to_thread(_find_desktop_read_notification_ids, unread_snapshot)
+        if not matched_ids:
+            return 0
+        # Mutate EventHub & push to asyncio SSE queues strictly on the event loop thread
+        return events.mark_read_ids(matched_ids)
+
+    async def _desktop_read_sync_loop() -> None:
+        while True:
+            await asyncio.sleep(0.5)
+            try:
+                if events.has_unread:
+                    await _reconcile_desktop_read_notifications()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
     async def _is_subagent_conversation(
         cid: str, conv: Optional[dict[str, Any]] = None
     ) -> tuple[bool, Optional[dict[str, Any]], dict[str, str]]:
@@ -449,22 +561,26 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         try:
             await asyncio.to_thread(store.sync_projects)
             await asyncio.to_thread(_cleanup_subagent_unread)
+            await _reconcile_desktop_read_notifications()
         except Exception:
             pass
         task = asyncio.create_task(_background_sync_loop())
+        read_sync_task = asyncio.create_task(_desktop_read_sync_loop())
         try:
             yield
         finally:
             video_mgr.shutdown()
             task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+            read_sync_task.cancel()
+            for bg_task in (task, read_sync_task):
+                try:
+                    await bg_task
+                except asyncio.CancelledError:
+                    pass
 
     app = FastAPI(
         title="Antigravity Mobile Bridge",
-        version="1.5.0",
+        version="1.6.0",
         lifespan=lifespan,
     )
     app.state.settings = cfg
@@ -501,7 +617,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return {
             "ok": True,
             "service": "antigravity-mobile-bridge",
-            "version": "1.5.0",
+            "version": "1.6.0",
         }
 
     @app.post("/api/runtime/heartbeat")
@@ -557,6 +673,25 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         if body.error:
             snippet = f"执行异常：{body.error[:120]}"
 
+        now_ts = time.time()
+        reply_ts = now_ts
+        if cid:
+            tr_path = cfg.brain_dir / cid / ".system_generated" / "logs" / "transcript.jsonl"
+            try:
+                tr_mtime = tr_path.stat().st_mtime
+                if (now_ts - 15.0) <= tr_mtime <= now_ts:
+                    reply_ts = tr_mtime
+            except OSError:
+                pass
+            if not body.error:
+                view_ts, archived, archival_ts = await asyncio.to_thread(
+                    _read_desktop_annotation_state, annotations_dir, cid, desktop_view_cache
+                )
+                if (view_ts is not None and view_ts >= reply_ts) or (
+                    archived and (archival_ts is None or archival_ts >= reply_ts)
+                ):
+                    return {"ok": True, "skipped": "desktop_already_read"}
+
         note = events.push_notification(
             conversation_id=cid,
             title=title,
@@ -564,6 +699,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             snippet=snippet or "任务已完成，点击查看详情",
             termination_reason=body.termination_reason,
             kind="task_error" if body.error else "task_done",
+            created_at_ts=reply_ts,
         )
         # Fire native iOS Web Push (APNs) asynchronously so lock-screen alerts arrive even when PWA is closed
         if push_mgr.subscription_count() > 0:
@@ -661,6 +797,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @app.get("/api/events/pending")
     async def get_pending_events(_device: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
+        await _reconcile_desktop_read_notifications()
         unread = events.list_notifications(only_unread=True)[:20]
         return {
             "notifications": unread,
@@ -675,6 +812,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         _device: dict[str, Any] = Depends(require_auth),
     ) -> StreamingResponse:
         """Global SSE channel for unread notifications & real-time remote approval cards."""
+        await _reconcile_desktop_read_notifications()
         q = events.subscribe()
 
         async def event_gen():
@@ -834,6 +972,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         """Return Antigravity-style vertical project groups with latest N conversations each."""
         if refresh:
             await quick_sync(force=True)
+            await _reconcile_desktop_read_notifications()
         groups = await asyncio.to_thread(
             store.list_grouped_by_project,
             per_project=per_project,
@@ -1019,6 +1158,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     ) -> dict[str, Any]:
         if refresh:
             await quick_sync(force=True)
+            await _reconcile_desktop_read_notifications()
         items = await asyncio.to_thread(
             store.list_conversations,
             project_id=project_id,
@@ -1119,10 +1259,12 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         after_step: int = Query(default=-1),
         limit: int = Query(default=200, ge=1, le=1000),
         include_full: bool = Query(default=False),
+        mark_read: bool = Query(default=True),
         _device: dict[str, Any] = Depends(require_auth),
     ) -> dict[str, Any]:
         """Incremental step sync endpoint powering <0.3s mobile resume after switching apps."""
-        events.mark_conversation_read(conversation_id)
+        if mark_read:
+            events.mark_conversation_read(conversation_id)
         payload = await asyncio.to_thread(
             store.get_steps,
             conversation_id,

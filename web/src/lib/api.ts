@@ -184,6 +184,28 @@ export function withAuthToken(url: string): string {
   return `${url}${sep}token=${encodeURIComponent(token)}`;
 }
 
+// Short-lived single-flight prefetch cache for Touch-Start conversation preloading (~120ms head start)
+const PREFETCH_TTL_MS = 8_000;
+const MAX_PREFETCH_ENTRIES = 4;
+const stepsPrefetchCache = new Map<string, { ts: number; promise: Promise<StepsPayload> }>();
+
+function makeStepsPrefetchKey(id: string, afterStep: number, includeFull: boolean, limit: number): string {
+  return `${id}:${afterStep}:${includeFull ? 1 : 0}:${limit}`;
+}
+
+function pruneStepsPrefetchCache(now: number): void {
+  for (const [k, entry] of stepsPrefetchCache.entries()) {
+    if (now - entry.ts > PREFETCH_TTL_MS) {
+      stepsPrefetchCache.delete(k);
+    }
+  }
+  while (stepsPrefetchCache.size > MAX_PREFETCH_ENTRIES) {
+    const oldestKey = stepsPrefetchCache.keys().next().value;
+    if (!oldestKey) break;
+    stepsPrefetchCache.delete(oldestKey);
+  }
+}
+
 function createResilientEventSource(config: {
   buildUrl: () => string;
   attachListeners: (es: EventSource, markAlive: () => void) => void;
@@ -644,6 +666,42 @@ export const api = {
     apiFetch<StepsPayload>(
       `/api/conversations/${encodeURIComponent(id)}/steps?after_step=${afterStep}&limit=${limit}&include_full=${includeFull}`
     ),
+
+  prefetchSteps: (id: string, afterStep = -1, includeFull = true, limit = 60): void => {
+    if (!id || !getStoredToken()) return;
+    const now = Date.now();
+    pruneStepsPrefetchCache(now);
+    const key = makeStepsPrefetchKey(id, afterStep, includeFull, limit);
+    const existing = stepsPrefetchCache.get(key);
+    if (existing && now - existing.ts <= PREFETCH_TTL_MS) return;
+
+    const promise = apiFetch<StepsPayload>(
+      `/api/conversations/${encodeURIComponent(id)}/steps?after_step=${afterStep}&limit=${limit}&include_full=${includeFull}&mark_read=false`
+    ).catch((err) => {
+      const cur = stepsPrefetchCache.get(key);
+      if (cur && cur.promise === promise) {
+        stepsPrefetchCache.delete(key);
+      }
+      throw err;
+    });
+    // Prevent unhandled rejection warnings if the user cancels the tap (e.g. starts scrolling)
+    promise.catch(() => {});
+    stepsPrefetchCache.set(key, { ts: now, promise });
+  },
+
+  consumePrefetchedSteps: (
+    id: string,
+    afterStep = -1,
+    includeFull = true,
+    limit = 60
+  ): Promise<StepsPayload> | null => {
+    const key = makeStepsPrefetchKey(id, afterStep, includeFull, limit);
+    const entry = stepsPrefetchCache.get(key);
+    if (!entry) return null;
+    stepsPrefetchCache.delete(key);
+    if (Date.now() - entry.ts > PREFETCH_TTL_MS) return null;
+    return entry.promise;
+  },
 
   createConversation: (payload: {
     project_id?: string;

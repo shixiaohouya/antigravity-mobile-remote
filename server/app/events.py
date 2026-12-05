@@ -105,8 +105,10 @@ class EventHub:
         snippet: str,
         termination_reason: str = "NO_TOOL_CALL",
         kind: str = "task_done",
+        created_at_ts: Optional[float] = None,
     ) -> dict[str, Any]:
-        now = int(time.time())
+        ts = float(created_at_ts) if created_at_ts is not None else time.time()
+        now = int(ts)
         item = {
             "id": uuid.uuid4().hex[:14],
             "kind": kind,
@@ -116,6 +118,7 @@ class EventHub:
             "snippet": (snippet or "任务已处理完成").strip()[:180],
             "termination_reason": termination_reason,
             "created_at": now,
+            "created_at_ts": round(ts, 3),
             "read": False,
         }
         # Keep at most one latest unread notification per conversation so the bell stays clean
@@ -131,6 +134,10 @@ class EventHub:
         self._save_notifications()
         self._broadcast("notification", item)
         return item
+
+    @property
+    def has_unread(self) -> bool:
+        return any(not n.get("read") for n in self._notifications)
 
     def list_notifications(self, only_unread: bool = False) -> list[dict[str, Any]]:
         if only_unread:
@@ -152,6 +159,21 @@ class EventHub:
                     )
                 return True
         return False
+
+    def mark_read_ids(self, notification_ids: list[str]) -> int:
+        id_set = {str(nid) for nid in notification_ids if nid}
+        if not id_set:
+            return 0
+        read_ids: list[str] = []
+        for n in self._notifications:
+            nid = str(n.get("id") or "")
+            if nid in id_set and not n.get("read"):
+                n["read"] = True
+                read_ids.append(nid)
+        if read_ids:
+            self._save_notifications()
+            self._broadcast("notifications_read", {"ids": read_ids, "conversation_id": ""})
+        return len(read_ids)
 
     def mark_conversation_read(self, conversation_id: str) -> int:
         read_ids: list[str] = []

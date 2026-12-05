@@ -30,6 +30,7 @@ import type {
   SystemStatus,
 } from "../types";
 import { api, detectConnectionKind, type ConnectionState } from "../lib/api";
+import { mirrorCache } from "../lib/cache";
 import { formatRelativeTime } from "../lib/format";
 import { localizeProjectName, translate, useI18n, type LangPref } from "../lib/i18n";
 import { SwipeableRow } from "./SwipeableRow";
@@ -142,11 +143,44 @@ export function HomeView({
     }
   }, [isBackground]);
 
+  const lastOpenedConvRef = useRef<{ id: string; ts: number }>({ id: "", ts: 0 });
+
   function openConversationPreservingScroll(conv: ConversationItem) {
+    lastOpenedConvRef.current = { id: conv.id, ts: Date.now() };
     if (listScrollRef.current) {
       onScrollPositionChange(listScrollRef.current.scrollTop);
     }
     onOpenConversation(conv);
+  }
+
+  function handlePrefetchConversation(
+    convId: string,
+    e: React.PointerEvent<HTMLButtonElement>
+  ) {
+    if (openSwipeKey || (e.pointerType === "mouse" && e.button !== 0)) return;
+    void mirrorCache
+      .getThread(convId)
+      .then((cached) => {
+        // Avoid firing a late duplicate fetch if onClick already mounted ChatView
+        if (
+          lastOpenedConvRef.current.id === convId &&
+          Date.now() - lastOpenedConvRef.current.ts < 1500
+        ) {
+          return;
+        }
+        const cursor = cached && cached.steps.length > 0 ? cached.latestStepIndex : -1;
+        const limit = cursor < 0 ? 60 : 200;
+        api.prefetchSteps(convId, cursor, true, limit);
+      })
+      .catch(() => {
+        if (
+          lastOpenedConvRef.current.id === convId &&
+          Date.now() - lastOpenedConvRef.current.ts < 1500
+        ) {
+          return;
+        }
+        api.prefetchSteps(convId, -1, true, 60);
+      });
   }
 
   function handlePullStart(e: React.TouchEvent<HTMLElement>) {
@@ -725,6 +759,7 @@ export function HomeView({
                     <div className="flex items-center gap-1 pr-1 active:bg-[#0071E3]/5 transition-colors">
                       <button
                         type="button"
+                        onPointerDown={(e) => handlePrefetchConversation(conv.id, e)}
                         onClick={() => openConversationPreservingScroll(conv)}
                         className="flex-1 min-w-0 min-h-[44px] flex items-center justify-between gap-2 text-left pl-3.5 pr-1 py-2 cursor-pointer touch-manipulation"
                       >
@@ -931,6 +966,7 @@ export function HomeView({
                             >
                               <button
                                 type="button"
+                                onPointerDown={(e) => handlePrefetchConversation(conv.id, e)}
                                 onClick={() => openConversationPreservingScroll(conv)}
                                 className="flex-1 min-w-0 min-h-[44px] flex items-center justify-between gap-2 text-left pl-3.5 pr-1 py-2 cursor-pointer touch-manipulation"
                               >
@@ -1048,6 +1084,7 @@ export function HomeView({
               >
                 <button
                   type="button"
+                  onPointerDown={(e) => handlePrefetchConversation(conv.id, e)}
                   onClick={() => openConversationPreservingScroll(conv)}
                   className="flex-1 min-w-0 min-h-[48px] text-left pl-3.5 pr-1 py-2.5 active:opacity-80 cursor-pointer touch-manipulation"
                 >

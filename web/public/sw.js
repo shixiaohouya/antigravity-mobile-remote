@@ -1,6 +1,8 @@
 /* Service Worker for Antigravity Mobile PWA: instant app-shell boot + native iOS Web Push */
-const CACHE_NAME = "agy-mobile-shell-v12.18";
-const SHELL_URLS = ["/", "/manifest.webmanifest", "/icon.svg", "/apple-touch-icon.png"];
+const CACHE_NAME = "agy-mobile-shell-v12.21";
+const ASSETS_CACHE_NAME = "agy-mobile-assets-v1";
+const MAX_CACHED_ASSETS = 48;
+const SHELL_URLS = ["/", "/manifest.webmanifest", "/icon.svg", "/favicon-32.png", "/apple-touch-icon.png", "/icon-192.png"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -19,7 +21,11 @@ self.addEventListener("activate", (event) => {
     caches
       .keys()
       .then((keys) =>
-        Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+        Promise.all(
+          keys
+            .filter((k) => k !== CACHE_NAME && k !== ASSETS_CACHE_NAME)
+            .map((k) => caches.delete(k))
+        )
       )
       .then(() => self.clients.claim())
   );
@@ -102,19 +108,29 @@ self.addEventListener("fetch", (event) => {
   // Never intercept API or SSE streams
   if (url.pathname.startsWith("/api/")) return;
 
-  // Immutable hashed Vite bundles: cache-first for instant iOS resume
+  // Immutable hashed Vite bundles (vendor + lazy chunks): persistent cache-first across releases
   if (url.pathname.startsWith("/assets/")) {
     event.respondWith(
-      caches.match(req).then(
-        (cached) =>
-          cached ||
-          fetch(req).then((resp) => {
-            if (resp.ok) {
-              const copy = resp.clone();
-              caches.open(CACHE_NAME).then((c) => c.put(req, copy));
-            }
-            return resp;
-          })
+      caches.open(ASSETS_CACHE_NAME).then((cache) =>
+        cache.match(req).then(
+          (cached) =>
+            cached ||
+            fetch(req).then((resp) => {
+              if (resp.ok) {
+                const copy = resp.clone();
+                cache.put(req, copy).then(() =>
+                  cache.keys().then((keys) => {
+                    if (keys.length > MAX_CACHED_ASSETS) {
+                      return Promise.all(
+                        keys.slice(0, keys.length - MAX_CACHED_ASSETS).map((k) => cache.delete(k))
+                      );
+                    }
+                  })
+                );
+              }
+              return resp;
+            })
+        )
       )
     );
     return;

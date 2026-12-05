@@ -4,27 +4,21 @@ import {
   AlertCircle,
   ArrowDown,
   ArrowUp,
-  Bot,
-  Brain,
-  Check,
   ChevronDown,
   ChevronLeft,
-  Copy,
+  ChevronUp,
   FileCode2,
-  FileText,
   Film,
-  Globe,
   ImagePlus,
-  Music,
   Paperclip,
   Pencil,
   Pin,
   Plus,
   RefreshCw,
   RotateCw,
+  Search,
   Sparkles,
   Star,
-  Wrench,
   X,
 } from "lucide-react";
 import type {
@@ -44,23 +38,43 @@ import { api, ApiError, detectConnectionKind, withAuthToken, type ConnectionStat
 import { mirrorCache } from "../lib/cache";
 import { copyAsyncTextReliable, copyTextReliable } from "../lib/clipboard";
 import { classifyFileKind } from "../lib/fileKinds";
-import { formatBytes, formatElapsedCompact, prettifyModel } from "../lib/format";
+import { formatBytes, prettifyModel } from "../lib/format";
 import {
-  localizeLiveLabel,
   localizeProjectName,
   localizeSkillScopeBadge,
   useI18n,
 } from "../lib/i18n";
-import { MarkdownBlock } from "./MarkdownBlock";
+import {
+  loadQuickPhrases,
+  MAX_QUICK_PHRASES,
+  resetQuickPhrases,
+  saveQuickPhrases,
+} from "../lib/quickPhrases";
+import {
+  buildQuoteExcerpt,
+  ChatTurnItem,
+  LiveProgressCard,
+  type MergedTurn,
+} from "./ChatTurnItem";
 import { ContextPopover } from "./ContextPopover";
-import { FilesSheet } from "./FilesSheet";
-import { DocViewerSheet } from "./DocViewerSheet";
-import { SkillPickerSheet } from "./SkillPickerSheet";
-import { ModelPickerSheet } from "./ModelPickerSheet";
-import { ImageLightbox } from "./ImageLightbox";
 
+const LazyFilesSheet = lazy(() =>
+  import("./FilesSheet").then((m) => ({ default: m.FilesSheet }))
+);
+const LazyDocViewerSheet = lazy(() =>
+  import("./DocViewerSheet").then((m) => ({ default: m.DocViewerSheet }))
+);
 const LazyMediaPreviewSheet = lazy(() =>
   import("./MediaPreviewSheet").then((m) => ({ default: m.MediaPreviewSheet }))
+);
+const LazySkillPickerSheet = lazy(() =>
+  import("./SkillPickerSheet").then((m) => ({ default: m.SkillPickerSheet }))
+);
+const LazyModelPickerSheet = lazy(() =>
+  import("./ModelPickerSheet").then((m) => ({ default: m.ModelPickerSheet }))
+);
+const LazyImageLightbox = lazy(() =>
+  import("./ImageLightbox").then((m) => ({ default: m.ImageLightbox }))
 );
 
 interface ChatViewProps {
@@ -90,19 +104,6 @@ interface OptimisticMessage {
   status: "sending" | "delivered" | "failed";
   errorText?: string;
   baselineStepIndex: number;
-}
-
-interface MergedTurn {
-  id: string;
-  kind: "user" | "assistant" | "system";
-  origin?: "mobile" | "desktop";
-  content: string;
-  media: string[];
-  attachments: StepAttachment[];
-  thinkingParts: string[];
-  toolCalls: { name: string; summary: string }[];
-  model?: string | null;
-  createdAt: string;
 }
 
 function summarizeToolCall(name: string, args: Record<string, unknown>): string {
@@ -238,7 +239,7 @@ export function ChatView({
   const [runState, setRunState] = useState<string>(conversation.run_state);
   const [streamState, setStreamState] = useState<ConnectionState>("connected");
   const [liveActivity, setLiveActivity] = useState<LiveActivity | null>(null);
-  const [runningSec, setRunningSec] = useState<number>(0);
+  const [runResetKey, setRunResetKey] = useState<number>(0);
   const [pendingMessages, setPendingMessages] = useState<OptimisticMessage[]>([]);
   const [context, setContext] = useState<ContextMetrics | null>(
     (conversation.context as ContextMetrics) || null
@@ -271,7 +272,6 @@ export function ChatView({
   const [selectedModelId, setSelectedModelId] = useState<string>("");
   const modelsLoadedRef = useRef(false);
   const [activeSubagents, setActiveSubagents] = useState<ActiveSubagentItem[]>([]);
-  const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const [totalRawSteps, setTotalRawSteps] = useState(0);
   const [historyLimit, setHistoryLimit] = useState(60);
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -282,7 +282,21 @@ export function ChatView({
     title: string;
     kind: FilePreviewKind;
   } | null>(null);
+  // Sticky lazy-mount flags so secondary sheets stay unloaded on cold boot yet preserve Framer exit springs
+  const [filesEverOpened, setFilesEverOpened] = useState(false);
+  const [docEverOpened, setDocEverOpened] = useState(false);
   const [mediaSheetEverOpened, setMediaSheetEverOpened] = useState(false);
+  const [skillsEverOpened, setSkillsEverOpened] = useState(false);
+  const [modelsEverOpened, setModelsEverOpened] = useState(false);
+  const [lightboxEverOpened, setLightboxEverOpened] = useState(false);
+  // Lightweight in-chat search (pure in-memory, zero backend round-trips)
+  const [chatSearchQuery, setChatSearchQuery] = useState("");
+  const [chatSearchIdx, setChatSearchIdx] = useState(0);
+  const lastAutoJumpedQueryRef = useRef("");
+  const turnNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  // Quick phrases stored inside `+` popover (localStorage persisted, zero main-screen clutter)
+  const [editingPhrases, setEditingPhrases] = useState(false);
+  const [newPhraseDraft, setNewPhraseDraft] = useState("");
 
   const openLocalPreview = useCallback(
     (rawPath: string, label?: string, hintedKind?: FilePreviewKind, mimeType = "") => {
@@ -340,6 +354,7 @@ export function ChatView({
     closing: false,
   });
   const { lang, t } = useI18n();
+  const [quickPhrases, setQuickPhrases] = useState<string[]>(() => loadQuickPhrases(lang));
   const latestStepRef = useRef<number>(-1);
   const stepsRef = useRef<TranscriptStep[]>([]);
   const draftRef = useRef<string>("");
@@ -364,6 +379,32 @@ export function ChatView({
   }, [conversation.title]);
 
   useEffect(() => {
+    setQuickPhrases(loadQuickPhrases(lang));
+  }, [lang]);
+
+  useEffect(() => {
+    if (filesOpen) setFilesEverOpened(true);
+  }, [filesOpen]);
+  useEffect(() => {
+    if (docPreview) setDocEverOpened(true);
+  }, [docPreview]);
+  useEffect(() => {
+    if (skillPickerOpen) setSkillsEverOpened(true);
+  }, [skillPickerOpen]);
+  useEffect(() => {
+    if (modelPickerOpen) setModelsEverOpened(true);
+  }, [modelPickerOpen]);
+  useEffect(() => {
+    if (lightboxUrl) setLightboxEverOpened(true);
+  }, [lightboxUrl]);
+  useEffect(() => {
+    if (!plusMenuOpen) {
+      setEditingPhrases(false);
+      setNewPhraseDraft("");
+    }
+  }, [plusMenuOpen]);
+
+  useEffect(() => {
     setPendingMessages([]);
     setLiveActivity(null);
     setActiveSubagents([]);
@@ -373,6 +414,9 @@ export function ChatView({
     setRenaming(false);
     setMenuOpen(false);
     setDocPreview(null);
+    setChatSearchQuery("");
+    setChatSearchIdx(0);
+    lastAutoJumpedQueryRef.current = "";
   }, [conversation.id]);
 
   const loadModels = useCallback(async (force = false) => {
@@ -415,25 +459,6 @@ export function ChatView({
     },
     [conversation.id, conversation.project_id]
   );
-
-  // Live elapsed seconds ticker while Desktop Agent or any child subagent is executing
-  const hasRunningSubagents = activeSubagents.length > 0;
-  useEffect(() => {
-    if (runState !== "RUN_STATE_RUNNING") {
-      setRunningSec(0);
-    }
-    if (runState !== "RUN_STATE_RUNNING" && !hasRunningSubagents) {
-      return;
-    }
-    setNowTick(Date.now());
-    const t = window.setInterval(() => {
-      setNowTick(Date.now());
-      if (runState === "RUN_STATE_RUNNING") {
-        setRunningSec((s) => s + 1);
-      }
-    }, 1000);
-    return () => window.clearInterval(t);
-  }, [runState, hasRunningSubagents]);
 
   const scrollToBottom = useCallback((smooth = false) => {
     const el = scrollRef.current;
@@ -526,7 +551,12 @@ export function ChatView({
       try {
         const cursor = forceFull ? -1 : latestStepRef.current;
         const limit = customLimit ?? (cursor < 0 ? 60 : 200);
-        const payload = await api.getSteps(conversation.id, cursor, true, limit);
+        const prefetched = !forceFull
+          ? api.consumePrefetchedSteps(conversation.id, cursor, true, limit)
+          : null;
+        const payload = prefetched
+          ? await prefetched
+          : await api.getSteps(conversation.id, cursor, true, limit);
         if (typeof payload.total_raw_steps === "number") {
           setTotalRawSteps(payload.total_raw_steps);
         }
@@ -807,7 +837,7 @@ export function ChatView({
         )
       );
       setRunState("RUN_STATE_RUNNING");
-      setRunningSec(0);
+      setRunResetKey((k) => k + 1);
       nearBottomRef.current = true;
       window.setTimeout(() => syncIncremental(false), 450);
       window.setTimeout(() => syncIncremental(false), 1500);
@@ -883,15 +913,111 @@ export function ChatView({
     }
   }
 
-  async function handleCopyReply(id: string, text: string) {
-    const ok = await copyTextReliable(text);
-    if (ok) {
-      setCopiedId(id);
-      onToast(t("chat.copy_reply_ok"));
-      window.setTimeout(() => setCopiedId(""), 1600);
-    } else {
-      onToast(t("chat.copy_reply_fail"));
+  const handleCopyReply = useCallback(
+    async (id: string, text: string) => {
+      const ok = await copyTextReliable(text);
+      if (ok) {
+        setCopiedId(id);
+        onToast(t("chat.copy_reply_ok"));
+        window.setTimeout(() => {
+          setCopiedId((cur) => (cur === id ? "" : cur));
+        }, 1600);
+      } else {
+        onToast(t("chat.copy_reply_fail"));
+      }
+    },
+    [onToast, t]
+  );
+
+  const handleQuoteReply = useCallback(
+    (text: string) => {
+      const excerpt = buildQuoteExcerpt(text);
+      if (!excerpt) return;
+      setPlusMenuOpen(false);
+      setDraft((prev) => {
+        const trimmed = prev.trim();
+        return trimmed ? `${excerpt}\n\n${trimmed}` : `${excerpt}\n\n`;
+      });
+      onToast(t("chat.quote_reply_ok"));
+      window.setTimeout(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          const len = el.value.length;
+          try {
+            el.setSelectionRange(len, len);
+          } catch {
+            // ignore
+          }
+        }
+      }, 45);
+    },
+    [onToast, t]
+  );
+
+  const handleToggleTrace = useCallback((turnId: string) => {
+    setExpandedTraces((prev) => ({ ...prev, [turnId]: !prev[turnId] }));
+  }, []);
+
+  const handleOpenLightboxUrl = useCallback((url: string) => {
+    setLightboxUrl(url);
+  }, []);
+
+  const handleMediaThumbLoad = useCallback(() => {
+    if (openingSnapRef.current || nearBottomRef.current) {
+      snapToBottom();
     }
+  }, [snapToBottom]);
+
+  const registerTurnNode = useCallback((id: string, node: HTMLDivElement | null) => {
+    if (node) {
+      turnNodesRef.current.set(id, node);
+    } else {
+      turnNodesRef.current.delete(id);
+    }
+  }, []);
+
+  function insertQuickPhrase(phrase: string) {
+    const clean = phrase.trim();
+    if (!clean) return;
+    setPlusMenuOpen(false);
+    setDraft((prev) => {
+      if (!prev.trim()) return clean;
+      return prev.endsWith("\n") ? `${prev}${clean}` : `${prev}\n${clean}`;
+    });
+    window.setTimeout(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        const len = el.value.length;
+        try {
+          el.setSelectionRange(len, len);
+        } catch {
+          // ignore
+        }
+      }
+    }, 45);
+  }
+
+  function handleAddQuickPhrase() {
+    const clean = newPhraseDraft.trim();
+    if (!clean) return;
+    if (quickPhrases.length >= MAX_QUICK_PHRASES && !quickPhrases.includes(clean)) {
+      onToast(t("chat.quick_phrases_limit", { max: MAX_QUICK_PHRASES }));
+      return;
+    }
+    const next = saveQuickPhrases([...quickPhrases, clean]);
+    setQuickPhrases(next);
+    setNewPhraseDraft("");
+  }
+
+  function handleRemoveQuickPhrase(phrase: string) {
+    const next = saveQuickPhrases(quickPhrases.filter((p) => p !== phrase));
+    setQuickPhrases(next);
+  }
+
+  function handleResetQuickPhrases() {
+    setQuickPhrases(resetQuickPhrases(lang));
   }
 
   const handleCopyLocalDoc = useCallback(
@@ -961,7 +1087,13 @@ export function ChatView({
   // - Wide 0–72px start zone avoids iOS Safari's 0–15px system gesture delay
   const overlayBlockingRef = useRef(false);
   overlayBlockingRef.current =
-    contextOpen || filesOpen || skillPickerOpen || Boolean(docPreview) || Boolean(lightboxUrl);
+    contextOpen ||
+    filesOpen ||
+    skillPickerOpen ||
+    modelPickerOpen ||
+    Boolean(docPreview) ||
+    Boolean(mediaPreview) ||
+    Boolean(lightboxUrl);
   const onBackRef = useRef(onBack);
   onBackRef.current = onBack;
 
@@ -1129,6 +1261,69 @@ export function ChatView({
   const isRunning = runState === "RUN_STATE_RUNNING";
   const isBusyTurn = isRunning || activeSubagents.length > 0;
   const isReconnecting = connectionState === "reconnecting" || streamState === "reconnecting";
+
+  // In-chat search match indexing (pure in-memory across loaded turns)
+  const normalizedChatSearch = chatSearchQuery.trim().toLowerCase();
+  const matchedTurnIds = useMemo(() => {
+    if (!normalizedChatSearch) return [] as string[];
+    const ids: string[] = [];
+    for (const turn of turns) {
+      const hay = [
+        turn.content,
+        ...turn.toolCalls.map((tc) => tc.summary),
+        ...turn.attachments.map((a) => a.filename),
+      ]
+        .join("\n")
+        .toLowerCase();
+      if (hay.includes(normalizedChatSearch)) {
+        ids.push(turn.id);
+      }
+    }
+    return ids;
+  }, [turns, normalizedChatSearch]);
+
+  const matchedTurnIdSet = useMemo(() => new Set(matchedTurnIds), [matchedTurnIds]);
+  const safeMatchIdx =
+    matchedTurnIds.length > 0
+      ? ((chatSearchIdx % matchedTurnIds.length) + matchedTurnIds.length) % matchedTurnIds.length
+      : 0;
+  const activeSearchTurnId = matchedTurnIds.length > 0 ? matchedTurnIds[safeMatchIdx] : "";
+
+  const jumpToSearchMatch = useCallback(
+    (nextIndex: number) => {
+      if (matchedTurnIds.length === 0) return;
+      const wrapped =
+        ((nextIndex % matchedTurnIds.length) + matchedTurnIds.length) % matchedTurnIds.length;
+      setChatSearchIdx(wrapped);
+      openingSnapRef.current = false;
+      nearBottomRef.current = false;
+      const targetId = matchedTurnIds[wrapped];
+      requestAnimationFrame(() => {
+        const node = turnNodesRef.current.get(targetId);
+        node?.scrollIntoView({ behavior: "smooth", block: "center" });
+      });
+    },
+    [matchedTurnIds]
+  );
+
+  useEffect(() => {
+    if (!normalizedChatSearch) {
+      lastAutoJumpedQueryRef.current = "";
+      return;
+    }
+    if (matchedTurnIds.length === 0 || lastAutoJumpedQueryRef.current === normalizedChatSearch) {
+      return;
+    }
+    lastAutoJumpedQueryRef.current = normalizedChatSearch;
+    setChatSearchIdx(matchedTurnIds.length - 1);
+    openingSnapRef.current = false;
+    nearBottomRef.current = false;
+    const targetId = matchedTurnIds[matchedTurnIds.length - 1];
+    requestAnimationFrame(() => {
+      const node = turnNodesRef.current.get(targetId);
+      node?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  }, [normalizedChatSearch, matchedTurnIds]);
   const activeModelId = context?.model || conversation.model || "";
   const effectiveModelId = selectedModelId || activeModelId;
   const matchedModelLabel = models.find((m) => m.id === effectiveModelId)?.label;
@@ -1295,9 +1490,119 @@ export function ChatView({
                   </button>
                 </div>
               )}
+
+              {/* Lightweight In-Chat Search Strip (pure in-memory, zero extra header buttons) */}
+              <div className="pt-2.5 border-t border-[#0F172A]/8 flex items-center gap-1.5">
+                <div className="relative flex-1 min-w-0">
+                  <Search className="w-3.5 h-3.5 text-[#636366] pointer-events-none absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="search"
+                    value={chatSearchQuery}
+                    onChange={(e) => setChatSearchQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && matchedTurnIds.length > 0) {
+                        e.preventDefault();
+                        jumpToSearchMatch(safeMatchIdx + (e.shiftKey ? -1 : 1));
+                      }
+                    }}
+                    placeholder={t("chat.search_placeholder")}
+                    className="w-full h-10 pl-8 pr-8 rounded-full bg-[#F2F5FA] border border-[#0F172A]/8 text-[16px] text-[#1D1D1F] placeholder:text-[#636366] focus:outline-none focus:border-[#0071E3]"
+                  />
+                  {chatSearchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setChatSearchQuery("");
+                        setChatSearchIdx(0);
+                      }}
+                      aria-label={t("chat.search_clear_aria")}
+                      className="w-7 h-7 rounded-full flex items-center justify-center text-[#636366] hover:bg-white/80 absolute right-1.5 top-1/2 -translate-y-1/2 cursor-pointer touch-manipulation"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+                {normalizedChatSearch && (
+                  <div className="inline-flex items-center gap-1 shrink-0">
+                    <span className="text-[11.5px] font-semibold tabular-nums text-[#515154] px-1">
+                      {matchedTurnIds.length > 0
+                        ? `${safeMatchIdx + 1}/${matchedTurnIds.length}`
+                        : t("chat.search_no_match")}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={matchedTurnIds.length <= 1}
+                      onClick={() => jumpToSearchMatch(safeMatchIdx - 1)}
+                      aria-label={t("chat.search_prev_aria")}
+                      className="w-8 h-8 rounded-full bg-[#F2F5FA] text-[#1D1D1F] disabled:opacity-40 flex items-center justify-center active:scale-[0.94] cursor-pointer touch-manipulation"
+                    >
+                      <ChevronUp className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={matchedTurnIds.length <= 1}
+                      onClick={() => jumpToSearchMatch(safeMatchIdx + 1)}
+                      aria-label={t("chat.search_next_aria")}
+                      className="w-8 h-8 rounded-full bg-[#F2F5FA] text-[#1D1D1F] disabled:opacity-40 flex items-center justify-center active:scale-[0.94] cursor-pointer touch-manipulation"
+                    >
+                      <ChevronDown className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         </div>
+
+        {/* Compact Floating Search Match Navigator when menu strip is collapsed */}
+        {normalizedChatSearch && !menuOpen && (
+          <div className="mt-2 flex items-center justify-between gap-2 px-3 py-1.5 rounded-full lg-pill">
+            <button
+              type="button"
+              onClick={() => setMenuOpen(true)}
+              className="inline-flex items-center gap-1.5 min-w-0 text-[12px] font-medium text-[#1D1D1F] truncate cursor-pointer touch-manipulation"
+            >
+              <Search className="w-3.5 h-3.5 text-[#0071E3] shrink-0" />
+              <span className="truncate">{chatSearchQuery.trim()}</span>
+            </button>
+            <div className="inline-flex items-center gap-1 shrink-0">
+              <span className="text-[11.5px] font-semibold tabular-nums text-[#515154] px-1">
+                {matchedTurnIds.length > 0
+                  ? `${safeMatchIdx + 1}/${matchedTurnIds.length}`
+                  : t("chat.search_no_match")}
+              </span>
+              <button
+                type="button"
+                disabled={matchedTurnIds.length <= 1}
+                onClick={() => jumpToSearchMatch(safeMatchIdx - 1)}
+                aria-label={t("chat.search_prev_aria")}
+                className="w-7 h-7 rounded-full bg-[#F2F5FA] text-[#1D1D1F] disabled:opacity-40 flex items-center justify-center cursor-pointer touch-manipulation"
+              >
+                <ChevronUp className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={matchedTurnIds.length <= 1}
+                onClick={() => jumpToSearchMatch(safeMatchIdx + 1)}
+                aria-label={t("chat.search_next_aria")}
+                className="w-7 h-7 rounded-full bg-[#F2F5FA] text-[#1D1D1F] disabled:opacity-40 flex items-center justify-center cursor-pointer touch-manipulation"
+              >
+                <ChevronDown className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setChatSearchQuery("");
+                  setChatSearchIdx(0);
+                }}
+                aria-label={t("chat.search_clear_aria")}
+                className="w-7 h-7 rounded-full bg-[#F2F5FA] text-[#515154] flex items-center justify-center cursor-pointer touch-manipulation"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {updateAvailable && (
           <button
@@ -1368,280 +1673,33 @@ export function ChatView({
             </div>
           )
         ) : (
-          turns.map((turn) => {
-            if (turn.kind === "user") {
-              const imgAtts = turn.attachments.filter((a) => a.is_image);
-              const videoAtts = turn.attachments.filter(
-                (a) => !a.is_image && classifyFileKind(a.filename || a.path, a.mime_type) === "video"
-              );
-              const fileAtts = turn.attachments.filter(
-                (a) => !a.is_image && classifyFileKind(a.filename || a.path, a.mime_type) !== "video"
-              );
-              const hasText = Boolean(turn.content.trim());
-
-              return (
-                <div
-                  key={turn.id}
-                  className="flex flex-col items-end gap-1.5 min-w-0 max-w-full"
-                >
-                  {/* Pure rounded photo bubble */}
-                  {imgAtts.length > 0 && (
-                    <div
-                      className={
-                        imgAtts.length === 1
-                          ? "max-w-[220px]"
-                          : "grid grid-cols-2 gap-1.5 max-w-[260px]"
-                      }
-                    >
-                      {imgAtts.map((img, idx) => {
-                        const thumbSrc = withAuthToken(
-                          `/api/media/file?path=${encodeURIComponent(img.path)}&thumb=1`
-                        );
-                        const fullSrc = withAuthToken(
-                          `/api/media/file?path=${encodeURIComponent(img.path)}&thumb=0`
-                        );
-                        return (
-                          <button
-                            key={idx}
-                            type="button"
-                            onClick={() => setLightboxUrl(fullSrc)}
-                            className="block rounded-[22px] overflow-hidden border-2 border-white bg-white shadow-[0_6px_20px_rgba(15,23,42,0.10)] active:scale-[0.98] transition-transform cursor-pointer"
-                          >
-                            <img
-                              src={thumbSrc}
-                              alt={img.filename}
-                              loading="lazy"
-                              onLoad={() => {
-                                if (openingSnapRef.current || nearBottomRef.current) {
-                                  snapToBottom();
-                                }
-                              }}
-                              className={
-                                imgAtts.length === 1
-                                  ? "block max-h-[260px] w-auto object-cover"
-                                  : "block w-full aspect-square object-cover"
-                              }
-                            />
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {/* Rounded video thumbnail cards (lazy poster frame + frosted play badge) */}
-                  {videoAtts.length > 0 && (
-                    <div
-                      className={
-                        videoAtts.length === 1
-                          ? "w-[220px] max-w-full"
-                          : "grid grid-cols-2 gap-1.5 w-[272px] max-w-full"
-                      }
-                    >
-                      {videoAtts.map((v, idx) => {
-                        const posterUrl = api.buildFileRawUrl({
-                          path: v.path,
-                          conversation_id: conversation.id,
-                          project_id: conversation.project_id || undefined,
-                          thumb: true,
-                        });
-                        return (
-                          <button
-                            key={idx}
-                            type="button"
-                            onClick={() => openLocalPreview(v.path, v.filename, "video", v.mime_type)}
-                            className="agy-media-thumb-card agy-media-thumb-card--video"
-                            aria-label={t("md.media_preview_aria", { label: v.filename })}
-                          >
-                            <img
-                              src={posterUrl}
-                              alt={v.filename}
-                              loading="lazy"
-                              decoding="async"
-                              onError={(e) => {
-                                const card = e.currentTarget.closest<HTMLElement>(
-                                  ".agy-media-thumb-card"
-                                );
-                                if (card) card.dataset.thumbError = "true";
-                              }}
-                              onLoad={() => {
-                                if (openingSnapRef.current || nearBottomRef.current) {
-                                  snapToBottom();
-                                }
-                              }}
-                              className="agy-media-thumb-img"
-                            />
-                            <span className="agy-thumb-play" aria-hidden="true">
-                              <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
-                                <path d="M8 5.14v13.72c0 .93 1.02 1.5 1.82 1.02l11.1-6.86a1.19 1.19 0 0 0 0-2.04L9.82 4.12A1.19 1.19 0 0 0 8 5.14Z" />
-                              </svg>
-                            </span>
-                            <span className="agy-media-thumb-caption">
-                              <span className="agy-media-thumb-tag agy-media-thumb-tag--video">
-                                {t("chat.video_badge")}
-                              </span>
-                              <span className="agy-media-thumb-name">{v.filename}</span>
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {/* Interactive non-image file pills (PDF / HTML / Audio / Text) */}
-                  {fileAtts.length > 0 && (
-                    <div className="flex flex-wrap justify-end gap-1.5 max-w-[88%]">
-                      {fileAtts.map((f, idx) => {
-                        const kind = classifyFileKind(f.filename || f.path, f.mime_type);
-                        const icon =
-                          kind === "video" ? (
-                            <Film className="w-3.5 h-3.5 text-[#0071E3] shrink-0" />
-                          ) : kind === "pdf" ? (
-                            <FileText className="w-3.5 h-3.5 text-[#C42520] shrink-0" />
-                          ) : kind === "html" ? (
-                            <Globe className="w-3.5 h-3.5 text-[#0071E3] shrink-0" />
-                          ) : kind === "audio" ? (
-                            <Music className="w-3.5 h-3.5 text-[#0071E3] shrink-0" />
-                          ) : (
-                            <Paperclip className="w-3.5 h-3.5 text-[#0071E3] shrink-0" />
-                          );
-                        return (
-                          <button
-                            key={idx}
-                            type="button"
-                            onClick={() => openLocalPreview(f.path, f.filename, kind, f.mime_type)}
-                            className="inline-flex items-center gap-1.5 min-h-[36px] text-[12.5px] font-medium px-3 py-1.5 rounded-full lg-pill text-[#1D1D1F] max-w-full truncate active:scale-[0.97] transition-transform cursor-pointer touch-manipulation"
-                          >
-                            {icon}
-                            <span className="truncate">{f.filename}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {/* Frosted Apple sky-blue user bubble */}
-                  {hasText && (
-                    <div className="max-w-[86%] min-w-0 overflow-hidden rounded-[22px] rounded-tr-[6px] lg-user-bubble px-4 py-2.5 text-[15px] leading-relaxed text-[#1D1D1F] whitespace-pre-wrap [overflow-wrap:anywhere] break-words">
-                      {turn.content}
-                    </div>
-                  )}
-                </div>
-              );
-            }
-
-            if (turn.kind === "system") {
-              return (
-                <div
-                  key={turn.id}
-                  className="rounded-[20px] bg-[#FDECEB]/90 backdrop-blur-md border border-[#E0312B]/20 px-4 py-2.5 text-[13px] text-[#C42520]"
-                >
-                  {turn.content}
-                </div>
-              );
-            }
-
-            const hasTrace = turn.thinkingParts.length > 0 || turn.toolCalls.length > 0;
-            const traceOpen = Boolean(expandedTraces[turn.id]);
-
+          turns.map((turn, idx) => {
+            const searchState =
+              activeSearchTurnId === turn.id
+                ? "active"
+                : matchedTurnIdSet.has(turn.id)
+                ? "match"
+                : "none";
             return (
-              <div
+              <ChatTurnItem
                 key={turn.id}
-                className="min-w-0 max-w-full overflow-x-hidden lg-card rounded-[24px] px-4 py-3.5"
-              >
-                {/* Collapsible thinking & tools disclosure */}
-                {hasTrace && (
-                  <div className={turn.content ? "mb-2.5" : ""}>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setExpandedTraces((prev) => ({ ...prev, [turn.id]: !prev[turn.id] }))
-                      }
-                      className="inline-flex items-center gap-1.5 text-[12px] font-medium px-3 py-1.5 rounded-full bg-[#F2F5FA] text-[#515154] hover:bg-[#E8F2FD] hover:text-[#0058B3] transition-colors cursor-pointer touch-manipulation"
-                    >
-                      {turn.toolCalls.length > 0 ? (
-                        <Wrench className="w-3.5 h-3.5 text-[#0071E3]" />
-                      ) : (
-                        <Brain className="w-3.5 h-3.5 text-[#0071E3]" />
-                      )}
-                      <span>
-                        {turn.toolCalls.length > 0
-                          ? turn.toolCalls.length === 1
-                            ? t("chat.steps_ran_one")
-                            : t("chat.steps_ran", { count: turn.toolCalls.length })
-                          : t("chat.view_thinking")}
-                      </span>
-                      <ChevronDown
-                        className={`w-3.5 h-3.5 transition-transform duration-200 ${
-                          traceOpen ? "rotate-180" : ""
-                        }`}
-                      />
-                    </button>
-
-                    <div className="collapse-grid" data-open={traceOpen ? "true" : "false"}>
-                      <div>
-                        <div className="mt-2 p-3 rounded-[16px] bg-[#F2F5FA]/88 border border-[#0F172A]/6 space-y-2 text-[12px] text-[#515154]">
-                          {turn.toolCalls.length > 0 && (
-                            <div className="space-y-1">
-                              {turn.toolCalls.map((tc, i) => (
-                                <div
-                                  key={i}
-                                  className="font-mono text-[11.5px] text-[#0058B3] truncate"
-                                >
-                                  • {tc.summary}
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                          {turn.thinkingParts.length > 0 && (
-                            <div className="text-[12px] leading-relaxed text-[#515154] whitespace-pre-wrap">
-                              {turn.thinkingParts.join("\n\n")}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* Assistant Markdown Body */}
-                {turn.content && (
-                  <MarkdownBlock
-                    content={turn.content}
-                    conversationId={conversation.id}
-                    projectId={conversation.project_id || undefined}
-                    onOpenDoc={(p, label) => openLocalPreview(p, label, "text")}
-                    onOpenMedia={(p, label, kind) => openLocalPreview(p, label, kind)}
-                    onCopyDoc={handleCopyLocalDoc}
-                    onToast={onToast}
-                  />
-                )}
-
-                {/* Footer bar with quick Copy button */}
-                {turn.content && (
-                  <div className="mt-3 pt-2.5 border-t border-[#0F172A]/6 flex items-center justify-between gap-2">
-                    <span className="text-[11.5px] font-medium text-[#636366]">
-                      {prettifyModel(turn.model)}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => handleCopyReply(turn.id, turn.content)}
-                      className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full bg-[#F2F5FA] hover:bg-[#E8F2FD] text-[12px] font-medium text-[#515154] active:scale-[0.96] transition-transform cursor-pointer touch-manipulation"
-                    >
-                      {copiedId === turn.id ? (
-                        <>
-                          <Check className="w-3.5 h-3.5 text-[#1F9D45]" />
-                          {t("chat.copied")}
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="w-3.5 h-3.5" />
-                          {t("chat.copy_reply")}
-                        </>
-                      )}
-                    </button>
-                  </div>
-                )}
-              </div>
+                turn={turn}
+                conversationId={conversation.id}
+                projectId={conversation.project_id || undefined}
+                traceOpen={Boolean(expandedTraces[turn.id])}
+                isCopied={copiedId === turn.id}
+                virtualized={!normalizedChatSearch && idx < turns.length - 8}
+                searchState={searchState}
+                registerTurnNode={registerTurnNode}
+                onToggleTrace={handleToggleTrace}
+                onOpenPreview={openLocalPreview}
+                onOpenLightbox={handleOpenLightboxUrl}
+                onCopyDoc={handleCopyLocalDoc}
+                onCopyReply={handleCopyReply}
+                onQuoteReply={handleQuoteReply}
+                onMediaLoad={handleMediaThumbLoad}
+                onToast={onToast}
+              />
             );
           })
         )}
@@ -1766,76 +1824,14 @@ export function ChatView({
           );
         })}
 
-        {/* Floating Liquid Glass Live Running Indicator + Nested Active Subagents Card */}
+        {/* Floating Liquid Glass Live Running Indicator + Nested Active Subagents Card (isolated 1s timer) */}
         {isBusyTurn && (
-          <div className="lg-card rounded-[22px] px-4 py-3 space-y-2.5">
-            <div className="space-y-1">
-              <div className="flex items-center justify-between gap-2">
-                <div className="inline-flex items-center gap-2 min-w-0">
-                  <span className="w-2 h-2 rounded-full bg-[#1F9D45] animate-pulse shrink-0" />
-                  <span className="text-[13px] font-semibold text-[#1D1D1F] truncate">
-                    {isRunning
-                      ? localizeLiveLabel(liveActivity?.label, lang)
-                      : t("chat.waiting_subagents")}
-                  </span>
-                </div>
-                <span className="text-[11.5px] font-semibold tabular-nums text-[#0071E3] shrink-0">
-                  {isRunning && liveActivity && liveActivity.step_count > 0
-                    ? t("chat.step_n", { count: liveActivity.step_count })
-                    : t("chat.running")}
-                  {isRunning && runningSec > 0 ? ` · ${formatElapsedCompact(runningSec)}` : ""}
-                </span>
-              </div>
-              {isRunning && liveActivity?.focus && liveActivity.focus !== liveActivity.label && (
-                <div className="text-[11.5px] text-[#636366] pl-4 truncate">
-                  {liveActivity.focus}
-                </div>
-              )}
-            </div>
-
-            {activeSubagents.length > 0 && (
-              <div className="space-y-1.5">
-                {activeSubagents.map((sub) => {
-                  const parsedStart = Date.parse(sub.started_at || "");
-                  const elapsedSec = Number.isNaN(parsedStart)
-                    ? 0
-                    : Math.max(0, Math.floor((nowTick - parsedStart) / 1000));
-                  const subStatus =
-                    sub.status_label && sub.status_label !== "后台运行中…"
-                      ? localizeLiveLabel(sub.status_label, lang)
-                      : t("chat.subagent_background");
-                  return (
-                    <div
-                      key={sub.id}
-                      className="rounded-[15px] bg-[#F7F9FC]/92 border border-[#0F172A]/7 px-3 py-2 space-y-1"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="inline-flex items-center gap-1.5 min-w-0">
-                          <Bot className="w-3.5 h-3.5 text-[#1F9D45] shrink-0" />
-                          <span className="text-[12.5px] font-semibold text-[#1D1D1F] truncate">
-                            {sub.title}
-                          </span>
-                        </div>
-                        <div className="inline-flex items-center gap-1.5 shrink-0">
-                          {sub.model && (
-                            <span className="text-[10.5px] font-medium px-2 py-0.5 rounded-full bg-[#E9EEF5] text-[#515154] max-w-[120px] truncate">
-                              {prettifyModel(sub.model)}
-                            </span>
-                          )}
-                          <span className="text-[11px] font-medium tabular-nums text-[#636366]">
-                            {formatElapsedCompact(elapsedSec)}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="text-[11.5px] text-[#636366] pl-5 truncate">
-                        {subStatus}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+          <LiveProgressCard
+            isRunning={isRunning}
+            runResetKey={runResetKey}
+            liveActivity={liveActivity}
+            activeSubagents={activeSubagents}
+          />
         )}
 
         {/* Floating Modified Files Pill */}
@@ -2059,70 +2055,163 @@ export function ChatView({
                   animate={{ opacity: 1, y: 0, scale: 1 }}
                   exit={{ opacity: 0, y: 8, scale: 0.94 }}
                   transition={{ type: "spring", stiffness: 420, damping: 30 }}
-                  className="absolute left-0 bottom-[52px] z-40 w-[216px] rounded-[22px] lg-sheet p-1.5 space-y-0.5 origin-bottom-left"
+                  className="absolute left-0 bottom-[52px] z-40 w-[264px] max-w-[calc(100vw-36px)] max-h-[calc(var(--vvh,100dvh)-140px)] overflow-y-auto overscroll-contain rounded-[22px] lg-sheet p-1.5 space-y-0.5 origin-bottom-left"
                 >
-                  <button
-                    type="button"
-                    disabled={uploading}
-                    onClick={() => {
-                      setPlusMenuOpen(false);
-                      photoInputRef.current?.click();
-                    }}
-                    className="w-full min-h-[44px] px-3 py-2 rounded-[16px] hover:bg-[#E8F2FD]/70 active:bg-[#E8F2FD] flex items-center gap-2.5 text-left transition-[background-color,transform] active:scale-[0.98] cursor-pointer touch-manipulation"
+                  {!editingPhrases && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={uploading}
+                        onClick={() => {
+                          setPlusMenuOpen(false);
+                          photoInputRef.current?.click();
+                        }}
+                        className="w-full min-h-[44px] px-3 py-2 rounded-[16px] hover:bg-[#E8F2FD]/70 active:bg-[#E8F2FD] flex items-center gap-2.5 text-left transition-[background-color,transform] active:scale-[0.98] cursor-pointer touch-manipulation"
+                      >
+                        <span className="w-8 h-8 rounded-full bg-[#E8F2FD] text-[#0071E3] flex items-center justify-center shrink-0">
+                          <ImagePlus className="w-4 h-4" />
+                        </span>
+                        <div className="min-w-0">
+                          <div className="text-[13.5px] font-semibold text-[#1D1D1F] leading-tight">
+                            {uploading ? t("chat.uploading") : t("chat.photo")}
+                          </div>
+                          <div className="text-[11px] text-[#636366] truncate">
+                            {t("chat.photo_menu_sub")}
+                          </div>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={uploading}
+                        onClick={() => {
+                          setPlusMenuOpen(false);
+                          fileInputRef.current?.click();
+                        }}
+                        className="w-full min-h-[44px] px-3 py-2 rounded-[16px] hover:bg-[#E8F2FD]/70 active:bg-[#E8F2FD] flex items-center gap-2.5 text-left transition-[background-color,transform] active:scale-[0.98] cursor-pointer touch-manipulation"
+                      >
+                        <span className="w-8 h-8 rounded-full bg-[#F2F5FA] text-[#515154] flex items-center justify-center shrink-0">
+                          <Paperclip className="w-4 h-4" />
+                        </span>
+                        <div className="min-w-0">
+                          <div className="text-[13.5px] font-semibold text-[#1D1D1F] leading-tight">
+                            {t("chat.file")}
+                          </div>
+                          <div className="text-[11px] text-[#636366] truncate">
+                            {t("chat.file_menu_sub")}
+                          </div>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPlusMenuOpen(false);
+                          setSkillPickerOpen(true);
+                        }}
+                        className="w-full min-h-[44px] px-3 py-2 rounded-[16px] hover:bg-[#E8F2FD]/70 active:bg-[#E8F2FD] flex items-center gap-2.5 text-left transition-[background-color,transform] active:scale-[0.98] cursor-pointer touch-manipulation"
+                      >
+                        <span className="w-8 h-8 rounded-full bg-[#E8F2FD] text-[#0071E3] flex items-center justify-center shrink-0">
+                          <Sparkles className="w-4 h-4" />
+                        </span>
+                        <div className="min-w-0">
+                          <div className="text-[13.5px] font-semibold text-[#1D1D1F] leading-tight">
+                            {t("chat.skill")}
+                          </div>
+                          <div className="text-[11px] text-[#636366] truncate">
+                            {t("chat.skill_menu_sub")}
+                          </div>
+                        </div>
+                      </button>
+                    </>
+                  )}
+
+                  {/* Compact Quick Phrases inside `+` popover (zero main-screen clutter) */}
+                  <div
+                    className={`px-2 pb-1.5 space-y-2 ${
+                      editingPhrases ? "pt-1.5" : "pt-1.5 mt-1 border-t border-[#0F172A]/8"
+                    }`}
                   >
-                    <span className="w-8 h-8 rounded-full bg-[#E8F2FD] text-[#0071E3] flex items-center justify-center shrink-0">
-                      <ImagePlus className="w-4 h-4" />
-                    </span>
-                    <div className="min-w-0">
-                      <div className="text-[13.5px] font-semibold text-[#1D1D1F] leading-tight">
-                        {uploading ? t("chat.uploading") : t("chat.photo")}
-                      </div>
-                      <div className="text-[11px] text-[#636366] truncate">
-                        {t("chat.photo_menu_sub")}
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-[#636366]">
+                        {t("chat.quick_phrases_title")}
+                      </span>
+                      <div className="inline-flex items-center gap-2">
+                        {editingPhrases && (
+                          <button
+                            type="button"
+                            onClick={handleResetQuickPhrases}
+                            className="text-[11px] font-medium text-[#636366] hover:text-[#1D1D1F] cursor-pointer touch-manipulation"
+                          >
+                            {t("chat.quick_phrases_reset")}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setEditingPhrases((v) => !v)}
+                          className="text-[11px] font-semibold text-[#0058B3] cursor-pointer touch-manipulation"
+                        >
+                          {editingPhrases
+                            ? t("chat.quick_phrases_done")
+                            : t("chat.quick_phrases_manage")}
+                        </button>
                       </div>
                     </div>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={uploading}
-                    onClick={() => {
-                      setPlusMenuOpen(false);
-                      fileInputRef.current?.click();
-                    }}
-                    className="w-full min-h-[44px] px-3 py-2 rounded-[16px] hover:bg-[#E8F2FD]/70 active:bg-[#E8F2FD] flex items-center gap-2.5 text-left transition-[background-color,transform] active:scale-[0.98] cursor-pointer touch-manipulation"
-                  >
-                    <span className="w-8 h-8 rounded-full bg-[#F2F5FA] text-[#515154] flex items-center justify-center shrink-0">
-                      <Paperclip className="w-4 h-4" />
-                    </span>
-                    <div className="min-w-0">
-                      <div className="text-[13.5px] font-semibold text-[#1D1D1F] leading-tight">
-                        {t("chat.file")}
-                      </div>
-                      <div className="text-[11px] text-[#636366] truncate">
-                        {t("chat.file_menu_sub")}
-                      </div>
+
+                    <div className="flex flex-wrap gap-1.5 max-h-[180px] overflow-y-auto overscroll-contain no-scrollbar">
+                      {quickPhrases.map((phrase) =>
+                        editingPhrases ? (
+                          <span
+                            key={phrase}
+                            className="inline-flex items-center gap-1 max-w-full pl-2.5 pr-1 py-1 rounded-full bg-[#F2F5FA] border border-[#0F172A]/8 text-[12px] text-[#1D1D1F]"
+                          >
+                            <span className="truncate">{phrase}</span>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveQuickPhrase(phrase)}
+                              aria-label={t("chat.quick_phrases_remove_aria", { text: phrase })}
+                              className="w-5 h-5 rounded-full bg-white text-[#636366] flex items-center justify-center shrink-0 cursor-pointer touch-manipulation"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </span>
+                        ) : (
+                          <button
+                            key={phrase}
+                            type="button"
+                            onClick={() => insertQuickPhrase(phrase)}
+                            className="max-w-full px-2.5 py-1.5 rounded-full bg-[#F2F5FA] hover:bg-[#E8F2FD] active:bg-[#E8F2FD] text-[12px] font-medium text-[#1D1D1F] truncate active:scale-[0.97] transition-[background-color,transform] cursor-pointer touch-manipulation"
+                          >
+                            {phrase}
+                          </button>
+                        )
+                      )}
                     </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPlusMenuOpen(false);
-                      setSkillPickerOpen(true);
-                    }}
-                    className="w-full min-h-[44px] px-3 py-2 rounded-[16px] hover:bg-[#E8F2FD]/70 active:bg-[#E8F2FD] flex items-center gap-2.5 text-left transition-[background-color,transform] active:scale-[0.98] cursor-pointer touch-manipulation"
-                  >
-                    <span className="w-8 h-8 rounded-full bg-[#E8F2FD] text-[#0071E3] flex items-center justify-center shrink-0">
-                      <Sparkles className="w-4 h-4" />
-                    </span>
-                    <div className="min-w-0">
-                      <div className="text-[13.5px] font-semibold text-[#1D1D1F] leading-tight">
-                        {t("chat.skill")}
+
+                    {editingPhrases && (
+                      <div className="flex items-center gap-1.5 pt-0.5">
+                        <input
+                          type="text"
+                          value={newPhraseDraft}
+                          onChange={(e) => setNewPhraseDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              handleAddQuickPhrase();
+                            }
+                          }}
+                          placeholder={t("chat.quick_phrases_add_placeholder")}
+                          className="flex-1 min-w-0 h-9 px-3 rounded-full bg-[#F2F5FA] border border-[#0F172A]/10 text-[16px] text-[#1D1D1F] placeholder:text-[#636366] focus:outline-none focus:border-[#0071E3]"
+                        />
+                        <button
+                          type="button"
+                          disabled={!newPhraseDraft.trim()}
+                          onClick={handleAddQuickPhrase}
+                          className="shrink-0 h-9 px-3 rounded-full bg-[#0071E3] disabled:bg-[#D1D5DB] text-white text-[12px] font-semibold cursor-pointer touch-manipulation"
+                        >
+                          {t("chat.quick_phrases_add_btn")}
+                        </button>
                       </div>
-                      <div className="text-[11px] text-[#636366] truncate">
-                        {t("chat.skill_menu_sub")}
-                      </div>
-                    </div>
-                  </button>
+                    )}
+                  </div>
                 </motion.div>
               )}
             </AnimatePresence>
@@ -2246,30 +2335,38 @@ export function ChatView({
         onCompact={handleCompact}
       />
 
-      {/* Modified Files & Git Diff Sheet */}
-      <FilesSheet
-        open={filesOpen}
-        onClose={() => setFilesOpen(false)}
-        conversationId={conversation.id}
-        initialFiles={modifiedFiles}
-        onPreviewFile={(p, name, kind) => {
-          setFilesOpen(false);
-          openLocalPreview(p, name, kind);
-        }}
-        onCopyFile={handleCopyLocalDoc}
-        onToast={onToast}
-      />
+      {/* Lazy-Loaded Modified Files & Git Diff Sheet */}
+      {filesEverOpened && (
+        <Suspense fallback={null}>
+          <LazyFilesSheet
+            open={filesOpen}
+            onClose={() => setFilesOpen(false)}
+            conversationId={conversation.id}
+            initialFiles={modifiedFiles}
+            onPreviewFile={(p, name, kind) => {
+              setFilesOpen(false);
+              openLocalPreview(p, name, kind);
+            }}
+            onCopyFile={handleCopyLocalDoc}
+            onToast={onToast}
+          />
+        </Suspense>
+      )}
 
-      {/* Local Markdown / Text Document Liquid Glass Reader & One-Tap Copy */}
-      <DocViewerSheet
-        open={Boolean(docPreview)}
-        path={docPreview?.path || ""}
-        title={docPreview?.title}
-        conversationId={conversation.id}
-        projectId={conversation.project_id || undefined}
-        onClose={() => setDocPreview(null)}
-        onToast={onToast}
-      />
+      {/* Lazy-Loaded Local Markdown / Text Document Liquid Glass Reader & One-Tap Copy */}
+      {docEverOpened && (
+        <Suspense fallback={null}>
+          <LazyDocViewerSheet
+            open={Boolean(docPreview)}
+            path={docPreview?.path || ""}
+            title={docPreview?.title}
+            conversationId={conversation.id}
+            projectId={conversation.project_id || undefined}
+            onClose={() => setDocPreview(null)}
+            onToast={onToast}
+          />
+        </Suspense>
+      )}
 
       {/* Lazy-Loaded Rich Media Preview Sheet (PDF Scheme A / Video / Audio / Sandboxed HTML) */}
       {mediaSheetEverOpened && (
@@ -2288,35 +2385,47 @@ export function ChatView({
         </Suspense>
       )}
 
-      {/* Desktop Antigravity Skill Picker */}
-      <SkillPickerSheet
-        open={skillPickerOpen}
-        skills={skills}
-        loading={skillsLoading}
-        onClose={() => setSkillPickerOpen(false)}
-        onRefresh={() => void loadSkills(true)}
-        onSelect={insertSkillCommand}
-      />
+      {/* Lazy-Loaded Desktop Antigravity Skill Picker */}
+      {skillsEverOpened && (
+        <Suspense fallback={null}>
+          <LazySkillPickerSheet
+            open={skillPickerOpen}
+            skills={skills}
+            loading={skillsLoading}
+            onClose={() => setSkillPickerOpen(false)}
+            onRefresh={() => void loadSkills(true)}
+            onSelect={insertSkillCommand}
+          />
+        </Suspense>
+      )}
 
-      {/* In-Chat Model Picker Sheet */}
-      <ModelPickerSheet
-        open={modelPickerOpen}
-        models={models}
-        loading={modelsLoading}
-        activeModelId={activeModelId}
-        pendingModelId={selectedModelId}
-        onClose={() => setModelPickerOpen(false)}
-        onSelect={(m) => {
-          setSelectedModelId(m.id === activeModelId ? "" : m.id);
-          setModelPickerOpen(false);
-          if (m.id !== activeModelId) {
-            onToast(t("chat.model_switched_toast", { model: m.label || prettifyModel(m.id) }));
-          }
-        }}
-      />
+      {/* Lazy-Loaded In-Chat Model Picker Sheet */}
+      {modelsEverOpened && (
+        <Suspense fallback={null}>
+          <LazyModelPickerSheet
+            open={modelPickerOpen}
+            models={models}
+            loading={modelsLoading}
+            activeModelId={activeModelId}
+            pendingModelId={selectedModelId}
+            onClose={() => setModelPickerOpen(false)}
+            onSelect={(m) => {
+              setSelectedModelId(m.id === activeModelId ? "" : m.id);
+              setModelPickerOpen(false);
+              if (m.id !== activeModelId) {
+                onToast(t("chat.model_switched_toast", { model: m.label || prettifyModel(m.id) }));
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
-      {/* Fullscreen Image Lightbox (Pinch-to-Zoom + Double-Tap + Drag-to-Dismiss) */}
-      <ImageLightbox url={lightboxUrl} onClose={() => setLightboxUrl("")} />
+      {/* Lazy-Loaded Fullscreen Image Lightbox (Pinch-to-Zoom + Double-Tap + Drag-to-Dismiss) */}
+      {lightboxEverOpened && (
+        <Suspense fallback={null}>
+          <LazyImageLightbox url={lightboxUrl} onClose={() => setLightboxUrl("")} />
+        </Suspense>
+      )}
     </div>
   );
 }

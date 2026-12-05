@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { memo, useMemo } from "react";
 import type { FilePreviewKind } from "../types";
 import { api } from "../lib/api";
 import { copyTextReliable } from "../lib/clipboard";
@@ -15,7 +15,7 @@ interface MarkdownBlockProps {
   onToast?: (msg: string) => void;
 }
 
-export function MarkdownBlock({
+export const MarkdownBlock = memo(function MarkdownBlock({
   content,
   conversationId,
   projectId,
@@ -175,4 +175,4 @@ export function MarkdownBlock({
       )}
     </div>
   );
-}
+});

@@ -2,6 +2,24 @@
 
 All notable changes to **Antigravity Mobile Remote** are documented in this file.
 
+## [v1.6.0] - 2026-12-06
+
+### Highlights & Upgrades
+- **Long-Chat Rendering Isolation & 3.2× Lighter Cold Boot (`ChatTurnItem.tsx`, `MarkdownBlock.tsx`, `vite.config.ts`, `App.tsx`, `sw.js`)**:
+  - Extracted memoized `ChatTurnItem` and isolated `LiveProgressCard` (with its own 1-second stopwatch) out of `ChatView.tsx` and wrapped `MarkdownBlock` in `React.memo`, paired with `.agy-turn-virtual` (`content-visibility: auto; contain-intrinsic-size: auto 180px`) on older turns so typing, scrolling, and live execution ticks never re-render the full chat history.
+  - Added Vite `manualChunks` (`vendor-react`, `vendor-motion`, `vendor-ui`), cutting the main app entry chunk from `633.7 KB` (`189.7 KB` gzip) down to **`198.0 KB` (`56.2 KB` gzip)**, lazy-loaded all 7 secondary sheets with sticky mount flags, and introduced persistent `agy-mobile-assets-v1` (48-entry cap) caching in Service Worker (`agy-mobile-shell-v12.21`).
+- **Zero-Wait Conversation Prefetch (`api.ts`, `HomeView.tsx`, `ChatView.tsx`, `main.py`)**:
+  - Added single-flight `prefetchSteps` / `consumePrefetchedSteps` (8s TTL, 4-entry LRU cap) triggered on `onPointerDown` with instant-click deduplication and `mark_read=false` so scrolling past unread rows never falsely clears unread indicators while genuine taps open instantaneously.
+- **High-Frequency Mobile Micro-UX (`ChatTurnItem.tsx`, `ChatView.tsx`, `quickPhrases.ts`, `i18n.tsx`)**:
+  - Added a 1-tap **Quote (`引用`)** pill next to Copy Reply that inserts a clean `> ` excerpt into the composer and focuses it automatically.
+  - Added zero-bloat in-memory **in-chat search** inside the collapsible top menu (`16px` input, live `1/N` match counter, `↑/↓` jump navigation, active blue highlight ring, and a compact floating navigator when the menu collapses).
+  - Added customizable **Quick Prompts (`常用指令`)** inside the existing `+` popover (up to 8 localStorage-persisted pills with inline add/delete management and zero extra toolbar clutter).
+- **0.5s Automatic Desktop-to-Mobile Unread Synchronization (`events.py`, `main.py`, `test_stage1.py`)**:
+  - Added a zero-idle-I/O, strictly read-only background watcher (`_desktop_read_sync_loop`, 0.5s tick with `mtime_ns` caching) inspecting `~/.gemini/antigravity/annotations/<cid>.pbtxt` (`last_user_view_time` & `archival_status_timestamp`) against sub-second `created_at_ts` (derived from `transcript.jsonl` `mtime`).
+  - Clicking/viewing an unread conversation on Mac Desktop—even without sending a follow-up prompt—automatically clears iPhone bell counts and Home green dots within `~0.5s` via event-loop-safe SSE `notifications_read`, reconciles immediately on wake/init/refresh, and skips phantom alerts & APNs pushes when Desktop has already viewed the finished reply (17/17 backend tests passing).
+- **Original iOS 27 Liquid Glass Baby Manta Icon Set (`web/public/*`, `plugin/assets/logo.svg`, `web/index.html`, `manifest.webmanifest`)**:
+  - Designed and optically recentered an original, full-bleed iOS 27 Liquid Glass Baby Manta icon (Concept 7B) across `apple-touch-icon.png` (`180×180`), `icon-192.png` (`192×192`), `icon-512.png` (`512×512`), `favicon-32.png` (`32×32` squircle), `icon.svg`, and `plugin/assets/logo.svg` with cache-busting `?v=7b` tags.
+
 ## [v1.5.0] - 2026-12-05
 
 ### Highlights & Upgrades

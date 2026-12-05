@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AgentNotification,
   ContextMetrics,
@@ -29,11 +29,14 @@ import {
 import { PairingView } from "./components/PairingView";
 import { HomeView } from "./components/HomeView";
 import { ChatView } from "./components/ChatView";
-import { NewChatSheet } from "./components/NewChatSheet";
 import { FloatingBubble, NotificationBellButton } from "./components/FloatingBubble";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { FaceIdLockScreen } from "./components/FaceIdLockScreen";
 import { DynamicIslandToast } from "./components/DynamicIslandToast";
+
+const LazyNewChatSheet = lazy(() =>
+  import("./components/NewChatSheet").then((m) => ({ default: m.NewChatSheet }))
+);
 
 export default function App() {
   const { t } = useI18n();
@@ -69,6 +72,7 @@ export default function App() {
   const [selectedConversationCache, setSelectedConversationCache] =
     useState<ConversationItem | null>(null);
   const [newChatOpen, setNewChatOpen] = useState(false);
+  const [newChatEverOpened, setNewChatEverOpened] = useState(false);
   const [notifications, setNotifications] = useState<AgentNotification[]>([]);
   const [approvals, setApprovals] = useState<PendingApprovalItem[]>([]);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
@@ -894,6 +898,7 @@ export default function App() {
           }}
           onOpenNewChat={(presetPid) => {
             setNewChatPresetProjectId(presetPid || "");
+            setNewChatEverOpened(true);
             setNewChatOpen(true);
             if (models.length === 0) {
               api
@@ -1001,15 +1006,19 @@ export default function App() {
       {/* Centered Standalone Chinese Permission Approval Modal (decoupled from bell drawer) */}
       <ApprovalModal approvals={approvals} onDecide={handleDecideApproval} />
 
-      <NewChatSheet
-        open={newChatOpen}
-        onClose={() => setNewChatOpen(false)}
-        projects={projects}
-        models={models}
-        defaultProjectId={newChatPresetProjectId}
-        onCreated={handleCreated}
-        onToast={showToast}
-      />
+      {newChatEverOpened && (
+        <Suspense fallback={null}>
+          <LazyNewChatSheet
+            open={newChatOpen}
+            onClose={() => setNewChatOpen(false)}
+            projects={projects}
+            models={models}
+            defaultProjectId={newChatPresetProjectId}
+            onCreated={handleCreated}
+            onToast={showToast}
+          />
+        </Suspense>
+      )}
 
       {appLocked && <FaceIdLockScreen onUnlocked={() => setAppLocked(false)} />}
 

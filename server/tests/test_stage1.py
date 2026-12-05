@@ -1642,6 +1642,129 @@ def test_hls_event_ext_x_start_and_media_head_support(tmp_path: Path, monkeypatc
         assert raw_ticket_head.headers.get("content-length") == "512"
 
 
+def test_desktop_annotation_view_time_auto_syncs_mobile_unread(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import os
+    import time
+
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+    monkeypatch.setattr("app.main.is_localhost_request", lambda _req: True)
+
+    cfg = _make_test_settings(tmp_path)
+    ann_dir = cfg.antigravity_app_data_dir / "annotations"
+    ann_dir.mkdir(parents=True, exist_ok=True)
+
+    cid = "conv-sync-demo"
+    cid_archived = "conv-sync-arch"
+    now_ts = time.time()
+
+    # Seed transcript for conv-sync-demo finished at (now_ts - 2.0)
+    tr_dir = cfg.brain_dir / cid / ".system_generated" / "logs"
+    tr_dir.mkdir(parents=True, exist_ok=True)
+    tr_file = tr_dir / "transcript.jsonl"
+    tr_file.write_text(
+        json.dumps(
+            {
+                "step_index": 0,
+                "source": "ASSISTANT",
+                "type": "RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-06T01:00:00Z",
+                "content": "桌面端已完成任务。",
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    reply_mtime = now_ts - 2.0
+    os.utime(tr_file, (reply_mtime, reply_mtime))
+
+    # Desktop last viewed 60s BEFORE reply finished -> must remain UNREAD
+    old_sec = int(reply_mtime - 60)
+    (ann_dir / f"{cid}.pbtxt").write_text(
+        f'title:"Demo Sync"  last_user_view_time:{{seconds:{old_sec}  nanos:120000000}}\n',
+        encoding="utf-8",
+    )
+
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        pin = app.state.auth.get_active_pairing()["pin"]
+        token = client.post("/api/auth/pair", json={"pin": pin, "device_name": "iPhone"}).json()["token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # 1. Stop hook creates an unread notification with sub-second created_at_ts
+        stop_res = client.post(
+            "/api/hooks/stop",
+            json={"conversation_id": cid, "termination_reason": "NO_TOOL_CALL"},
+        )
+        assert stop_res.status_code == 200
+        note = stop_res.json()["notification"]
+        note_id = note["id"]
+        assert abs(note["created_at_ts"] - reply_mtime) < 0.05
+
+        # 2. Prefetching steps with mark_read=false (e.g. touch-scrolling HomeView) must NOT clear unread
+        prefetch_res = client.get(
+            f"/api/conversations/{cid}/steps?after_step=-1&limit=60&include_full=true&mark_read=false",
+            headers=headers,
+        )
+        assert prefetch_res.status_code == 200
+        pending = client.get("/api/events/pending", headers=headers).json()
+        assert pending["unread_count"] == 1
+        assert pending["notifications"][0]["id"] == note_id
+
+        # 3. Simulate clicking the conversation on Mac Desktop (updates last_user_view_time >= reply_mtime)
+        #    The 0.5s background watcher must automatically mark it read AND push notifications_read!
+        sub_q = app.state.events.subscribe()
+        try:
+            viewed_sec = int(reply_mtime) + 5
+            (ann_dir / f"{cid}.pbtxt").write_text(
+                f'title:"Demo Sync"  last_user_view_time:{{seconds:{viewed_sec}  nanos:480000000}}\n',
+                encoding="utf-8",
+            )
+            cleared_in_bg = False
+            for _ in range(20):
+                if not app.state.events.has_unread:
+                    cleared_in_bg = True
+                    break
+                time.sleep(0.1)
+            assert cleared_in_bg is True
+            sse_msg = sub_q.get_nowait()
+            assert sse_msg["event"] == "notifications_read"
+            assert note_id in sse_msg["data"]["ids"]
+        finally:
+            app.state.events.unsubscribe(sub_q)
+        assert client.get("/api/events/pending", headers=headers).json()["unread_count"] == 0
+
+        # 4. If Desktop ALREADY viewed at/after transcript mtime when Stop hook fires, skip phantom unread
+        stop_again = client.post(
+            "/api/hooks/stop",
+            json={"conversation_id": cid, "termination_reason": "NO_TOOL_CALL"},
+        )
+        assert stop_again.status_code == 200
+        assert stop_again.json().get("skipped") == "desktop_already_read"
+        assert client.get("/api/events/pending", headers=headers).json()["unread_count"] == 0
+
+        # 5. Archiving a conversation on Desktop also clears stale unread automatically
+        app.state.events.push_notification(
+            conversation_id=cid_archived,
+            title="Archived Chat",
+            project_name="Demo",
+            snippet="done",
+            created_at_ts=now_ts - 10.0,
+        )
+        assert client.get("/api/events/pending", headers=headers).json()["unread_count"] == 1
+        arch_sec = int(now_ts) + 1
+        (ann_dir / f"{cid_archived}.pbtxt").write_text(
+            f'title:"Archived Chat"  archived:true  archival_status_timestamp:{{seconds:{arch_sec}  nanos:0}}\n',
+            encoding="utf-8",
+        )
+        assert client.get("/api/events/pending", headers=headers).json()["unread_count"] == 0
+
+
+
 
 
 

@@ -1,7 +1,7 @@
 {
   "name": "antigravity-mobile-bridge",
   "displayName": "手机端遥控台",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "个人专属 Antigravity 手机遥控桥接插件（零常驻规则占用）：随桌面端托管本地网关与 5G 穿透隧道、任务完成实时推手机顶栏未读铃铛、高危命令手机端远程审批。",
   "logo": "assets/logo.svg",
   "author": {
