@@ -9,7 +9,7 @@
   <p><i>苹果 iOS 27 液态玻璃 PWA · 锁屏系统推送 · 秒弹 Face ID 锁 · 电脑 Skill 随手调用 · .md 文档一键复制</i></p>
 
   <p>
-    <a href="https://github.com/shixiaohouya/antigravity-mobile-remote/releases/tag/v1.6.0"><img src="https://img.shields.io/badge/版本-v1.6.0-0071E3?style=flat-square" alt="版本 v1.6.0" /></a>
+    <a href="https://github.com/shixiaohouya/antigravity-mobile-remote/releases/tag/v1.7.0"><img src="https://img.shields.io/badge/版本-v1.7.0-0071E3?style=flat-square" alt="版本 v1.7.0" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/协议-MIT-1F9D45?style=flat-square" alt="MIT License" /></a>
     <img src="https://img.shields.io/badge/平台-macOS%20%2B%20iOS-1D1D1F?style=flat-square&logo=apple&logoColor=white" alt="macOS + iOS" />
     <img src="https://img.shields.io/badge/5G%20穿透-Cloudflare%20HTTP%2F2-F38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare HTTP/2" />
@@ -29,8 +29,8 @@
 
 | 核心能力 | 实打实的体验细节 |
 |---|---|
-| **iOS 27 液态玻璃原生 PWA** | React 19 + Tailwind v4 + Framer Motion 精雕（入口主包压缩 3.2× 至 `56.2 KB` gzip + 7 个二级抽屉按需懒加载 + SW 持久化资源缓存）：全新原创 **iOS 27 液态玻璃小鳐图标**、**长对话 `React.memo` 渲染隔离与 `content-visibility` 虚拟化**、**首页按下瞬时预取零延迟进对话**、**120fps 惯性右滑返回 / 两段左滑置顶归档 / 阻尼下拉刷新 / 双指缩放看图 / 独立居中中文审批窗**，以及**一键引用回复、会话内极速检索与 `+` 菜单自定义常用指令**，`impeccable detect` 0 违例。 |
-| **零臃肿全模态预览 + 5G 视频秒播** | 懒加载液态玻璃预览抽屉（仅 `6.38 KB` gzip，零新增三方重库）：AI 回复底部自动去重展示 **4:3 图片/视频液态玻璃缩略图画廊**；支持 **Apple Silicon 硬件加速 540p 2 秒低码 HLS 边转边播**（354 MB 原片约 0.6s 出首段、总流量缩减 55×，支持原画/流畅切换与关闭秒断后台下载）、Mac 端按页渲染 **PDF**、临时票据沙箱 **HTML 交互页**、HEIC 图片及 `.md`/代码块一键复制。 |
+| **iOS 27 液态玻璃原生 PWA** | React 19 + Tailwind v4 + Framer Motion 精雕（入口主包压缩至 `58.4 KB` gzip + 7 个二级抽屉按需懒加载与分片自愈边界 + SW `v12.23` 防投毒缓存）：全新原创 **iOS 27 液态玻璃小鳐图标**、**长对话 `React.memo` 渲染隔离与 `content-visibility` 虚拟化**、**首页按下瞬时预取零延迟进对话**、**120fps 惯性右滑返回 / 两段左滑置顶归档 / 多图左右滑动灯箱与双指缩放 / 独立居中中文审批窗**，以及**一键引用回复、会话内极速检索、`+` 菜单自定义常用指令、双保险红色停止按钮与带原附件零流量撤回重编**，`impeccable detect` 0 违例。 |
+| **零臃肿全模态预览 + 5G 视频秒播** | 懒加载液态玻璃预览抽屉（仅 `6.03 KB` gzip，零新增三方重库）：AI 回复底部自动去重展示 **4:3 图片/视频液态玻璃缩略图画廊**；支持 **Apple Silicon 硬件加速 540p 2 秒低码 HLS 边转边播**（354 MB 原片约 0.6s 出首段、总流量缩减 55×，支持原画/流畅切换与关闭秒断后台下载）、Mac 端按页渲染 **PDF**（支持左右滑翻页放大）、临时票据沙箱 **HTML 交互页**、HEIC 图片、`.docx`/`.xlsx`/`.zip` 原生下载卡片及 `.md`/代码块一键复制；完整兼容新版 `gitFolder` 项目目录与超长截断日志全量鉴权。 |
 | **对话内实时换模型 + 子代理实时看板** | 极简底栏将相册（图片+100MB视频）/文件/技能收拢进 **`+` 聚合菜单**，并列**对话内实时切模型胶囊**（单条消息即刻切换模型，无需开新会话）与圆形上下文占比环；顶栏与运行卡实时透出**活跃子代理数量与嵌套进度卡片**，同时彻底隔离 `run_workflow` 子代理不污染主列表。 |
 | **锁屏系统通知 + 0.5s 跨端已读同步 + Face ID** | 接入 iOS 16.4+ 原生 **Web Push（直走苹果 APNs，零三方中转）**，自动过滤子智能体幽灵通知；**电脑端点击查看未读会话（即使不发新消息）0.5 秒内通过只读监听 + SSE 自动消掉手机端红点与绿点**；内置 WebAuthn **Face ID 生物锁**（本机安全隔区 0ms 瞬时唤起 + 15 秒切出宽限 + Mac 6 位 PIN 兜底）。 |
 | **高密度三态项目列表 + 中英双语切换** | 与桌面端 1:1 同步归档的纯标题高密度列表（**蓝色转圈运行中 / 翠绿圆点运行完未读 / 任务完成自动排第一**）；**内置完整中英双语界面**（首次访问自动匹配手机系统语言，首页顶栏提供 `EN` / `中` 胶囊一键无刷切换，展开状态卡支持 `自动 / 中文 / EN`）；防 SSE 缓冲 GZip + 首屏 60 步极速加载 + 新建秒进 + IndexedDB `<0.3s` 切回秒开。 |
@@ -82,7 +82,7 @@ flowchart LR
 
 ### 方式一（最省心推荐）：下载预编译 Release 包 + 发一段话给 Antigravity 自动装
 
-1. 前往 [**Releases 最新版**](https://github.com/shixiaohouya/antigravity-mobile-remote/releases/latest) 下载 **`Antigravity-Mobile-Remote-v1.6.0.zip`**（已内置编译好的 `web/dist/`，**免装 Node.js / pnpm**）。
+1. 前往 [**Releases 最新版**](https://github.com/shixiaohouya/antigravity-mobile-remote/releases/latest) 下载 **`Antigravity-Mobile-Remote-v1.7.0.zip`**（已内置编译好的 `web/dist/`，**免装 Node.js / pnpm**）。
 2. 解压到你 Mac 上一个不会乱删的常驻目录（如 `~/Applications/Antigravity-Mobile-Remote`），**用 Antigravity 打开该文件夹**，直接把下面这段话发给它：
 
 ```text
@@ -139,6 +139,7 @@ antigravity-mobile-remote/
 - [x] **`v1.4.0` · 全站中英双语版 + 80× 极速刷新**：全站 15 个组件原生中英双语（自动识别手机系统语言 + 首页顶栏 `EN` / `中` 胶囊 0 延迟无重连切换 + 状态卡“自动 / 中文 / EN”三档）、快扫/深扫分层解耦与单飞去重（后端同步从 `21.6～40s` 压至 `0.27s`）+ 10 秒 LS 状态缓存、补齐中英版 VPN / Clash TUN 模式防 `Error 1033` 永久放行教程
 - [x] **`v1.5.0` · 全模态预览秒播、对话内换模型、子代理看板与无感切网加固**：新增懒加载全模态预览（图片/HEIC、Mac 按页渲染 PDF、临时票据沙箱 HTML、Apple 硬件 540p/24fps 低码 2s HLS 边转边播 + 首帧防偷跑原画与关闭灭杀僵尸流）、AI 回复底部 4:3 液态玻璃双列媒体画廊、对话内实时切换模型 + 活跃子代理嵌套卡片 + 极简 `+` 聚合输入栏、根治 `run_workflow` 子代理泄露、以及 `uvicorn 120s Keep-Alive` + 挂钟 8s 心跳 + 2.8s 静默切网宽限 SSE 引擎
 - [x] **`v1.6.0` · 极致流畅架构、高频微效率、0.5s 跨端已读同步与全新小鳐图标**：抽离 `React.memo` 对话轮次与 `content-visibility` 长对话虚拟化（秒表跳动零全树重绘）、Vite 拆包主入口瘦身 3.2×（`198 KB / 56.2 KB gzip`）+ 7 个二级抽屉懒加载 + SW 持久化资源缓存、首页按下瞬时预取（`mark_read=false` 防滑动误消未读）、一键引用 AI 回复 / 对话内关键词极速跳转 / `+` 菜单可管理常用指令胶囊、桌面端点击查阅 0.5 秒自动同步消手机未读（纯只读监听 `annotations/*.pbtxt` + SSE 实时广播），以及全新原创 iOS 27 液态玻璃 Q 弹小鳐全套图标
+- [x] **`v1.7.0` · 双保险停止、带原附件重编、多图左右滑灯箱与 PDF/MD 根治修复**：重写 3 槽横向轮播多图灯箱（方向锁防误触 + 邻图预加载 + PDF 放大翻页）；新增手机端双保险红色停止按钮（底部发送键运行态自动切红 + 进度卡常驻停止胶囊 + `PreToolUse` 覆盖 6 类工具 `<2ms` 硬刹车）；新增已发消息“重新编辑 / 停止并重编”与待送达气泡“撤回重编”（`POST /api/attachments/reattach` 零流量复用原附件）；四层根治懒加载分片缓存投毒（缺失 `/assets/*` 返回 `404` + SW `v12.23 / assets-v2` 防缓存 HTML + `lazyWithChunkRetry` 自愈边界 + `.docx`/`.xlsx`/`.zip` 下载卡片）；彻底修复新版 `gitFolder` 项目与截断长日志导致的 PDF / `.md` 误报 403（含 macOS APFS NFC/NFD 归一化）
 - [ ] **`v2.0.0` · 多引擎统一遥控（Multi-Agent）**：自动探测本机已安装工具，按需扩展支持 **Claude Code**（`--resume` 流式续聊 + 原生 Hooks 推送审批 + Claude Skills）与 **Codex CLI**（`codex exec resume` 流式输出），实现一台 iPhone 统管 Mac 多套 AI 编程助手
 
 ---

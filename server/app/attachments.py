@@ -184,6 +184,45 @@ async def save_uploaded_file(
     }
 
 
+def register_existing_attachment(
+    resolved_path: Path,
+    *,
+    settings: Settings,
+    project_id: str = "",
+    conversation_id: str = "",
+) -> dict[str, Any]:
+    """Zero-copy registration of an already-authorized local file for mobile re-edit with attachments."""
+    if not resolved_path.exists() or not resolved_path.is_file():
+        raise HTTPException(status_code=404, detail="原附件文件不存在或已被移除")
+    size = resolved_path.stat().st_size
+    safe_name = sanitize_filename(resolved_path.name)
+    ext = resolved_path.suffix.lower()
+    mime_type = mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
+    att_id = uuid.uuid4().hex[:16]
+
+    thumb_path_str = ""
+    if ext in IMAGE_EXTENSIONS or mime_type.startswith("image/"):
+        thumb_file = settings.thumbs_dir / f"{att_id}.jpg"
+        if _generate_thumbnail(resolved_path, thumb_file):
+            thumb_path_str = str(thumb_file)
+    elif ext in VIDEO_EXTENSIONS or mime_type.startswith("video/"):
+        thumb_file = settings.thumbs_dir / f"{att_id}.jpg"
+        if _generate_video_thumbnail(resolved_path, thumb_file):
+            thumb_path_str = str(thumb_file)
+
+    return {
+        "id": att_id,
+        "conversation_id": conversation_id,
+        "project_id": project_id,
+        "filename": safe_name,
+        "stored_path": str(resolved_path),
+        "thumb_path": thumb_path_str,
+        "mime_type": mime_type,
+        "size_bytes": size,
+        "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
+
+
 def build_prompt_with_attachments(
     user_text: str,
     attachments: list[dict[str, Any]],

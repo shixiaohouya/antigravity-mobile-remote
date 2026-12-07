@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   AlertCircle,
@@ -18,6 +18,7 @@ import {
   RotateCw,
   Search,
   Sparkles,
+  Square,
   Star,
   X,
 } from "lucide-react";
@@ -39,6 +40,7 @@ import { mirrorCache } from "../lib/cache";
 import { copyAsyncTextReliable, copyTextReliable } from "../lib/clipboard";
 import { classifyFileKind } from "../lib/fileKinds";
 import { formatBytes, prettifyModel } from "../lib/format";
+import { extractReplyMedia } from "../lib/markdown";
 import {
   localizeProjectName,
   localizeSkillScopeBadge,
@@ -56,24 +58,26 @@ import {
   LiveProgressCard,
   type MergedTurn,
 } from "./ChatTurnItem";
+import type { LightboxImageItem } from "./ImageLightbox";
 import { ContextPopover } from "./ContextPopover";
+import { lazyWithChunkRetry, SheetErrorBoundary } from "../lib/lazyRetry";
 
-const LazyFilesSheet = lazy(() =>
+const LazyFilesSheet = lazyWithChunkRetry(() =>
   import("./FilesSheet").then((m) => ({ default: m.FilesSheet }))
 );
-const LazyDocViewerSheet = lazy(() =>
+const LazyDocViewerSheet = lazyWithChunkRetry(() =>
   import("./DocViewerSheet").then((m) => ({ default: m.DocViewerSheet }))
 );
-const LazyMediaPreviewSheet = lazy(() =>
+const LazyMediaPreviewSheet = lazyWithChunkRetry(() =>
   import("./MediaPreviewSheet").then((m) => ({ default: m.MediaPreviewSheet }))
 );
-const LazySkillPickerSheet = lazy(() =>
+const LazySkillPickerSheet = lazyWithChunkRetry(() =>
   import("./SkillPickerSheet").then((m) => ({ default: m.SkillPickerSheet }))
 );
-const LazyModelPickerSheet = lazy(() =>
+const LazyModelPickerSheet = lazyWithChunkRetry(() =>
   import("./ModelPickerSheet").then((m) => ({ default: m.ModelPickerSheet }))
 );
-const LazyImageLightbox = lazy(() =>
+const LazyImageLightbox = lazyWithChunkRetry(() =>
   import("./ImageLightbox").then((m) => ({ default: m.ImageLightbox }))
 );
 
@@ -251,13 +255,18 @@ export function ChatView({
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
   const [uploading, setUploading] = useState(false);
   const [sending, setSending] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [contextOpen, setContextOpen] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState(conversation.title);
-  const [lightboxUrl, setLightboxUrl] = useState<string>("");
+  const [lightboxState, setLightboxState] = useState<{
+    items: LightboxImageItem[];
+    index: number;
+  } | null>(null);
+  const conversationImagesRef = useRef<LightboxImageItem[]>([]);
   const [expandedTraces, setExpandedTraces] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string>("");
   const [showScrollBottom, setShowScrollBottom] = useState(false);
@@ -298,20 +307,46 @@ export function ChatView({
   const [editingPhrases, setEditingPhrases] = useState(false);
   const [newPhraseDraft, setNewPhraseDraft] = useState("");
 
+  const openLightboxForUrl = useCallback(
+    (
+      targetUrl: string,
+      label?: string,
+      customGallery?: { items: LightboxImageItem[]; index: number }
+    ) => {
+      if (customGallery && customGallery.items.length > 0) {
+        setLightboxEverOpened(true);
+        setLightboxState({
+          items: customGallery.items,
+          index: Math.max(0, Math.min(customGallery.items.length - 1, customGallery.index)),
+        });
+        return;
+      }
+      if (!targetUrl) return;
+      setLightboxEverOpened(true);
+      const all = conversationImagesRef.current;
+      const idx = all.findIndex((item) => item.url === targetUrl);
+      if (idx >= 0) {
+        setLightboxState({ items: all, index: idx });
+      } else {
+        setLightboxState({ items: [{ url: targetUrl, label }], index: 0 });
+      }
+    },
+    []
+  );
+
   const openLocalPreview = useCallback(
     (rawPath: string, label?: string, hintedKind?: FilePreviewKind, mimeType = "") => {
       if (!rawPath) return;
       const kind = hintedKind || classifyFileKind(rawPath, mimeType);
       const displayTitle = label || rawPath.split("/").pop() || "";
       if (kind === "image") {
-        setLightboxUrl(
-          api.buildFileRawUrl({
-            path: rawPath,
-            conversation_id: conversation.id,
-            project_id: conversation.project_id || undefined,
-            thumb: false,
-          })
-        );
+        const rawUrl = api.buildFileRawUrl({
+          path: rawPath,
+          conversation_id: conversation.id,
+          project_id: conversation.project_id || undefined,
+          thumb: false,
+        });
+        openLightboxForUrl(rawUrl, displayTitle);
         return;
       }
       if (kind === "text") {
@@ -321,7 +356,7 @@ export function ChatView({
       setMediaSheetEverOpened(true);
       setMediaPreview({ path: rawPath, title: displayTitle, kind });
     },
-    [conversation.id, conversation.project_id]
+    [conversation.id, conversation.project_id, openLightboxForUrl]
   );
 
   const chatRootRef = useRef<HTMLDivElement>(null);
@@ -395,8 +430,8 @@ export function ChatView({
     if (modelPickerOpen) setModelsEverOpened(true);
   }, [modelPickerOpen]);
   useEffect(() => {
-    if (lightboxUrl) setLightboxEverOpened(true);
-  }, [lightboxUrl]);
+    if (lightboxState) setLightboxEverOpened(true);
+  }, [lightboxState]);
   useEffect(() => {
     if (!plusMenuOpen) {
       setEditingPhrases(false);
@@ -414,6 +449,8 @@ export function ChatView({
     setRenaming(false);
     setMenuOpen(false);
     setDocPreview(null);
+    setMediaPreview(null);
+    setStopping(false);
     setChatSearchQuery("");
     setChatSearchIdx(0);
     lastAutoJumpedQueryRef.current = "";
@@ -502,12 +539,16 @@ export function ChatView({
       latestStepRef.current = nextLatest;
       setLatestStepIndex(nextLatest);
       setRunState(incoming.run_state);
-      if (incoming.run_state === "RUN_STATE_RUNNING") {
+      if (
+        incoming.run_state === "RUN_STATE_RUNNING" ||
+        incoming.run_state === "RUN_STATE_CANCELLING"
+      ) {
         if (incoming.live_activity !== undefined) {
           setLiveActivity(incoming.live_activity || null);
         }
       } else {
         setLiveActivity(null);
+        setStopping(false);
       }
       if (incoming.active_subagents !== undefined) {
         setActiveSubagents(incoming.active_subagents || []);
@@ -773,6 +814,63 @@ export function ChatView({
   }, [composerFocused, snapToBottom]);
 
   const turns = useMemo(() => buildDisplayTurns(steps), [steps]);
+  const lastUserTurnId = useMemo(() => {
+    for (let i = turns.length - 1; i >= 0; i -= 1) {
+      if (turns[i].kind === "user") return turns[i].id;
+    }
+    return "";
+  }, [turns]);
+
+  // Chronological gallery of all images across user turns, AI reply galleries, and pending uploads
+  const conversationImages = useMemo<LightboxImageItem[]>(() => {
+    const seen = new Set<string>();
+    const list: LightboxImageItem[] = [];
+    const pushItem = (url: string, label?: string) => {
+      if (!url || seen.has(url)) return;
+      seen.add(url);
+      list.push({ url, label });
+    };
+
+    for (const turn of turns) {
+      if (turn.kind === "user") {
+        for (const att of turn.attachments) {
+          if (!att.is_image || !att.path) continue;
+          const url = withAuthToken(
+            `/api/media/file?path=${encodeURIComponent(att.path)}&thumb=0`
+          );
+          pushItem(url, att.filename);
+        }
+      } else if (turn.kind === "assistant" && turn.content) {
+        const replyMedia = extractReplyMedia(turn.content);
+        for (const m of replyMedia) {
+          if (m.kind !== "image" || !m.path) continue;
+          const url = api.buildFileRawUrl({
+            path: m.path,
+            conversation_id: conversation.id,
+            project_id: conversation.project_id || undefined,
+            thumb: false,
+          });
+          pushItem(url, m.label);
+        }
+      }
+    }
+
+    for (const pm of pendingMessages) {
+      for (const att of pm.attachments) {
+        if (!att.has_thumb || att.mime_type.startsWith("video/") || !att.stored_path) continue;
+        const url = api.buildFileRawUrl({
+          path: att.stored_path,
+          conversation_id: conversation.id,
+          project_id: conversation.project_id || undefined,
+          thumb: false,
+        });
+        pushItem(url, att.filename);
+      }
+    }
+    return list;
+  }, [turns, pendingMessages, conversation.id, conversation.project_id]);
+
+  conversationImagesRef.current = conversationImages;
 
   function handleScroll() {
     const el = scrollRef.current;
@@ -893,6 +991,134 @@ export function ChatView({
     await dispatchOptimisticMessage(retried);
   }
 
+  const focusComposerAtEnd = useCallback(() => {
+    window.setTimeout(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        const len = el.value.length;
+        try {
+          el.setSelectionRange(len, len);
+        } catch {
+          // ignore
+        }
+      }
+    }, 45);
+  }, []);
+
+  const handleStopGeneration = useCallback(async () => {
+    if (stopping) return;
+    setStopping(true);
+    setRunState("RUN_STATE_CANCELLING");
+    try {
+      await api.stopConversation(conversation.id);
+      onToast(t("chat.stop_sent"));
+      window.setTimeout(() => syncIncremental(false), 600);
+      window.setTimeout(() => syncIncremental(false), 1800);
+    } catch (err: unknown) {
+      setStopping(false);
+      onToast(err instanceof ApiError ? err.message : t("chat.stop_failed"));
+    }
+  }, [conversation.id, onToast, stopping, syncIncremental, t]);
+
+  const handleRecallPending = useCallback(
+    (clientId: string) => {
+      const target = pendingMessages.find((m) => m.clientId === clientId);
+      if (!target) return;
+      setPendingMessages((prev) => prev.filter((m) => m.clientId !== clientId));
+      if (
+        target.status !== "failed" &&
+        (runState === "RUN_STATE_RUNNING" ||
+          runState === "RUN_STATE_CANCELLING" ||
+          activeSubagents.length > 0)
+      ) {
+        void handleStopGeneration();
+      }
+      setPlusMenuOpen(false);
+      setDraft(target.content || "");
+      if (target.attachments.length > 0) {
+        setAttachments((prev) => {
+          const seen = new Set(prev.map((x) => x.stored_path || x.id));
+          const merged = [...prev];
+          for (const att of target.attachments) {
+            const key = att.stored_path || att.id;
+            if (!seen.has(key)) {
+              seen.add(key);
+              merged.push(att);
+            }
+          }
+          return merged;
+        });
+        onToast(t("chat.reedit_loaded_att", { count: target.attachments.length }));
+      } else {
+        onToast(t("chat.reedit_loaded"));
+      }
+      focusComposerAtEnd();
+    },
+    [
+      activeSubagents.length,
+      focusComposerAtEnd,
+      handleStopGeneration,
+      onToast,
+      pendingMessages,
+      runState,
+      t,
+    ]
+  );
+
+  const handleReeditUserTurn = useCallback(
+    async (turn: MergedTurn, stopFirst: boolean) => {
+      if (stopFirst) {
+        void handleStopGeneration();
+      }
+      setPlusMenuOpen(false);
+      setDraft(turn.content || "");
+      focusComposerAtEnd();
+
+      const rawPaths = Array.from(
+        new Set(turn.attachments.map((a) => a.path).filter((p): p is string => Boolean(p)))
+      );
+      if (rawPaths.length === 0) {
+        onToast(t("chat.reedit_loaded"));
+        return;
+      }
+
+      onToast(t("chat.reedit_restoring"));
+      try {
+        const res = await api.reattachFiles({
+          paths: rawPaths,
+          conversation_id: conversation.id,
+          project_id: conversation.project_id || undefined,
+        });
+        const items = res.attachments || [];
+        if (items.length > 0) {
+          const deduped: UploadedAttachment[] = [];
+          const seen = new Set<string>();
+          for (const item of items) {
+            const key = item.stored_path || item.id;
+            if (!seen.has(key)) {
+              seen.add(key);
+              deduped.push(item);
+            }
+          }
+          setAttachments(deduped);
+          if (deduped.length >= rawPaths.length) {
+            onToast(t("chat.reedit_loaded_att", { count: deduped.length }));
+          } else {
+            onToast(
+              t("chat.reedit_partial_att", { loaded: deduped.length, total: rawPaths.length })
+            );
+          }
+        } else {
+          onToast(t("chat.reedit_loaded"));
+        }
+      } catch {
+        onToast(t("chat.reedit_loaded"));
+      }
+    },
+    [conversation.id, conversation.project_id, focusComposerAtEnd, handleStopGeneration, onToast, t]
+  );
+
   async function handleSaveRename() {
     const nextTitle = renameDraft.trim();
     if (!nextTitle || nextTitle === conversation.title) {
@@ -959,9 +1185,12 @@ export function ChatView({
     setExpandedTraces((prev) => ({ ...prev, [turnId]: !prev[turnId] }));
   }, []);
 
-  const handleOpenLightboxUrl = useCallback((url: string) => {
-    setLightboxUrl(url);
-  }, []);
+  const handleOpenLightboxUrl = useCallback(
+    (url: string) => {
+      openLightboxForUrl(url);
+    },
+    [openLightboxForUrl]
+  );
 
   const handleMediaThumbLoad = useCallback(() => {
     if (openingSnapRef.current || nearBottomRef.current) {
@@ -1093,7 +1322,7 @@ export function ChatView({
     modelPickerOpen ||
     Boolean(docPreview) ||
     Boolean(mediaPreview) ||
-    Boolean(lightboxUrl);
+    Boolean(lightboxState);
   const onBackRef = useRef(onBack);
   onBackRef.current = onBack;
 
@@ -1258,8 +1487,11 @@ export function ChatView({
   const clampedPct = Math.max(0, Math.min(100, usedPct));
   const ringCircumference = 2 * Math.PI * 5.5;
   const ringDashOffset = ringCircumference * (1 - clampedPct / 100);
-  const isRunning = runState === "RUN_STATE_RUNNING";
+  const isCancelling = runState === "RUN_STATE_CANCELLING";
+  const isRunning = runState === "RUN_STATE_RUNNING" || isCancelling;
   const isBusyTurn = isRunning || activeSubagents.length > 0;
+  const hasComposerContent = Boolean(draft.trim()) || attachments.length > 0;
+  const showStopCta = isBusyTurn && !hasComposerContent;
   const isReconnecting = connectionState === "reconnecting" || streamState === "reconnecting";
 
   // In-chat search match indexing (pure in-memory across loaded turns)
@@ -1690,6 +1922,7 @@ export function ChatView({
                 isCopied={copiedId === turn.id}
                 virtualized={!normalizedChatSearch && idx < turns.length - 8}
                 searchState={searchState}
+                canStopAndReedit={isBusyTurn && turn.id === lastUserTurnId}
                 registerTurnNode={registerTurnNode}
                 onToggleTrace={handleToggleTrace}
                 onOpenPreview={openLocalPreview}
@@ -1697,6 +1930,7 @@ export function ChatView({
                 onCopyDoc={handleCopyLocalDoc}
                 onCopyReply={handleCopyReply}
                 onQuoteReply={handleQuoteReply}
+                onReeditUserTurn={handleReeditUserTurn}
                 onMediaLoad={handleMediaThumbLoad}
                 onToast={onToast}
               />
@@ -1819,6 +2053,14 @@ export function ChatView({
                     </button>
                   </>
                 )}
+                <button
+                  type="button"
+                  onClick={() => handleRecallPending(pm.clientId)}
+                  className="inline-flex items-center gap-1 text-[#0058B3] font-medium cursor-pointer touch-manipulation"
+                >
+                  <Pencil className="w-3 h-3" />
+                  {t("chat.recall_reedit")}
+                </button>
               </div>
             </div>
           );
@@ -1828,6 +2070,9 @@ export function ChatView({
         {isBusyTurn && (
           <LiveProgressCard
             isRunning={isRunning}
+            isCancelling={isCancelling}
+            stopping={stopping}
+            onStop={handleStopGeneration}
             runResetKey={runResetKey}
             liveActivity={liveActivity}
             activeSubagents={activeSubagents}
@@ -1996,18 +2241,30 @@ export function ChatView({
               }
               className="flex-1 min-w-0 px-2 py-1 text-[16px] leading-snug text-[#1D1D1F] placeholder:text-[#636366] bg-transparent focus:outline-none resize-none max-h-[132px]"
             />
-            {composerFocused && (
-              <button
-                type="button"
-                disabled={sending || uploading || (!draft.trim() && attachments.length === 0)}
-                onPointerDown={(e) => e.preventDefault()}
-                onClick={handleSend}
-                aria-label={t("chat.send_aria")}
-                className="shrink-0 w-11 h-11 rounded-full bg-[#0071E3] disabled:bg-[#D1D5DB] disabled:shadow-none shadow-[0_6px_16px_rgba(0,113,227,0.32)] text-white flex items-center justify-center active:scale-[0.93] transition-[transform,background-color] duration-150 cursor-pointer touch-manipulation"
-              >
-                <ArrowUp className="w-4 h-4" />
-              </button>
-            )}
+            {composerFocused &&
+              (showStopCta ? (
+                <button
+                  type="button"
+                  disabled={stopping || isCancelling}
+                  onPointerDown={(e) => e.preventDefault()}
+                  onClick={() => void handleStopGeneration()}
+                  aria-label={t("chat.stop_aria")}
+                  className="shrink-0 w-11 h-11 rounded-full bg-[#E0312B] disabled:opacity-60 shadow-[0_6px_16px_rgba(224,49,43,0.28)] text-white flex items-center justify-center active:scale-[0.93] transition-[transform,background-color,opacity] duration-150 cursor-pointer touch-manipulation"
+                >
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={sending || uploading || !hasComposerContent}
+                  onPointerDown={(e) => e.preventDefault()}
+                  onClick={handleSend}
+                  aria-label={t("chat.send_aria")}
+                  className="shrink-0 w-11 h-11 rounded-full bg-[#0071E3] disabled:bg-[#D1D5DB] disabled:shadow-none shadow-[0_6px_16px_rgba(0,113,227,0.32)] text-white flex items-center justify-center active:scale-[0.93] transition-[transform,background-color] duration-150 cursor-pointer touch-manipulation"
+                >
+                  <ArrowUp className="w-4 h-4" />
+                </button>
+              ))}
           </div>
 
           {/* Persistent hidden file pickers (never unmounted when + menu closes on iOS Safari) */}
@@ -2311,17 +2568,30 @@ export function ChatView({
                 {usedPct}%
               </button>
 
-              {/* Apple Electric Blue Circular Send CTA (idle state) */}
-              <button
-                type="button"
-                tabIndex={composerFocused ? -1 : 0}
-                disabled={sending || uploading || (!draft.trim() && attachments.length === 0)}
-                onClick={handleSend}
-                aria-label={t("chat.send_aria")}
-                className="w-11 h-11 rounded-full bg-[#0071E3] disabled:bg-[#D1D5DB] disabled:shadow-none shadow-[0_6px_16px_rgba(0,113,227,0.32)] text-white flex items-center justify-center active:scale-[0.93] transition-[transform,background-color] duration-150 cursor-pointer touch-manipulation"
-              >
-                <ArrowUp className="w-4 h-4" />
-              </button>
+              {/* Apple Electric Blue Circular Send CTA (switches to Red Stop while running & empty) */}
+              {showStopCta ? (
+                <button
+                  type="button"
+                  tabIndex={composerFocused ? -1 : 0}
+                  disabled={stopping || isCancelling}
+                  onClick={() => void handleStopGeneration()}
+                  aria-label={t("chat.stop_aria")}
+                  className="w-11 h-11 rounded-full bg-[#E0312B] disabled:opacity-60 shadow-[0_6px_16px_rgba(224,49,43,0.28)] text-white flex items-center justify-center active:scale-[0.93] transition-[transform,background-color,opacity] duration-150 cursor-pointer touch-manipulation"
+                >
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  tabIndex={composerFocused ? -1 : 0}
+                  disabled={sending || uploading || !hasComposerContent}
+                  onClick={handleSend}
+                  aria-label={t("chat.send_aria")}
+                  className="w-11 h-11 rounded-full bg-[#0071E3] disabled:bg-[#D1D5DB] disabled:shadow-none shadow-[0_6px_16px_rgba(0,113,227,0.32)] text-white flex items-center justify-center active:scale-[0.93] transition-[transform,background-color] duration-150 cursor-pointer touch-manipulation"
+                >
+                  <ArrowUp className="w-4 h-4" />
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -2337,94 +2607,116 @@ export function ChatView({
 
       {/* Lazy-Loaded Modified Files & Git Diff Sheet */}
       {filesEverOpened && (
-        <Suspense fallback={null}>
-          <LazyFilesSheet
-            open={filesOpen}
-            onClose={() => setFilesOpen(false)}
-            conversationId={conversation.id}
-            initialFiles={modifiedFiles}
-            onPreviewFile={(p, name, kind) => {
-              setFilesOpen(false);
-              openLocalPreview(p, name, kind);
-            }}
-            onCopyFile={handleCopyLocalDoc}
-            onToast={onToast}
-          />
-        </Suspense>
+        <SheetErrorBoundary onError={() => setFilesOpen(false)}>
+          <Suspense fallback={null}>
+            <LazyFilesSheet
+              open={filesOpen}
+              onClose={() => setFilesOpen(false)}
+              conversationId={conversation.id}
+              initialFiles={modifiedFiles}
+              onPreviewFile={(p, name, kind) => {
+                setFilesOpen(false);
+                openLocalPreview(p, name, kind);
+              }}
+              onCopyFile={handleCopyLocalDoc}
+              onToast={onToast}
+            />
+          </Suspense>
+        </SheetErrorBoundary>
       )}
 
       {/* Lazy-Loaded Local Markdown / Text Document Liquid Glass Reader & One-Tap Copy */}
       {docEverOpened && (
-        <Suspense fallback={null}>
-          <LazyDocViewerSheet
-            open={Boolean(docPreview)}
-            path={docPreview?.path || ""}
-            title={docPreview?.title}
-            conversationId={conversation.id}
-            projectId={conversation.project_id || undefined}
-            onClose={() => setDocPreview(null)}
-            onToast={onToast}
-          />
-        </Suspense>
+        <SheetErrorBoundary onError={() => setDocPreview(null)}>
+          <Suspense fallback={null}>
+            <LazyDocViewerSheet
+              open={Boolean(docPreview)}
+              path={docPreview?.path || ""}
+              title={docPreview?.title}
+              conversationId={conversation.id}
+              projectId={conversation.project_id || undefined}
+              onClose={() => setDocPreview(null)}
+              onToast={onToast}
+            />
+          </Suspense>
+        </SheetErrorBoundary>
       )}
 
       {/* Lazy-Loaded Rich Media Preview Sheet (PDF Scheme A / Video / Audio / Sandboxed HTML) */}
       {mediaSheetEverOpened && (
-        <Suspense fallback={null}>
-          <LazyMediaPreviewSheet
-            open={Boolean(mediaPreview)}
-            path={mediaPreview?.path || ""}
-            title={mediaPreview?.title}
-            initialKind={mediaPreview?.kind}
-            conversationId={conversation.id}
-            projectId={conversation.project_id || undefined}
-            onClose={() => setMediaPreview(null)}
-            onOpenLightbox={(url) => setLightboxUrl(url)}
-            onToast={onToast}
-          />
-        </Suspense>
+        <SheetErrorBoundary
+          onError={() => {
+            setMediaPreview(null);
+            onToast(t("media.load_failed"));
+          }}
+        >
+          <Suspense fallback={null}>
+            <LazyMediaPreviewSheet
+              open={Boolean(mediaPreview)}
+              path={mediaPreview?.path || ""}
+              title={mediaPreview?.title}
+              initialKind={mediaPreview?.kind}
+              conversationId={conversation.id}
+              projectId={conversation.project_id || undefined}
+              onClose={() => setMediaPreview(null)}
+              onOpenLightbox={(url, gallery) => openLightboxForUrl(url, undefined, gallery)}
+              onToast={onToast}
+            />
+          </Suspense>
+        </SheetErrorBoundary>
       )}
 
       {/* Lazy-Loaded Desktop Antigravity Skill Picker */}
       {skillsEverOpened && (
-        <Suspense fallback={null}>
-          <LazySkillPickerSheet
-            open={skillPickerOpen}
-            skills={skills}
-            loading={skillsLoading}
-            onClose={() => setSkillPickerOpen(false)}
-            onRefresh={() => void loadSkills(true)}
-            onSelect={insertSkillCommand}
-          />
-        </Suspense>
+        <SheetErrorBoundary onError={() => setSkillPickerOpen(false)}>
+          <Suspense fallback={null}>
+            <LazySkillPickerSheet
+              open={skillPickerOpen}
+              skills={skills}
+              loading={skillsLoading}
+              onClose={() => setSkillPickerOpen(false)}
+              onRefresh={() => void loadSkills(true)}
+              onSelect={insertSkillCommand}
+            />
+          </Suspense>
+        </SheetErrorBoundary>
       )}
 
       {/* Lazy-Loaded In-Chat Model Picker Sheet */}
       {modelsEverOpened && (
-        <Suspense fallback={null}>
-          <LazyModelPickerSheet
-            open={modelPickerOpen}
-            models={models}
-            loading={modelsLoading}
-            activeModelId={activeModelId}
-            pendingModelId={selectedModelId}
-            onClose={() => setModelPickerOpen(false)}
-            onSelect={(m) => {
-              setSelectedModelId(m.id === activeModelId ? "" : m.id);
-              setModelPickerOpen(false);
-              if (m.id !== activeModelId) {
-                onToast(t("chat.model_switched_toast", { model: m.label || prettifyModel(m.id) }));
-              }
-            }}
-          />
-        </Suspense>
+        <SheetErrorBoundary onError={() => setModelPickerOpen(false)}>
+          <Suspense fallback={null}>
+            <LazyModelPickerSheet
+              open={modelPickerOpen}
+              models={models}
+              loading={modelsLoading}
+              activeModelId={activeModelId}
+              pendingModelId={selectedModelId}
+              onClose={() => setModelPickerOpen(false)}
+              onSelect={(m) => {
+                setSelectedModelId(m.id === activeModelId ? "" : m.id);
+                setModelPickerOpen(false);
+                if (m.id !== activeModelId) {
+                  onToast(t("chat.model_switched_toast", { model: m.label || prettifyModel(m.id) }));
+                }
+              }}
+            />
+          </Suspense>
+        </SheetErrorBoundary>
       )}
 
-      {/* Lazy-Loaded Fullscreen Image Lightbox (Pinch-to-Zoom + Double-Tap + Drag-to-Dismiss) */}
+      {/* Lazy-Loaded Fullscreen Multi-Image Lightbox (Swipe Left/Right + Pinch-to-Zoom + Drag-to-Dismiss) */}
       {lightboxEverOpened && (
-        <Suspense fallback={null}>
-          <LazyImageLightbox url={lightboxUrl} onClose={() => setLightboxUrl("")} />
-        </Suspense>
+        <SheetErrorBoundary onError={() => setLightboxState(null)}>
+          <Suspense fallback={null}>
+            <LazyImageLightbox
+              open={Boolean(lightboxState)}
+              items={lightboxState?.items || []}
+              initialIndex={lightboxState?.index || 0}
+              onClose={() => setLightboxState(null)}
+            />
+          </Suspense>
+        </SheetErrorBoundary>
       )}
     </div>
   );

@@ -32,7 +32,10 @@ interface MediaPreviewSheetProps {
   conversationId?: string;
   projectId?: string;
   onClose: () => void;
-  onOpenLightbox?: (url: string) => void;
+  onOpenLightbox?: (
+    url: string,
+    gallery?: { items: { url: string; label?: string }[]; index: number }
+  ) => void;
   onToast: (msg: string) => void;
 }
 
@@ -41,10 +44,10 @@ interface LazyPdfPageProps {
   total: number;
   src: string;
   zoomSrc: string;
-  onOpenLightbox?: (url: string) => void;
+  onOpenPage?: (page: number, zoomSrc: string) => void;
 }
 
-function LazyPdfPage({ page, total, src, zoomSrc, onOpenLightbox }: LazyPdfPageProps) {
+function LazyPdfPage({ page, total, src, zoomSrc, onOpenPage }: LazyPdfPageProps) {
   const { t } = useI18n();
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [shouldLoad, setShouldLoad] = useState(page <= 2);
@@ -88,7 +91,7 @@ function LazyPdfPage({ page, total, src, zoomSrc, onOpenLightbox }: LazyPdfPageP
     >
       <div className="flex items-center justify-between px-3 py-1.5 bg-[#F6F8FC] border-b border-[#0F172A]/6 text-[11px] font-medium text-[#636366] tabular-nums">
         <span>{t("media.pdf_page_badge", { page, total })}</span>
-        {loaded && onOpenLightbox && (
+        {loaded && onOpenPage && (
           <span className="text-[#0071E3]">{t("media.pdf_tap_zoom")}</span>
         )}
       </div>
@@ -122,7 +125,7 @@ function LazyPdfPage({ page, total, src, zoomSrc, onOpenLightbox }: LazyPdfPageP
       {shouldLoad && !failed ? (
         <button
           type="button"
-          onClick={() => onOpenLightbox?.(zoomSrc)}
+          onClick={() => onOpenPage?.(page, zoomSrc)}
           className={`block w-full p-0 border-0 bg-white cursor-zoom-in touch-manipulation ${
             loaded ? "block" : "sr-only"
           }`}
@@ -942,7 +945,21 @@ export function MediaPreviewSheet({
                           total={pdfPages.length}
                           src={p.src}
                           zoomSrc={p.zoomSrc}
-                          onOpenLightbox={onOpenLightbox}
+                          onOpenPage={
+                            onOpenLightbox
+                              ? (pg, zUrl) =>
+                                  onOpenLightbox(zUrl, {
+                                    items: pdfPages.map((item) => ({
+                                      url: item.zoomSrc,
+                                      label: t("media.pdf_page_badge", {
+                                        page: item.page,
+                                        total: pdfPages.length,
+                                      }),
+                                    })),
+                                    index: pg - 1,
+                                  })
+                              : undefined
+                          }
                         />
                       ))}
                     </div>

@@ -1764,6 +1764,281 @@ def test_desktop_annotation_view_time_auto_syncs_mobile_unread(
         assert client.get("/api/events/pending", headers=headers).json()["unread_count"] == 0
 
 
+def test_mobile_stop_dual_brake_reattach_and_missing_asset_404(tmp_path: Path, monkeypatch) -> None:
+    """Verify:
+    1. POST /api/conversations/{id}/stop arms <2ms PreToolUse hard-brake, sets RUN_STATE_CANCELLING,
+       survives immediate PreInvocation echo (<4s), and clears on Stop(fully_idle=True) or new message.
+    2. POST /api/attachments/reattach zero-copy restores authorized attachments and skips unauthorized paths.
+    3. Missing /assets/*.js returns HTTP 404 (never 200 text/html SPA fallback) so SW/lazy chunks never poison.
+    """
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+    monkeypatch.setattr("app.main.is_localhost_request", lambda _req: True)
+
+    cfg = _make_test_settings(tmp_path)
+    proj_dir = tmp_path / "proj_stop_demo"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    sample_pdf = proj_dir / "paper.pdf"
+    sample_pdf.write_bytes(b"%PDF-1.4\n1 0 obj <<>> endobj\n%%EOF\n")
+    outside_secret = tmp_path / "outside_secret.pdf"
+    outside_secret.write_bytes(b"%PDF-1.4\nsecret\n")
+
+    cfg.projects_dir.mkdir(parents=True, exist_ok=True)
+    (cfg.projects_dir / "proj-stop.json").write_text(
+        json.dumps(
+            {
+                "id": "proj-stop",
+                "name": "StopDemo",
+                "projectResources": {"resources": [{"folderUri": f"file://{proj_dir}"}]},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    app = create_app(cfg)
+
+    stop_signals: list[str] = []
+
+    async def fake_send_stop_signal(cid: str):
+        stop_signals.append(cid)
+        return {"ok": True, "cid": cid}
+
+    async def fake_send_message(cid: str, prompt: str, title: str | None = None, model: str | None = None):
+        return {"ok": True, "cid": cid, "prompt": prompt}
+
+    monkeypatch.setattr(app.state.bridge, "send_stop_signal", fake_send_stop_signal)
+    monkeypatch.setattr(app.state.bridge, "send_message", fake_send_message)
+
+    with TestClient(app) as client:
+        pin = app.state.auth.get_active_pairing()["pin"]
+        token = client.post("/api/auth/pair", json={"pin": pin, "device_name": "iPhone"}).json()["token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        cid = "conv-stop-demo"
+        app.state.store.merge_live_conversations(
+            [
+                {
+                    "id": cid,
+                    "metadata": {"projectId": "proj-stop", "createTime": "2026-12-06T03:00:00Z"},
+                    "annotations": {"title": "停止与重编验证"},
+                    "state": {"runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-06T03:00:00Z"},
+                }
+            ]
+        )
+
+        # 1. Dual-brake Stop endpoint
+        stop_resp = client.post(f"/api/conversations/{cid}/stop", headers=headers)
+        assert stop_resp.status_code == 200
+        stop_body = stop_resp.json()
+        assert stop_body["ok"] is True
+        assert stop_body["stop_requested"] is True
+        assert stop_body["signal_sent"] is True
+        assert stop_signals == [cid]
+        assert app.state.store.get_conversation(cid)["run_state"] == "RUN_STATE_CANCELLING"
+
+        # Localhost fast stop-status check (<2ms)
+        st_check = client.get(f"/api/hooks/stop-status/{cid}")
+        assert st_check.status_code == 200
+        assert st_check.json()["stop_requested"] is True
+
+        # PreToolUse hook must immediately deny ANY tool call while stop is armed
+        deny_resp = client.post(
+            "/api/hooks/pre-tool",
+            json={
+                "conversation_id": cid,
+                "tool_name": "write_file",
+                "tool_input": {"Path": str(proj_dir / "foo.txt")},
+            },
+        )
+        assert deny_resp.status_code == 200
+        assert deny_resp.json()["decision"] == "deny"
+        assert deny_resp.json()["mode"] == "mobile_stopped"
+
+        # Immediate PreInvocation echo from our own stop signal (<4s) must NOT clear the stop brake
+        act_echo = client.post(
+            "/api/hooks/activity",
+            json={"conversation_id": cid, "event": "pre_invocation", "invocation_num": 3},
+        )
+        assert act_echo.status_code == 200
+        assert client.get(f"/api/hooks/stop-status/{cid}").json()["stop_requested"] is True
+
+        # Stop hook (fully_idle=True) clears the stop flag cleanly
+        idle_hook = client.post(
+            "/api/hooks/stop",
+            json={"conversation_id": cid, "fully_idle": True},
+        )
+        assert idle_hook.status_code == 200
+        assert client.get(f"/api/hooks/stop-status/{cid}").json()["stop_requested"] is False
+
+        # Sending a new mobile message also clears an armed stop flag immediately
+        client.post(f"/api/conversations/{cid}/stop", headers=headers)
+        assert client.get(f"/api/hooks/stop-status/{cid}").json()["stop_requested"] is True
+        msg_resp = client.post(
+            f"/api/conversations/{cid}/messages",
+            headers=headers,
+            json={"content": "改一下需求继续"},
+        )
+        assert msg_resp.status_code == 200
+        assert client.get(f"/api/hooks/stop-status/{cid}").json()["stop_requested"] is False
+
+        # 2. Zero-upload attachment reattach for Re-edit
+        re_resp = client.post(
+            "/api/attachments/reattach",
+            headers=headers,
+            json={
+                "paths": [str(sample_pdf), str(outside_secret)],
+                "conversation_id": cid,
+                "project_id": "proj-stop",
+            },
+        )
+        assert re_resp.status_code == 200
+        re_data = re_resp.json()
+        assert len(re_data["attachments"]) == 1
+        att = re_data["attachments"][0]
+        assert att["filename"] == "paper.pdf"
+        assert att["stored_path"] == str(sample_pdf.resolve())
+        assert att["mime_type"] == "application/pdf"
+        assert att["size_bytes"] == sample_pdf.stat().st_size
+        assert str(outside_secret) in re_data["skipped"]
+
+        # 3. Missing hashed JS chunk under /assets/ MUST return 404 (never 200 index.html)
+        missing_chunk = client.get("/assets/MediaPreviewSheet-STALE999.js")
+        assert missing_chunk.status_code == 404
+        assert "text/html" not in (missing_chunk.headers.get("content-type") or "")
+
+
+def test_gitfolder_project_and_truncated_transcript_pdf_md_auth(tmp_path: Path, monkeypatch) -> None:
+    """Verify the two root causes of false 403 on PDF & Markdown links:
+    1. Antigravity gitFolder projectResources schema (`{"gitFolder": {"folderUri": ...}}`) is indexed.
+    2. Long assistant replies truncated in compact `transcript.jsonl` still authorize PDF & MD links
+       by scanning full `transcript_full.jsonl` without the 500-step cap.
+    """
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+
+    cfg = _make_test_settings(tmp_path)
+    git_proj_dir = tmp_path / "Demo Workspace" / "demo_git_project"
+    git_proj_dir.mkdir(parents=True, exist_ok=True)
+    proj_pdf = git_proj_dir / "demo_report.pdf"
+    proj_pdf.write_bytes(b"%PDF-1.4\n1 0 obj <<>> endobj\n%%EOF\n")
+    proj_md = git_proj_dir / "project_notes.md"
+    proj_md.write_text("# Demo Notes\n\n实测通过。\n", encoding="utf-8")
+
+    # External cross-project files only cited in the truncated tail of a long reply in transcript_full.jsonl
+    cross_dir = tmp_path / "CrossFolder"
+    cross_dir.mkdir(parents=True, exist_ok=True)
+    cross_pdf = cross_dir / "跨目录报告.pdf"
+    cross_pdf.write_bytes(b"%PDF-1.4\n1 0 obj <<>> endobj\n%%EOF\n")
+    cross_md = cross_dir / "跨目录笔记.md"
+    cross_md.write_text("# 跨目录笔记\n\n全文可见。\n", encoding="utf-8")
+
+    cfg.projects_dir.mkdir(parents=True, exist_ok=True)
+    (cfg.projects_dir / "proj-gitfolder.json").write_text(
+        json.dumps(
+            {
+                "id": "proj-gitfolder",
+                "name": "DemoGitProject",
+                "projectResources": {
+                    "resources": [
+                        {
+                            "gitFolder": {
+                                "folderUri": f"file://{git_proj_dir.as_posix().replace(' ', '%20')}",
+                                "defaultBranch": "main",
+                            }
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cid_cross = "conv-truncated-refs"
+    logs_dir = cfg.brain_dir / cid_cross / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    # Compact transcript.jsonl truncates content BEFORE the PDF/MD links appear!
+    (logs_dir / "transcript.jsonl").write_text(
+        json.dumps(
+            {
+                "step_index": 0,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "truncated_fields": ["content"],
+                "content": "前面是很长的清单，末尾链接在 compact 日志里被截断了...",
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # Full transcript_full.jsonl contains the complete reply with PDF & MD file:// links
+    (logs_dir / "transcript_full.jsonl").write_text(
+        json.dumps(
+            {
+                "step_index": 0,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": (
+                    "完整交付清单：\n"
+                    f"- [跨目录报告.pdf](file://{cross_pdf.as_posix()})\n"
+                    f"- [跨目录笔记.md](file://{cross_md.as_posix()})\n"
+                ),
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        pin = app.state.auth.get_active_pairing()["pin"]
+        token = client.post("/api/auth/pair", json={"pin": pin, "device_name": "iPhone"}).json()["token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # 1. gitFolder project populates primary_folder & authorizes PDF + MD in fast path
+        proj = app.state.store.get_project("proj-gitfolder")
+        assert proj is not None
+        assert proj["primary_folder"] == str(git_proj_dir)
+
+        r_pdf = client.get(
+            "/api/files/info",
+            params={"path": f"file://{proj_pdf.as_posix().replace(' ', '%20')}", "project_id": "proj-gitfolder"},
+            headers=headers,
+        )
+        assert r_pdf.status_code == 200
+        assert r_pdf.json()["kind"] == "pdf"
+
+        r_md = client.get(
+            "/api/files/content",
+            params={"path": f"file://{proj_md.as_posix().replace(' ', '%20')}", "project_id": "proj-gitfolder"},
+            headers=headers,
+        )
+        assert r_md.status_code == 200
+        assert "实测通过" in r_md.json()["content"]
+
+        # 2. Folderless conversation with truncated compact transcript still authorizes PDF & MD from transcript_full.jsonl
+        r_cross_pdf = client.get(
+            "/api/files/info",
+            params={"path": f"file://{cross_pdf.as_posix()}", "conversation_id": cid_cross},
+            headers=headers,
+        )
+        assert r_cross_pdf.status_code == 200
+        assert r_cross_pdf.json()["name"] == "跨目录报告.pdf"
+
+        r_cross_md = client.get(
+            "/api/files/content",
+            params={"path": f"file://{cross_md.as_posix()}", "conversation_id": cid_cross},
+            headers=headers,
+        )
+        assert r_cross_md.status_code == 200
+        assert "全文可见" in r_cross_md.json()["content"]
+
+
+
+
 
 
 

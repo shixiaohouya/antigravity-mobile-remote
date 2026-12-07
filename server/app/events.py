@@ -49,6 +49,7 @@ class EventHub:
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._notifications: list[dict[str, Any]] = self._load_notifications()
         self._approvals: dict[str, PendingApproval] = {}
+        self._stop_requests: dict[str, tuple[float, float]] = {}
 
     def _load_notifications(self) -> list[dict[str, Any]]:
         if not self.persist_path.exists():
@@ -197,6 +198,42 @@ class EventHub:
             "conversation_state",
             {"conversation_id": conversation_id, "run_state": run_state},
         )
+
+    def request_stop(self, conversation_id: str, ttl_seconds: float = 90.0) -> None:
+        cid = (conversation_id or "").strip()
+        if not cid:
+            return
+        now = time.time()
+        self._stop_requests[cid] = (now, now + max(5.0, float(ttl_seconds)))
+        # Immediately cancel any pending mobile approval for this conversation so hooks unblock cleanly
+        for ap_id, ap in list(self._approvals.items()):
+            if ap.conversation_id == cid and not ap.future.done():
+                self.resolve_approval(ap_id, "deny", "用户已从手机端点击停止")
+
+    def is_stop_requested(self, conversation_id: str) -> bool:
+        cid = (conversation_id or "").strip()
+        if not cid:
+            return False
+        entry = self._stop_requests.get(cid)
+        if entry is None:
+            return False
+        _req_at, exp = entry
+        if exp <= time.time():
+            self._stop_requests.pop(cid, None)
+            return False
+        return True
+
+    def clear_stop(self, conversation_id: str, *, min_age_seconds: float = 0.0) -> None:
+        cid = (conversation_id or "").strip()
+        if not cid:
+            return
+        entry = self._stop_requests.get(cid)
+        if entry is None:
+            return
+        req_at, _exp = entry
+        if min_age_seconds > 0.0 and (time.time() - req_at) < min_age_seconds:
+            return
+        self._stop_requests.pop(cid, None)
 
     def mark_read_where(self, predicate) -> int:
         read_ids: list[str] = []

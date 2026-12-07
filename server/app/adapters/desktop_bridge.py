@@ -303,6 +303,48 @@ class DesktopBridge:
             "stderr": stderr_s,
         }
 
+    async def send_stop_signal(self, conversation_id: str) -> dict[str, Any]:
+        """Inject a high-priority internal stop directive via `agentapi send-message` (hidden from user bubbles)."""
+        cid = (conversation_id or "").strip()
+        if not cid:
+            raise DesktopBridgeError("会话 ID 不能为空")
+
+        addr, csrf = self.settings.get_ls_credentials()
+        extra_env: dict[str, str] = {}
+        if addr:
+            extra_env["ANTIGRAVITY_LS_ADDRESS"] = addr
+        if csrf:
+            extra_env["ANTIGRAVITY_CSRF_TOKEN"] = csrf
+
+        stop_body = (
+            "[手机端停止信号] 用户已从手机端点击“停止”，请立即中止当前任务的一切后续工具调用、"
+            "文件修改、命令执行与子代理调度，不要继续生成长文，用一句话确认已停止并等待用户下一步指令即可。"
+        )
+        cmd = [
+            self.settings.agentapi_bin,
+            "send-message",
+            "--title=MobileStop",
+            cid,
+            stop_body,
+        ]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=clean_local_env(extra_env),
+        )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=12.0)
+        except asyncio.TimeoutError:
+            proc.kill()
+            raise DesktopBridgeError("发送停止指令超时（12s）")
+        rc = int(proc.returncode or 0)
+        stdout_s = stdout_b.decode("utf-8", errors="replace").strip()
+        stderr_s = stderr_b.decode("utf-8", errors="replace").strip()
+        if rc != 0:
+            raise DesktopBridgeError(f"发送停止指令失败 (code={rc}): {stderr_s or stdout_s}")
+        return {"ok": True, "conversation_id": cid, "stdout": stdout_s}
+
     async def list_models(self, force_refresh: bool = False) -> list[dict[str, str]]:
         """List available Antigravity models via `agy models` (cached for 30 minutes)."""
         now = time.time()

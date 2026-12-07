@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import unicodedata
 import urllib.parse
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -66,7 +67,11 @@ def _is_within(child: Path, parent: Path) -> bool:
         child.relative_to(parent)
         return True
     except ValueError:
-        return False
+        pass
+    # macOS APFS Unicode NFC/NFD normalization resilience
+    c_nfc = unicodedata.normalize("NFC", str(child))
+    p_nfc = unicodedata.normalize("NFC", str(parent)).rstrip("/")
+    return c_nfc == p_nfc or c_nfc.startswith(p_nfc + "/")
 
 
 def _is_forbidden_secret(path: Path) -> bool:
@@ -118,14 +123,18 @@ def resolve_authorized_path(
         allowed_roots.append((settings.antigravity_config_dir / "skills").resolve())
 
     exact_set: set[Path] = set()
+    exact_nfc_set: set[str] = set()
     for ep in allowed_exact_paths or []:
         if ep:
             try:
-                exact_set.add(Path(ep).expanduser().resolve())
+                p_res = Path(ep).expanduser().resolve()
+                exact_set.add(p_res)
+                exact_nfc_set.add(unicodedata.normalize("NFC", str(p_res)))
             except Exception:
                 pass
 
     resolved_str = str(resolved)
+    resolved_nfc = unicodedata.normalize("NFC", resolved_str)
     in_mobile_inbox = allow_mobile_inbox and (
         "/.mobile-inbox/" in resolved_str
         or (
@@ -135,6 +144,7 @@ def resolve_authorized_path(
     )
     authorized = (
         resolved in exact_set
+        or resolved_nfc in exact_nfc_set
         or in_mobile_inbox
         or any(_is_within(resolved, root) for root in allowed_roots)
     )

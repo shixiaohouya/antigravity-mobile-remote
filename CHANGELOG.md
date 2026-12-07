@@ -2,6 +2,31 @@
 
 All notable changes to **Antigravity Mobile Remote** are documented in this file.
 
+## [v1.7.0] - 2026-12-07
+
+### Highlights & Upgrades
+- **Multi-Image Horizontal Swipe Lightbox (`ImageLightbox.tsx`, `MediaPreviewSheet.tsx`, `ChatView.tsx`)**:
+  - Rebuilt fullscreen image viewer as a 3-slot horizontal carousel with gesture direction locking (swipe vs. drag-to-dismiss vs. pinch/pan zoom), neighbor preloading, `N / M` counter pill + pagination dots, and desktop arrow-key navigation.
+  - Wired across user photo bubbles, AI reply 4:3 thumbnail galleries, pending uploads, and zoomed PDF pages in `MediaPreviewSheet`.
+- **Mobile Dual-Brake Stop Button (`main.py`, `events.py`, `desktop_bridge.py`, `remote_approval.py`, `hooks.json.example`, `ChatView.tsx`, `ChatTurnItem.tsx`)**:
+  - Added `POST /api/conversations/{id}/stop` and `<1ms` loopback `GET /api/hooks/stop-status/{id}` arming both a `PreToolUse` hard-brake and a high-priority invisible stop signal via `agentapi send-message` (hidden from user chat bubbles, with a 4s `PreInvocation` grace guard against self-clearing).
+  - Expanded `PreToolUse` matcher to `run_command|write_file|edit_file|invoke_subagent|run_workflow|call_mcp_tool` with a `<3ms` fast allow path for non-shell tools when not stopped, and normalized `RUN_STATE_CANCELLING` across step fetches & SSE streams.
+  - Added two UI triggers: the bottom circular Send CTA transforms into a **red square Stop button** while running with an empty draft, alongside a compact red **`■ Stop`** pill inside `LiveProgressCard` even while drafting a follow-up message.
+- **Re-Edit & Recall with Zero-Upload Attachment Reuse (`attachments.py`, `main.py`, `api.ts`, `ChatTurnItem.tsx`, `ChatView.tsx`)**:
+  - Added `POST /api/attachments/reattach` (`register_existing_attachment`) to reuse already-authorized local files/inbox uploads with zero copy and zero re-upload bandwidth while preserving thumbnails and strict access checks.
+  - Added whisper-light **Re-edit (`重新编辑`)** / **Stop & edit (`停止并重编`)** pills under user turns and **Recall & edit (`撤回重编`)** on optimistic pending bubbles to restore original text plus all original images, PDFs, and files back into the composer.
+
+### Critical Bug Fixes
+- **4-Layer Lazy-Chunk Poisoning Fix & `.docx`/`.xlsx`/`.zip` Link Support (`main.py`, `sw.js`, `lazyRetry.ts`, `App.tsx`, `ChatView.tsx`, `markdown.ts`)**:
+  - Fixed `serve_pwa()` returning `200 text/html` (`index.html`) for deleted hashed JS/CSS assets after hot rebuilds—now returns proper `HTTP 404`.
+  - Bumped Service Worker to `agy-mobile-shell-v12.23` and `agy-mobile-assets-v2` (auto-purging legacy `v1` caches) and blocked caching any `text/html` response under `/assets/`.
+  - Added `lazyWithChunkRetry` (single cache-busted reload with 15s loop guard) and `SheetErrorBoundary` across all 7 lazy-loaded sheets so taps never silently freeze after updates.
+  - Routed `kind === "other"` local `file://` links (`.docx`, `.xlsx`, `.zip`, etc.) into clickable preview/download chips instead of inert `file://` anchors on iOS Safari.
+- **Root-Cause 403 Fix for PDF & Markdown Links (`store.py`, `media_preview.py`, `docs_reader.py`, `main.py`)**:
+  - Upgraded `sync_projects()` with recursive `_extract_resource_folders()` to support Antigravity's nested `gitFolder.folderUri` project schema (plus automatic re-sync when a project's folders are empty).
+  - Replaced truncated 500-step fallback scanning with `extract_transcript_file_references()` streaming across full `transcript_full.jsonl` + `transcript.jsonl` (supporting unencoded spaces in Markdown links, attachments, and tool-call path arguments).
+  - Added macOS APFS Unicode NFC/NFD normalization in `resolve_authorized_path()` to eliminate sporadic 403 errors on non-ASCII filenames (19/19 backend tests passing).
+
 ## [v1.6.0] - 2026-12-06
 
 ### Highlights & Upgrades

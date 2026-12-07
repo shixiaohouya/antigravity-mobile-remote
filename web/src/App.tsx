@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AgentNotification,
   ContextMetrics,
@@ -33,8 +33,9 @@ import { FloatingBubble, NotificationBellButton } from "./components/FloatingBub
 import { ApprovalModal } from "./components/ApprovalModal";
 import { FaceIdLockScreen } from "./components/FaceIdLockScreen";
 import { DynamicIslandToast } from "./components/DynamicIslandToast";
+import { lazyWithChunkRetry, SheetErrorBoundary } from "./lib/lazyRetry";
 
-const LazyNewChatSheet = lazy(() =>
+const LazyNewChatSheet = lazyWithChunkRetry(() =>
   import("./components/NewChatSheet").then((m) => ({ default: m.NewChatSheet }))
 );
 
@@ -1007,17 +1008,19 @@ export default function App() {
       <ApprovalModal approvals={approvals} onDecide={handleDecideApproval} />
 
       {newChatEverOpened && (
-        <Suspense fallback={null}>
-          <LazyNewChatSheet
-            open={newChatOpen}
-            onClose={() => setNewChatOpen(false)}
-            projects={projects}
-            models={models}
-            defaultProjectId={newChatPresetProjectId}
-            onCreated={handleCreated}
-            onToast={showToast}
-          />
-        </Suspense>
+        <SheetErrorBoundary onError={() => setNewChatOpen(false)}>
+          <Suspense fallback={null}>
+            <LazyNewChatSheet
+              open={newChatOpen}
+              onClose={() => setNewChatOpen(false)}
+              projects={projects}
+              models={models}
+              defaultProjectId={newChatPresetProjectId}
+              onCreated={handleCreated}
+              onToast={showToast}
+            />
+          </Suspense>
+        </SheetErrorBoundary>
       )}
 
       {appLocked && <FaceIdLockScreen onUnlocked={() => setAppLocked(false)} />}

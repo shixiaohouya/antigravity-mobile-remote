@@ -20,7 +20,7 @@
   "mobile-high-risk-approval": {
     "PreToolUse": [
       {
-        "matcher": "run_command",
+        "matcher": "run_command|write_file|edit_file|invoke_subagent|run_workflow|call_mcp_tool",
         "hooks": [
           {
             "type": "command",

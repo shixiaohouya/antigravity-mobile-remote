@@ -53,6 +53,7 @@ _EXTRA_MIMES = {
 }
 
 _FILE_URI_RE = re.compile(r"file://[^\s)\"'<>]+", re.IGNORECASE)
+_MD_FILE_LINK_RE = re.compile(r"\]\((file://[^)\r\n]+)\)", re.IGNORECASE)
 _PDF_PAGES_RE = re.compile(r"^Pages:\s*(\d+)\s*$", re.MULTILINE)
 _MAX_PDF_CACHE_FILES = 260
 _PDF_PAGE_COUNT_CACHE: dict[tuple[str, int], int] = {}
@@ -108,24 +109,41 @@ def build_content_disposition(filename: str, *, download: bool = False) -> str:
     return f"{disposition}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
 
 
+def _normalize_ref_path(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if s.lower().startswith("file://"):
+        parsed = urllib.parse.urlparse(s)
+        s = urllib.parse.unquote(parsed.path or "")
+    if "#" in s:
+        s = s.split("#", 1)[0]
+    s = s.rstrip(".,;:!?`])}>\"'")
+    return s if s.startswith("/") else ""
+
+
+def _extract_file_uris_from_text(text: str, out: list[str], seen: set[str]) -> None:
+    if not text or "file://" not in text:
+        return
+    for pattern in (_MD_FILE_LINK_RE, _FILE_URI_RE):
+        for m in pattern.finditer(text):
+            raw = m.group(1) if pattern is _MD_FILE_LINK_RE else m.group(0)
+            clean = _normalize_ref_path(raw)
+            if clean and clean not in seen:
+                seen.add(clean)
+                out.append(clean)
+
+
 def extract_conversation_referenced_paths(steps: Iterable[dict[str, Any]]) -> list[str]:
-    """Extract explicit local paths referenced inside a conversation's own messages & attachments."""
+    """Extract explicit local paths referenced inside a conversation's own messages, attachments & tool calls."""
     out: list[str] = []
     seen: set[str] = set()
 
     def _add(raw: str) -> None:
-        s = (raw or "").strip()
-        if not s:
-            return
-        if s.lower().startswith("file://"):
-            parsed = urllib.parse.urlparse(s)
-            s = urllib.parse.unquote(parsed.path or "")
-        if "#" in s:
-            s = s.split("#", 1)[0]
-        s = s.rstrip(".,;:!?`])}>\"'")
-        if s.startswith("/") and s not in seen:
-            seen.add(s)
-            out.append(s)
+        clean = _normalize_ref_path(raw)
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
 
     for step in steps or []:
         for mp in step.get("media") or []:
@@ -134,10 +152,88 @@ def extract_conversation_referenced_paths(steps: Iterable[dict[str, Any]]) -> li
         for att in step.get("attachments") or []:
             if isinstance(att, dict) and isinstance(att.get("path"), str):
                 _add(att["path"])
+        for tc in step.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            args = tc.get("args") or tc.get("arguments") or {}
+            if isinstance(args, dict):
+                for key in ("Path", "path", "TargetFile", "AbsolutePath", "file_path"):
+                    val = args.get(key)
+                    if isinstance(val, str):
+                        _add(val)
         content = step.get("content")
-        if isinstance(content, str) and "file://" in content:
-            for m in _FILE_URI_RE.finditer(content):
-                _add(m.group(0))
+        if isinstance(content, str):
+            _extract_file_uris_from_text(content, out, seen)
+    return out
+
+
+def extract_transcript_file_references(brain_dir: Path, conversation_id: str) -> list[str]:
+    """Scan the full untruncated transcript logs (`transcript_full.jsonl` preferred, fallback
+    `transcript.jsonl`) across ALL steps so long replies and >500-step chats never hit false 403."""
+    cid = (conversation_id or "").strip()
+    if not cid:
+        return []
+    logs_dir = brain_dir / cid / ".system_generated" / "logs"
+    candidates = [logs_dir / "transcript_full.jsonl", logs_dir / "transcript.jsonl"]
+    source_files = [p for p in candidates if p.is_file()]
+    if not source_files:
+        return []
+
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str) -> None:
+        clean = _normalize_ref_path(raw)
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+
+    # Scan transcript_full.jsonl (untruncated) plus transcript.jsonl (in case a fresh step
+    # was appended moments before _full flushed).
+    for target_file in source_files:
+        try:
+            with target_file.open("r", encoding="utf-8", errors="ignore") as fp:
+                for line in fp:
+                    if (
+                        "file://" not in line
+                        and '"media"' not in line
+                        and '"attachments"' not in line
+                        and '"tool_calls"' not in line
+                    ):
+                        continue
+                    try:
+                        import json as _json
+
+                        row = _json.loads(line)
+                    except Exception:
+                        _extract_file_uris_from_text(line, out, seen)
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    for mp in row.get("media") or []:
+                        if isinstance(mp, str):
+                            _add(mp)
+                        elif isinstance(mp, dict):
+                            for k in ("path", "uri", "filePath"):
+                                if isinstance(mp.get(k), str):
+                                    _add(mp[k])
+                    for att in row.get("attachments") or []:
+                        if isinstance(att, dict) and isinstance(att.get("path"), str):
+                            _add(att["path"])
+                    for tc in row.get("tool_calls") or []:
+                        if not isinstance(tc, dict):
+                            continue
+                        args = tc.get("args") or tc.get("arguments") or {}
+                        if isinstance(args, dict):
+                            for key in ("Path", "path", "TargetFile", "AbsolutePath", "file_path"):
+                                val = args.get(key)
+                                if isinstance(val, str):
+                                    _add(val)
+                    content = row.get("content")
+                    if isinstance(content, str):
+                        _extract_file_uris_from_text(content, out, seen)
+        except OSError:
+            continue
     return out
 
 

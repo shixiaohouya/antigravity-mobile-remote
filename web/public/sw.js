@@ -1,6 +1,6 @@
 /* Service Worker for Antigravity Mobile PWA: instant app-shell boot + native iOS Web Push */
-const CACHE_NAME = "agy-mobile-shell-v12.21";
-const ASSETS_CACHE_NAME = "agy-mobile-assets-v1";
+const CACHE_NAME = "agy-mobile-shell-v12.23";
+const ASSETS_CACHE_NAME = "agy-mobile-assets-v2";
 const MAX_CACHED_ASSETS = 48;
 const SHELL_URLS = ["/", "/manifest.webmanifest", "/icon.svg", "/favicon-32.png", "/apple-touch-icon.png", "/icon-192.png"];
 
@@ -116,7 +116,8 @@ self.addEventListener("fetch", (event) => {
           (cached) =>
             cached ||
             fetch(req).then((resp) => {
-              if (resp.ok) {
+              const ct = (resp.headers.get("content-type") || "").toLowerCase();
+              if (resp.ok && !ct.includes("text/html")) {
                 const copy = resp.clone();
                 cache.put(req, copy).then(() =>
                   cache.keys().then((keys) => {

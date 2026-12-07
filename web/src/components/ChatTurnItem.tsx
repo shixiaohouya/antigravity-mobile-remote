@@ -10,7 +10,9 @@ import {
   Globe,
   Music,
   Paperclip,
+  Pencil,
   Quote,
+  Square,
   Wrench,
 } from "lucide-react";
 import type {
@@ -68,6 +70,9 @@ export function buildQuoteExcerpt(rawMarkdown: string): string {
 
 interface LiveProgressCardProps {
   isRunning: boolean;
+  isCancelling?: boolean;
+  stopping?: boolean;
+  onStop?: () => void;
   runResetKey: number;
   liveActivity: LiveActivity | null;
   activeSubagents: ActiveSubagentItem[];
@@ -79,6 +84,9 @@ interface LiveProgressCardProps {
  */
 export const LiveProgressCard = memo(function LiveProgressCard({
   isRunning,
+  isCancelling = false,
+  stopping = false,
+  onStop,
   runResetKey,
   liveActivity,
   activeSubagents,
@@ -111,19 +119,39 @@ export const LiveProgressCard = memo(function LiveProgressCard({
       <div className="space-y-1">
         <div className="flex items-center justify-between gap-2">
           <div className="inline-flex items-center gap-2 min-w-0">
-            <span className="w-2 h-2 rounded-full bg-[#1F9D45] animate-pulse shrink-0" />
+            <span
+              className={`w-2 h-2 rounded-full animate-pulse shrink-0 ${
+                isCancelling || stopping ? "bg-[#E0312B]" : "bg-[#1F9D45]"
+              }`}
+            />
             <span className="text-[13px] font-semibold text-[#1D1D1F] truncate">
-              {isRunning
+              {isCancelling || stopping
+                ? t("chat.stopping")
+                : isRunning
                 ? localizeLiveLabel(liveActivity?.label, lang)
                 : t("chat.waiting_subagents")}
             </span>
           </div>
-          <span className="text-[11.5px] font-semibold tabular-nums text-[#0071E3] shrink-0">
-            {isRunning && liveActivity && liveActivity.step_count > 0
-              ? t("chat.step_n", { count: liveActivity.step_count })
-              : t("chat.running")}
-            {isRunning && runningSec > 0 ? ` · ${formatElapsedCompact(runningSec)}` : ""}
-          </span>
+          <div className="inline-flex items-center gap-2 shrink-0">
+            <span className="text-[11.5px] font-semibold tabular-nums text-[#0071E3]">
+              {isRunning && liveActivity && liveActivity.step_count > 0
+                ? t("chat.step_n", { count: liveActivity.step_count })
+                : t("chat.running")}
+              {isRunning && runningSec > 0 ? ` · ${formatElapsedCompact(runningSec)}` : ""}
+            </span>
+            {onStop && (
+              <button
+                type="button"
+                disabled={stopping || isCancelling}
+                onClick={onStop}
+                aria-label={t("chat.stop_aria")}
+                className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[#FDECEB] text-[#C42520] disabled:opacity-60 text-[11.5px] font-semibold active:scale-[0.95] transition-transform cursor-pointer touch-manipulation"
+              >
+                <Square className="w-2.5 h-2.5 fill-current" />
+                {stopping || isCancelling ? t("chat.stopping") : t("chat.stop_btn")}
+              </button>
+            )}
+          </div>
         </div>
         {isRunning && liveActivity?.focus && liveActivity.focus !== liveActivity.label && (
           <div className="text-[11.5px] text-[#636366] pl-4 truncate">
@@ -186,6 +214,7 @@ interface ChatTurnItemProps {
   isCopied: boolean;
   virtualized: boolean;
   searchState: "none" | "match" | "active";
+  canStopAndReedit?: boolean;
   registerTurnNode: (id: string, node: HTMLDivElement | null) => void;
   onToggleTrace: (id: string) => void;
   onOpenPreview: (rawPath: string, label?: string, hintedKind?: FilePreviewKind, mimeType?: string) => void;
@@ -193,6 +222,7 @@ interface ChatTurnItemProps {
   onCopyDoc: (docPath: string, label: string) => Promise<boolean>;
   onCopyReply: (id: string, text: string) => void;
   onQuoteReply: (text: string) => void;
+  onReeditUserTurn?: (turn: MergedTurn, stopFirst: boolean) => void;
   onMediaLoad: () => void;
   onToast: (msg: string) => void;
 }
@@ -205,6 +235,7 @@ export const ChatTurnItem = memo(function ChatTurnItem({
   isCopied,
   virtualized,
   searchState,
+  canStopAndReedit = false,
   registerTurnNode,
   onToggleTrace,
   onOpenPreview,
@@ -212,6 +243,7 @@ export const ChatTurnItem = memo(function ChatTurnItem({
   onCopyDoc,
   onCopyReply,
   onQuoteReply,
+  onReeditUserTurn,
   onMediaLoad,
   onToast,
 }: ChatTurnItemProps) {
@@ -388,6 +420,28 @@ export const ChatTurnItem = memo(function ChatTurnItem({
             className={`max-w-[86%] min-w-0 overflow-hidden rounded-[22px] rounded-tr-[6px] lg-user-bubble px-4 py-2.5 text-[15px] leading-relaxed text-[#1D1D1F] whitespace-pre-wrap [overflow-wrap:anywhere] break-words ${searchRingClass}`}
           >
             {turn.content}
+          </div>
+        )}
+
+        {/* Whisper-light re-edit pill (preserves original text + all attachments on tap) */}
+        {onReeditUserTurn && (hasText || turn.attachments.length > 0) && (
+          <div className="flex items-center justify-end pr-0.5">
+            <button
+              type="button"
+              onClick={() => onReeditUserTurn(turn, canStopAndReedit)}
+              className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-[11.5px] font-medium active:scale-[0.96] transition-[transform,background-color,color] cursor-pointer touch-manipulation ${
+                canStopAndReedit
+                  ? "bg-[#FDECEB]/90 text-[#C42520] border border-[#E0312B]/15"
+                  : "bg-white/60 hover:bg-white/90 text-[#636366] hover:text-[#1D1D1F] border border-[#0F172A]/6"
+              }`}
+            >
+              {canStopAndReedit ? (
+                <Square className="w-2.5 h-2.5 fill-current" />
+              ) : (
+                <Pencil className="w-3 h-3" />
+              )}
+              {canStopAndReedit ? t("chat.stop_and_reedit") : t("chat.reedit_btn")}
+            </button>
           </div>
         )}
       </div>

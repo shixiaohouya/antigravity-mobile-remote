@@ -727,6 +727,14 @@ export const api = {
       }
     ),
 
+  stopConversation: (conversationId: string) =>
+    apiFetch<{ ok: boolean; conversation_id: string; stop_requested: boolean; signal_sent: boolean }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/stop`,
+      {
+        method: "POST",
+      }
+    ),
+
   compactConversation: (conversationId: string) =>
     apiFetch<{ ok: boolean }>(`/api/conversations/${encodeURIComponent(conversationId)}/compact`, {
       method: "POST",
@@ -734,6 +742,20 @@ export const api = {
 
   getFilesDiff: (conversationId: string) =>
     apiFetch<FilesDiffPayload>(`/api/conversations/${encodeURIComponent(conversationId)}/files`),
+
+  async reattachFiles(payload: {
+    paths: string[];
+    conversation_id?: string;
+    project_id?: string;
+  }): Promise<{ attachments: UploadedAttachment[]; skipped: string[] }> {
+    return apiFetch<{ attachments: UploadedAttachment[]; skipped: string[] }>(
+      "/api/attachments/reattach",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
 
   async uploadFiles(
     rawFiles: File[],

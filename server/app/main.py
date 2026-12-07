@@ -19,7 +19,11 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.adapters.desktop_bridge import DesktopBridge, DesktopBridgeError
-from app.attachments import build_prompt_with_attachments, save_uploaded_file
+from app.attachments import (
+    build_prompt_with_attachments,
+    register_existing_attachment,
+    save_uploaded_file,
+)
 from app.auth import AuthManager, extract_token, is_localhost_request
 from app.config import PROJECT_ROOT, Settings, detect_lan_ipv4, load_settings
 from app.docs_reader import read_safe_document, resolve_authorized_path
@@ -35,6 +39,7 @@ from app.media_preview import (
     ensure_video_thumbnail,
     extract_conversation_referenced_paths,
     extract_first_video_path_from_text,
+    extract_transcript_file_references,
     guess_mime_type,
     render_pdf_page,
 )
@@ -66,6 +71,12 @@ class SendMessageRequest(BaseModel):
     attachment_ids: list[str] = Field(default_factory=list)
     title: Optional[str] = None
     model: Optional[str] = None
+
+
+class ReattachFilesRequest(BaseModel):
+    paths: list[str] = Field(default_factory=list)
+    conversation_id: str = ""
+    project_id: str = ""
 
 
 class UpdateConversationRequest(BaseModel):
@@ -580,7 +591,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     app = FastAPI(
         title="Antigravity Mobile Bridge",
-        version="1.6.0",
+        version="1.7.0",
         lifespan=lifespan,
     )
     app.state.settings = cfg
@@ -617,7 +628,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return {
             "ok": True,
             "service": "antigravity-mobile-bridge",
-            "version": "1.6.0",
+            "version": "1.7.0",
         }
 
     @app.post("/api/runtime/heartbeat")
@@ -648,6 +659,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 return {"ok": True, "skipped": "subagent"}
             await asyncio.to_thread(store.sync_transcripts, cid)
             if body.fully_idle:
+                events.clear_stop(cid)
                 await asyncio.to_thread(
                     store.set_run_state, cid, "RUN_STATE_IDLE", touch_updated=True
                 )
@@ -745,11 +757,23 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             return {"ok": True, "skipped": "subagent", "marked_read": 0}
 
         marked = events.mark_conversation_read(cid)
+        # Preserve stop brake during the 4s window of our own stop signal's PreInvocation wake
+        events.clear_stop(cid, min_age_seconds=4.0)
         await asyncio.to_thread(
             store.set_run_state, cid, "RUN_STATE_RUNNING", touch_updated=True
         )
         events.broadcast_conversation_state(cid, "RUN_STATE_RUNNING")
         return {"ok": True, "conversation_id": cid, "marked_read": marked}
+
+    @app.get("/api/hooks/stop-status/{conversation_id}")
+    async def hook_stop_status(conversation_id: str, request: Request) -> dict[str, Any]:
+        """Localhost-only ultra-fast (<1ms) PreToolUse stop-brake status check."""
+        if not is_localhost_request(request):
+            raise HTTPException(status_code=403, detail="仅限本机 Hook 调用")
+        return {
+            "conversation_id": conversation_id,
+            "stop_requested": events.is_stop_requested(conversation_id),
+        }
 
     @app.post("/api/hooks/pre-tool")
     async def hook_pre_tool_approval(body: HookPreToolRequest, request: Request) -> dict[str, Any]:
@@ -758,6 +782,12 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             raise HTTPException(status_code=403, detail="仅限本机 Hook 调用")
 
         cid = body.conversation_id.strip()
+        if cid and events.is_stop_requested(cid):
+            return {
+                "decision": "deny",
+                "mode": "mobile_stopped",
+                "reason": "用户已从手机端点击停止，请立即中止当前任务的一切后续工具调用与修改。",
+            }
         title = "Antigravity 会话"
         project_name = ""
         if cid:
@@ -1281,10 +1311,16 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             live = await bridge.get_conversation_live(conversation_id, timeout=0.45)
             live_state = str((live.get("state") or {}).get("runState") or "")
             if live_state:
+                if live_state == "RUN_STATE_RUNNING" and events.is_stop_requested(conversation_id):
+                    live_state = "RUN_STATE_CANCELLING"
+                elif live_state == "RUN_STATE_IDLE" and events.is_stop_requested(conversation_id):
+                    events.clear_stop(conversation_id, min_age_seconds=2.0)
                 run_state = live_state
                 await asyncio.to_thread(store.set_run_state, conversation_id, run_state)
         except Exception:
             pass
+        if run_state == "RUN_STATE_RUNNING" and events.is_stop_requested(conversation_id):
+            run_state = "RUN_STATE_CANCELLING"
         payload["run_state"] = run_state
         payload["active_subagents"] = await _collect_active_subagents(
             conversation_id, discover_from_transcript=True
@@ -1372,11 +1408,18 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 if ticks % 5 == 0:
                     try:
                         live = await bridge.get_conversation_live(conversation_id, timeout=1.5)
-                        run_state = str((live.get("state") or {}).get("runState") or run_state)
+                        live_state = str((live.get("state") or {}).get("runState") or run_state)
+                        if live_state == "RUN_STATE_RUNNING" and events.is_stop_requested(conversation_id):
+                            live_state = "RUN_STATE_CANCELLING"
+                        elif live_state == "RUN_STATE_IDLE" and events.is_stop_requested(conversation_id):
+                            events.clear_stop(conversation_id, min_age_seconds=2.0)
+                        run_state = live_state
                         if run_state != last_run_state:
                             await asyncio.to_thread(store.set_run_state, conversation_id, run_state)
                     except Exception:
                         pass
+                if run_state == "RUN_STATE_RUNNING" and events.is_stop_requested(conversation_id):
+                    run_state = "RUN_STATE_CANCELLING"
 
                 # Refresh active subagents immediately on transcript change or every ~1.2s (3 ticks)
                 if transcript_changed or ticks % 3 == 0:
@@ -1438,6 +1481,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         _device: dict[str, Any] = Depends(require_auth),
     ) -> dict[str, Any]:
         """Send a follow-up message (with optional uploaded attachments) to a desktop conversation."""
+        events.clear_stop(conversation_id)
         attachments: list[dict[str, Any]] = []
         for aid in body.attachment_ids:
             rec = await asyncio.to_thread(store.get_attachment_record, aid)
@@ -1459,6 +1503,32 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "conversation_id": conversation_id,
             "attached_count": len(attachments),
             "bridge_result": res,
+        }
+
+    @app.post("/api/conversations/{conversation_id}/stop")
+    async def stop_conversation(
+        conversation_id: str,
+        _device: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        """Dual-brake mobile Stop: arms PreToolUse hard-brake AND sends high-priority stop directive."""
+        events.request_stop(conversation_id)
+        await asyncio.to_thread(
+            store.set_run_state, conversation_id, "RUN_STATE_CANCELLING", touch_updated=False
+        )
+        events.broadcast_conversation_state(conversation_id, "RUN_STATE_CANCELLING")
+        signal_sent = False
+        signal_error = ""
+        try:
+            await bridge.send_stop_signal(conversation_id)
+            signal_sent = True
+        except DesktopBridgeError as exc:
+            signal_error = str(exc)
+        return {
+            "ok": True,
+            "conversation_id": conversation_id,
+            "stop_requested": True,
+            "signal_sent": signal_sent,
+            "signal_error": signal_error,
         }
 
     @app.post("/api/conversations/{conversation_id}/compact")
@@ -1513,17 +1583,22 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                         exact_paths.append(str(mf["path"]))
             if include_transcript_refs:
                 try:
-                    steps_data = await asyncio.to_thread(
-                        store.get_steps, cid, after_step=-1, limit=500
-                    )
                     exact_paths.extend(
-                        extract_conversation_referenced_paths(steps_data.get("steps") or [])
+                        await asyncio.to_thread(
+                            extract_transcript_file_references, cfg.brain_dir, cid
+                        )
                     )
                 except Exception:
                     pass
 
         if target_pid:
             proj = await asyncio.to_thread(store.get_project, target_pid)
+            if not proj or (not proj.get("primary_folder") and not (proj.get("folders") or [])):
+                try:
+                    await asyncio.to_thread(store.sync_projects)
+                    proj = await asyncio.to_thread(store.get_project, target_pid)
+                except Exception:
+                    pass
             if proj:
                 if proj.get("primary_folder"):
                     folders.append(str(proj["primary_folder"]))
@@ -1950,6 +2025,55 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             )
         return {"attachments": saved_list}
 
+    @app.post("/api/attachments/reattach")
+    async def reattach_attachments(
+        body: ReattachFilesRequest,
+        _device: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        """Zero-bandwidth re-attach of existing authorized conversation files for mobile re-edit."""
+        target_project_id = body.project_id.strip()
+        cid = body.conversation_id.strip()
+        if not target_project_id and cid:
+            conv = await asyncio.to_thread(store.get_conversation, cid)
+            if conv:
+                target_project_id = str(conv.get("project_id") or "")
+
+        restored: list[dict[str, Any]] = []
+        skipped: list[str] = []
+        seen_paths: set[str] = set()
+        for raw_p in (body.paths or [])[:12]:
+            clean_p = (raw_p or "").strip()
+            if not clean_p or clean_p in seen_paths:
+                continue
+            seen_paths.add(clean_p)
+            try:
+                resolved = await _authorize_conversation_file(
+                    clean_p, cid, target_project_id, allow_rules_skills_md=True
+                )
+                rec = await asyncio.to_thread(
+                    register_existing_attachment,
+                    resolved,
+                    settings=cfg,
+                    project_id=target_project_id,
+                    conversation_id=cid,
+                )
+                await asyncio.to_thread(store.save_attachment_record, rec)
+                restored.append(
+                    {
+                        "id": rec["id"],
+                        "filename": rec["filename"],
+                        "stored_path": rec["stored_path"],
+                        "mime_type": rec["mime_type"],
+                        "size_bytes": rec["size_bytes"],
+                        "has_thumb": bool(rec["thumb_path"]),
+                        "thumb_url": f"/api/attachments/{rec['id']}/thumb" if rec["thumb_path"] else "",
+                        "raw_url": f"/api/attachments/{rec['id']}/raw",
+                    }
+                )
+            except HTTPException:
+                skipped.append(clean_p)
+        return {"attachments": restored, "skipped": skipped}
+
     @app.get("/api/attachments/{attachment_id}/thumb")
     async def get_attachment_thumb(
         attachment_id: str,
@@ -2049,6 +2173,12 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 elif rel in ("sw.js", "manifest.webmanifest"):
                     headers = no_store_headers
                 return FileResponse(candidate, headers=headers)
+            # Never serve index.html (200 text/html) for missing static JS/CSS/media assets;
+            # returning 404 lets SW avoid poisoning asset caches and lets lazy chunk retry recover cleanly.
+            if rel.startswith("assets/") or rel.lower().endswith(
+                (".js", ".mjs", ".css", ".map", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".woff2", ".webmanifest")
+            ):
+                raise HTTPException(status_code=404, detail="Static asset not found")
 
         index_file = web_dist / "index.html"
         if not index_file.exists():

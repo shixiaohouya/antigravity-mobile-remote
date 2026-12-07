@@ -180,7 +180,7 @@ export function renderSafeMarkdown(md: string, lang: Lang = getActiveLang()): st
         return renderMediaChip(trimmed, label, rawPlain, "html", lang, true);
       }
 
-      if (kind === "image" || kind === "video" || kind === "pdf" || kind === "audio") {
+      if (kind === "image" || kind === "video" || kind === "pdf" || kind === "audio" || kind === "other") {
         return renderMediaChip(trimmed, label, rawPlain, kind, lang, false);
       }
     }

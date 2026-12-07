@@ -23,8 +23,36 @@ from app.indexer.transcript_parser import (
 
 def _decode_folder_uri(uri: str) -> str:
     if uri.startswith("file://"):
+        parsed = urllib.parse.urlparse(uri)
+        if parsed.path:
+            return urllib.parse.unquote(parsed.path)
         return urllib.parse.unquote(uri[7:])
     return uri
+
+
+def _extract_resource_folders(resources: Any) -> list[str]:
+    """Extract folder paths from Antigravity projectResources (both legacy top-level folderUri
+    and nested gitFolder / localFolder / workspaceFolder objects)."""
+    folders: list[str] = []
+    seen: set[str] = set()
+
+    def _visit(obj: Any) -> None:
+        if isinstance(obj, dict):
+            uri = obj.get("folderUri")
+            if isinstance(uri, str) and uri.strip():
+                decoded = _decode_folder_uri(uri.strip())
+                if decoded and decoded not in seen:
+                    seen.add(decoded)
+                    folders.append(decoded)
+            for k, v in obj.items():
+                if k != "folderUri" and isinstance(v, (dict, list)):
+                    _visit(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                _visit(item)
+
+    _visit(resources)
+    return folders
 
 
 def extract_parent_conversation_id(item: dict[str, Any]) -> str:
@@ -128,10 +156,7 @@ class ConversationIndexStore:
             pid = str(raw.get("id") or path.stem)
             name = str(raw.get("name") or pid)
             resources = (raw.get("projectResources") or {}).get("resources") or []
-            folders: list[str] = []
-            for res in resources:
-                if isinstance(res, dict) and res.get("folderUri"):
-                    folders.append(_decode_folder_uri(str(res["folderUri"])))
+            folders = _extract_resource_folders(resources)
             primary = folders[0] if folders else ""
             mtime = path.stat().st_mtime
             item = {
