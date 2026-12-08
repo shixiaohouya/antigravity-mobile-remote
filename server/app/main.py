@@ -398,6 +398,15 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         except OSError:
             return -1
 
+    def _should_sync_only_existing(live_merged: int, ls_error: str) -> bool:
+        if live_merged > 0:
+            return True
+        if ls_error:
+            addr, csrf = cfg.get_ls_credentials()
+            if addr and csrf and store.has_any_conversations():
+                return True
+        return False
+
     async def _run_quick_sync_once(*, page_size: int = 20) -> dict[str, Any]:
         nonlocal last_quick_sync_ts, last_quick_sync_result, bg_deep_needed
         ext_reloads_before = store.stats.get("external_db_reloads", 0)
@@ -419,8 +428,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         if store.stats.get("external_db_reloads", 0) > ext_reloads_before:
             bg_deep_needed = True
             _wake_event(bg_sync_event)
+        only_existing = await asyncio.to_thread(_should_sync_only_existing, live_merged, ls_error)
         t_stats = await asyncio.to_thread(
-            store.sync_transcripts, only_existing=(live_merged > 0)
+            store.sync_transcripts, only_existing=only_existing
         )
         res = {
             "mode": "quick",
@@ -459,6 +469,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             projects_map = await asyncio.to_thread(store.sync_projects)
             live_merged = 0
             pruned = 0
+            list_was_complete = False
             ls_error = ""
             try:
                 scope_tok = bridge.begin_list_completeness_scope()
@@ -467,7 +478,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                         page_size=50,
                         max_pages=max_pages,
                         include_archived=True,
-                        timeout=18.0,
+                        timeout=25.0,
                     )
                     list_was_complete = bridge.last_list_was_complete
                 finally:
@@ -497,14 +508,18 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                             await _cleanup_subagent_unread_async()
             except Exception as exc:
                 ls_error = str(exc)
+            only_existing = await asyncio.to_thread(
+                _should_sync_only_existing, live_merged, ls_error
+            )
             t_stats = await asyncio.to_thread(
-                store.sync_transcripts, only_existing=(live_merged > 0)
+                store.sync_transcripts, only_existing=only_existing
             )
             return {
                 "mode": "deep",
                 "projects": len(projects_map),
                 "live_merged": live_merged,
                 "pruned_stale": pruned,
+                "complete": bool(list_was_complete and not ls_error),
                 "transcripts_scanned": t_stats["scanned"],
                 "transcripts_parsed": t_stats["parsed"],
                 "ls_error": ls_error,
@@ -512,7 +527,33 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     async def _background_sync_loop() -> None:
         nonlocal bg_deep_needed, last_ann_count
+        DEEP_FALLBACK_SEC = 21_600.0
+        DEEP_RETRY_BASE_SEC = 60.0
+        DEEP_RETRY_MAX_SEC = 300.0
+        QUICK_FALLBACK_SEC = 300.0
         last_deep_ts = 0.0
+        deep_failures = 0
+        next_deep_retry_ts = 0.0
+
+        def _record_deep_outcome(res: Optional[dict[str, Any]]) -> None:
+            nonlocal last_deep_ts, deep_failures, next_deep_retry_ts
+            now_mono = time.monotonic()
+            if res and not res.get("ls_error") and res.get("complete"):
+                deep_failures = 0
+                next_deep_retry_ts = 0.0
+                last_deep_ts = now_mono
+                return
+            # Only schedule rapid backoff retry when LS credentials exist (avoid spinning offline)
+            addr, csrf = cfg.get_ls_credentials()
+            if addr and csrf:
+                deep_failures += 1
+                delay = min(DEEP_RETRY_MAX_SEC, DEEP_RETRY_BASE_SEC * (2 ** (deep_failures - 1)))
+                next_deep_retry_ts = now_mono + delay
+            else:
+                deep_failures = 0
+                next_deep_retry_ts = 0.0
+                last_deep_ts = now_mono
+
         # 1. Instant fast sync on boot (~0.25s) so fresh state is available immediately
         try:
             await quick_sync(force=True)
@@ -522,22 +563,23 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         # 2. Slight yield (1.5s) before initial deep reconcile so first foreground request is uncontended
         try:
             await asyncio.sleep(1.5)
-            await deep_sync(max_pages=20)
-            last_deep_ts = time.monotonic()
+            init_deep_res = await deep_sync(max_pages=20)
+            _record_deep_outcome(init_deep_res)
             last_ann_count = await asyncio.to_thread(_count_annotation_files)
         except asyncio.CancelledError:
             raise
         except Exception:
-            pass
+            _record_deep_outcome(None)
 
         # 3. Event-driven sync loop: wakes on Hook / annotation kqueue events, 300s quick fallback,
-        #    and 6h (21,600s) deep fallback (or immediately when an annotation file is deleted).
-        DEEP_FALLBACK_SEC = 21_600.0
-        QUICK_FALLBACK_SEC = 300.0
+        #    backoff retry (60s..300s) when an online deep_sync fails/is incomplete, and 6h deep fallback.
         while True:
             bg_sync_event.clear()
+            wait_timeout = QUICK_FALLBACK_SEC
+            if next_deep_retry_ts > 0.0:
+                wait_timeout = min(wait_timeout, max(5.0, next_deep_retry_ts - time.monotonic()))
             try:
-                await asyncio.wait_for(bg_sync_event.wait(), timeout=QUICK_FALLBACK_SEC)
+                await asyncio.wait_for(bg_sync_event.wait(), timeout=wait_timeout)
                 # Coalesce rapid bursts of hook / filesystem writes
                 await asyncio.sleep(1.5)
             except asyncio.TimeoutError:
@@ -553,10 +595,12 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 if cur_ann_count >= 0:
                     last_ann_count = cur_ann_count
 
-                if bg_deep_needed or (now - last_deep_ts) >= DEEP_FALLBACK_SEC:
+                retry_due = next_deep_retry_ts > 0.0 and now >= next_deep_retry_ts
+                periodic_due = last_deep_ts > 0.0 and (now - last_deep_ts) >= DEEP_FALLBACK_SEC
+                if bg_deep_needed or retry_due or periodic_due:
                     bg_deep_needed = False
-                    await deep_sync(max_pages=20)
-                    last_deep_ts = time.monotonic()
+                    deep_res = await deep_sync(max_pages=20)
+                    _record_deep_outcome(deep_res)
                 else:
                     await quick_sync(force=False)
             except asyncio.CancelledError:

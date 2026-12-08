@@ -1231,6 +1231,11 @@ class ConversationIndexStore:
             ).fetchone()
         return dict(r) if r else None
 
+    def has_any_conversations(self) -> bool:
+        """O(1) check whether conversations table already holds at least one indexed row."""
+        with self._read_conn() as conn:
+            return conn.execute("SELECT 1 FROM conversations LIMIT 1").fetchone() is not None
+
     def get_counts(self) -> dict[str, int]:
         with self._read_conn() as conn:
             c_cnt = conn.execute(

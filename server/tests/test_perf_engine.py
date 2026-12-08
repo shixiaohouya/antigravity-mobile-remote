@@ -1380,3 +1380,80 @@ def test_store_detects_external_db_delete_via_data_version(tmp_path: Path) -> No
         assert store.get_conversation("conv-ext-2") is not None
     finally:
         store.close()
+
+
+def test_transient_ls_timeout_skips_orphan_brain_import_and_reports_incomplete(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from app.main import create_app
+
+    cfg = _make_settings(tmp_path)
+    cfg.save_ls_credentials("127.0.0.1:59999", "dummy-csrf-token")
+
+    # Seed one authorized main conversation and one unindexed orphan subagent folder in brain/
+    orphan_logs = cfg.brain_dir / "orphan-subagent-999" / ".system_generated" / "logs"
+    orphan_logs.mkdir(parents=True)
+    (orphan_logs / "transcript.jsonl").write_text(
+        '{"step_index":0,"type":"USER_INPUT","content":"subagent task"}\n',
+        encoding="utf-8",
+    )
+    main_logs = cfg.brain_dir / "main-conv-1" / ".system_generated" / "logs"
+    main_logs.mkdir(parents=True)
+    (main_logs / "transcript.jsonl").write_text(
+        '{"step_index":0,"type":"USER_INPUT","content":"real user prompt"}\n',
+        encoding="utf-8",
+    )
+
+    app = create_app(cfg)
+    app.state.store.merge_live_conversations(
+        [
+            {
+                "id": "main-conv-1",
+                "metadata": {"createTime": "2026-12-08T01:00:00Z"},
+                "annotations": {"title": "Main"},
+                "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-08T02:00:00Z"},
+            }
+        ],
+        {},
+    )
+    assert app.state.store.has_any_conversations() is True
+
+    async def failing_list(*_a, **_kw):
+        raise TimeoutError("transient LS reload timeout")
+
+    app.state.bridge.list_conversations_live = failing_list
+    pin = app.state.auth.get_active_pairing()["pin"]
+    tok = app.state.auth.pair_device(pin=pin, device_name="test-client")["token"]
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    with TestClient(app) as client:
+        r_quick = client.post("/api/system/sync", headers=headers)
+        assert r_quick.status_code == 200
+        assert "timeout" in r_quick.json()["ls_error"]
+        assert app.state.store.get_conversation("orphan-subagent-999") is None
+        assert app.state.store.get_conversation("main-conv-1") is not None
+
+        r_deep = client.post("/api/system/sync?deep=true", headers=headers)
+        assert r_deep.status_code == 200
+        body = r_deep.json()
+        assert body["complete"] is False
+        assert "timeout" in body["ls_error"]
+        assert app.state.store.get_conversation("orphan-subagent-999") is None
+
+        # Once LS recovers with a full list, deep_sync reports complete=True
+        async def ok_list(*_a, **_kw):
+            app.state.bridge.last_list_was_complete = True
+            return [
+                {
+                    "id": "main-conv-1",
+                    "metadata": {"createTime": "2026-12-08T01:00:00Z"},
+                    "annotations": {"title": "Main"},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-08T02:00:00Z"},
+                }
+            ]
+
+        app.state.bridge.list_conversations_live = ok_list
+        r_ok = client.post("/api/system/sync?deep=true", headers=headers)
+        assert r_ok.status_code == 200
+        assert r_ok.json()["complete"] is True
+        assert r_ok.json()["ls_error"] == ""
+        assert app.state.store.get_conversation("orphan-subagent-999") is None
