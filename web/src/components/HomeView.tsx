@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
+import { memo, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { AnimatePresence, motion, useDragControls } from "framer-motion";
 import {
   Archive,
@@ -75,7 +75,56 @@ interface HomeViewProps {
   onLogout: () => void;
 }
 
-export function HomeView({
+function areHomePropsEqual(prev: HomeViewProps, next: HomeViewProps): boolean {
+  // Isolate background HomeView under ChatView (z-0 isolate) to avoid wasted re-renders
+  // during active chat streaming & swipe-back. Always flush synchronously when returning
+  // to foreground (isBackground true -> false) or hydrating the very first list payload.
+  if (prev.isBackground && next.isBackground) {
+    const hydratedConvs = prev.conversations.length === 0 && next.conversations.length > 0;
+    const hydratedGroups = prev.projectGroups.length === 0 && next.projectGroups.length > 0;
+    return !hydratedConvs && !hydratedGroups;
+  }
+  if (prev.isBackground !== next.isBackground) {
+    return false;
+  }
+  return (
+    prev.conversations === next.conversations &&
+    prev.projectGroups === next.projectGroups &&
+    prev.projects === next.projects &&
+    prev.viewMode === next.viewMode &&
+    prev.onChangeViewMode === next.onChangeViewMode &&
+    prev.onOpenConversation === next.onOpenConversation &&
+    prev.onOpenNewChat === next.onOpenNewChat &&
+    prev.onRefresh === next.onRefresh &&
+    prev.onHardReload === next.onHardReload &&
+    prev.onToast === next.onToast &&
+    prev.updateAvailable === next.updateAvailable &&
+    prev.syncing === next.syncing &&
+    prev.connectionState === next.connectionState &&
+    prev.systemStatus === next.systemStatus &&
+    prev.notificationBell === next.notificationBell &&
+    prev.unreadMetaByConvId === next.unreadMetaByConvId &&
+    prev.searchText === next.searchText &&
+    prev.onChangeSearchText === next.onChangeSearchText &&
+    prev.collapsedProjects === next.collapsedProjects &&
+    prev.onChangeCollapsedProjects === next.onChangeCollapsedProjects &&
+    prev.expandedAllByProject === next.expandedAllByProject &&
+    prev.onChangeExpandedAllByProject === next.onChangeExpandedAllByProject &&
+    prev.initialScrollTop === next.initialScrollTop &&
+    prev.onScrollPositionChange === next.onScrollPositionChange &&
+    prev.onUpdateConversation === next.onUpdateConversation &&
+    prev.pushEnabled === next.pushEnabled &&
+    prev.pushBusy === next.pushBusy &&
+    prev.onTogglePush === next.onTogglePush &&
+    prev.onTestPush === next.onTestPush &&
+    prev.faceIdEnabled === next.faceIdEnabled &&
+    prev.faceIdBusy === next.faceIdBusy &&
+    prev.onToggleFaceId === next.onToggleFaceId &&
+    prev.onLogout === next.onLogout
+  );
+}
+
+export const HomeView = memo(function HomeView({
   conversations,
   projectGroups,
   projects,
@@ -170,7 +219,10 @@ export function HomeView({
         }
         const cursor = cached && cached.steps.length > 0 ? cached.latestStepIndex : -1;
         const limit = cursor < 0 ? 60 : 200;
-        api.prefetchSteps(convId, cursor, true, limit);
+        api.prefetchSteps(convId, cursor, true, limit, {
+          slim: true,
+          includeThinking: false,
+        });
       })
       .catch(() => {
         if (
@@ -179,7 +231,10 @@ export function HomeView({
         ) {
           return;
         }
-        api.prefetchSteps(convId, -1, true, 60);
+        api.prefetchSteps(convId, -1, true, 60, {
+          slim: true,
+          includeThinking: false,
+        });
       });
   }
 
@@ -1286,4 +1341,4 @@ export function HomeView({
       </AnimatePresence>
     </div>
   );
-}
+}, areHomePropsEqual);

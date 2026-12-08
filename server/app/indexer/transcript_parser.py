@@ -8,6 +8,65 @@ from pathlib import Path
 from typing import Any, Optional
 
 from app.config import get_context_window_for_model
+from app.json_fast import loads_bytes
+
+_STEP_INDEX_LINE_RE = re.compile(rb'"step_index"\s*:\s*(\d+)(?=[,\}\s])')
+
+
+def _is_top_level_json_key(buf: bytes, key_pos: int) -> bool:
+    """Return True iff `buf[key_pos]` starts a top-level object key (depth 1, outside strings)."""
+    if key_pos == 1 and buf[0] == 123:  # Fast path: b'{"step_index":...'
+        return True
+    depth = 0
+    in_str = False
+    esc = False
+    for b in buf[:key_pos]:
+        if in_str:
+            if esc:
+                esc = False
+            elif b == 92:  # '\\'
+                esc = True
+            elif b == 34:  # '"'
+                in_str = False
+        else:
+            if b == 34:  # '"'
+                in_str = True
+            elif b == 123 or b == 91:  # '{' or '['
+                depth += 1
+            elif b == 125 or b == 93:  # '}' or ']'
+                depth -= 1
+    return depth == 1 and not in_str
+
+
+def extract_top_level_step_index_bytes(raw_line: bytes) -> Optional[int]:
+    """Extract top-level integer `step_index` from a JSONL line without full parsing on fast path.
+
+    Requires a JSON delimiter after digits so slice edges never truncate numbers, verifies nesting
+    depth == 1 outside strings so nested or quoted keys never collide, and falls back to
+    `loads_bytes` when `step_index` sits past the scanned prefix.
+    """
+    n = len(raw_line)
+    if n < 4:
+        return None
+    for limit in (256, 1024):
+        head = raw_line[:limit] if n > limit else raw_line
+        for m in _STEP_INDEX_LINE_RE.finditer(head):
+            if _is_top_level_json_key(head, m.start()):
+                return int(m.group(1))
+        if n <= limit:
+            break
+    if b"step_index" not in raw_line and b"\\u" not in raw_line:
+        return None
+    try:
+        obj = loads_bytes(raw_line)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    idx = obj.get("step_index")
+    if isinstance(idx, int) and not isinstance(idx, bool):
+        return idx
+    return None
 
 _USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 _UPLOADED_MEDIA_RE = re.compile(r"The user has uploaded \d+ image\(s\):\s*((?:- [^\n]+\n?)+)", re.DOTALL)
@@ -256,21 +315,21 @@ def extract_clean_user_text(raw_content: str) -> tuple[str, list[str]]:
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
-    """Read a JSONL file defensively, skipping empty or partially written lines."""
+    """Read a JSONL file defensively using fast UTF-8 bytes parsing, skipping partial lines."""
     if not path.exists():
         return []
     rows: list[dict[str, Any]] = []
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                line = line.strip()
+        with path.open("rb") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
                 if not line:
                     continue
                 try:
-                    obj = json.loads(line)
+                    obj = loads_bytes(line)
                     if isinstance(obj, dict):
                         rows.append(obj)
-                except json.JSONDecodeError:
+                except ValueError:
                     # Tail line may still be flushing mid-write
                     continue
     except OSError:
@@ -283,7 +342,7 @@ def hydrate_full_rows(
     transcript_path: Path,
     only_indices: Optional[set[int]] = None,
 ) -> list[dict[str, Any]]:
-    """Replace truncated fields using sibling transcript_full.jsonl when requested."""
+    """Replace truncated fields using sibling transcript_full.jsonl with byte pre-filtering."""
     full_path = transcript_path.with_name("transcript_full.jsonl")
     if not full_path.exists():
         return compact_rows
@@ -298,31 +357,68 @@ def hydrate_full_rows(
     if not needed:
         return compact_rows
 
-    full_map: dict[int, dict[str, Any]] = {}
+    full_candidates: dict[int, list[dict[str, Any]]] = {}
     try:
-        with full_path.open("r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                if not line.strip():
+        with full_path.open("rb") as fh:
+            for raw_line in fh:
+                if len(raw_line) < 4:
+                    continue
+                idx_guess = extract_top_level_step_index_bytes(raw_line)
+                if idx_guess is None or idx_guess not in needed:
                     continue
                 try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
+                    obj = loads_bytes(raw_line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
                     continue
                 idx = obj.get("step_index")
-                if isinstance(idx, int) and idx in needed:
-                    full_map[idx] = obj
-                    if len(full_map) == len(needed):
-                        break
+                if isinstance(idx, int) and not isinstance(idx, bool) and idx in needed:
+                    bucket = full_candidates.get(idx)
+                    if bucket is None:
+                        full_candidates[idx] = [obj]
+                    else:
+                        bucket.append(obj)
     except OSError:
         return compact_rows
 
+    exact_seen: dict[tuple[int, str, str], int] = {}
+    type_seen: dict[tuple[int, str], int] = {}
     out: list[dict[str, Any]] = []
     for r in compact_rows:
         idx = r.get("step_index")
-        if isinstance(idx, int) and idx in full_map:
-            out.append(full_map[idx])
-        else:
+        if not isinstance(idx, int) or isinstance(idx, bool) or idx not in full_candidates:
             out.append(r)
+            continue
+        rtype = str(r.get("type") or "")
+        rts = str(r.get("created_at") or "")
+        ekey = (idx, rtype, rts)
+        tkey = (idx, rtype)
+        e_occ = exact_seen.get(ekey, 0)
+        exact_seen[ekey] = e_occ + 1
+        t_occ = type_seen.get(tkey, 0)
+        type_seen[tkey] = t_occ + 1
+        if not r.get("truncated_fields"):
+            out.append(r)
+            continue
+        cands = full_candidates[idx]
+        matched: Optional[dict[str, Any]] = None
+        if rts:
+            exact_list = [
+                c
+                for c in cands
+                if (not rtype or str(c.get("type") or "") == rtype)
+                and str(c.get("created_at") or "") == rts
+            ]
+            if exact_list:
+                matched = exact_list[min(e_occ, len(exact_list) - 1)]
+        if matched is None:
+            type_list = [
+                c for c in cands if not rtype or str(c.get("type") or "") == rtype
+            ]
+            if type_list:
+                matched = type_list[min(t_occ, len(type_list) - 1)]
+        out.append(matched if matched is not None else r)
     return out
 
 

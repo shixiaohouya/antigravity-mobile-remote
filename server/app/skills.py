@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -23,9 +24,10 @@ def _strip_yaml_quotes(val: str) -> str:
 
 
 def parse_skill_frontmatter(skill_md: Path) -> dict[str, Any]:
-    """Parse name/description/disable-model-invocation from SKILL.md YAML frontmatter."""
+    """Parse name/description/disable-model-invocation from SKILL.md YAML frontmatter (reads <=8KB)."""
     try:
-        raw = skill_md.read_text(encoding="utf-8", errors="ignore")[:8192]
+        with skill_md.open("r", encoding="utf-8", errors="ignore") as fh:
+            raw = fh.read(8192)
     except Exception:
         return {}
 
@@ -67,7 +69,52 @@ class SkillRegistry:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self._lock = threading.Lock()
         self._cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._global_cache: Optional[tuple[float, list[dict[str, Any]]]] = None
+
+    def _get_global_skills(self, *, now: float, force_refresh: bool) -> list[dict[str, Any]]:
+        if not force_refresh:
+            with self._lock:
+                gcache = self._global_cache
+            if gcache is not None:
+                gts, gitems = gcache
+                if (now - gts) < 60.0:
+                    return gitems
+        disabled_plugins = self._disabled_plugins()
+        collected: list[dict[str, Any]] = []
+        collected.extend(
+            self._scan_dir(
+                self.settings.antigravity_config_dir / "skills",
+                scope="user",
+                scope_label="个人技能",
+            )
+        )
+        plugins_root = self.settings.antigravity_config_dir / "plugins"
+        if plugins_root.is_dir():
+            for plug in sorted(plugins_root.iterdir(), key=lambda p: p.name.lower()):
+                if not plug.is_dir() or plug.name.startswith("."):
+                    continue
+                if plug.name in disabled_plugins:
+                    continue
+                collected.extend(
+                    self._scan_dir(
+                        plug / "skills",
+                        scope="plugin",
+                        scope_label="插件技能",
+                        plugin_name=plug.name,
+                    )
+                )
+        collected.extend(
+            self._scan_dir(
+                self.settings.antigravity_app_data_dir / "builtin" / "skills",
+                scope="builtin",
+                scope_label="系统内置",
+            )
+        )
+        with self._lock:
+            self._global_cache = (now, collected)
+        return collected
 
     def _disabled_plugins(self) -> set[str]:
         cfg_file = self.settings.antigravity_config_dir / "config.json"
@@ -147,17 +194,19 @@ class SkillRegistry:
     ) -> list[dict[str, Any]]:
         cache_key = (project_folder or "").strip()
         now = time.time()
-        if not force_refresh and cache_key in self._cache:
-            ts, cached = self._cache[cache_key]
-            if now - ts < self.CACHE_TTL_SEC:
-                return cached
+        if not force_refresh:
+            with self._lock:
+                entry = self._cache.get(cache_key)
+            if entry is not None:
+                ts, cached = entry
+                if now - ts < self.CACHE_TTL_SEC:
+                    return cached
 
         proj_path = Path(cache_key).expanduser() if cache_key else None
         if proj_path and not proj_path.is_dir():
             proj_path = None
 
         excluded = self._workspace_excluded_skills(proj_path)
-        disabled_plugins = self._disabled_plugins()
 
         collected: list[dict[str, Any]] = []
 
@@ -183,40 +232,8 @@ class SkillRegistry:
                             )
                         )
 
-        # 2. User global skills
-        collected.extend(
-            self._scan_dir(
-                self.settings.antigravity_config_dir / "skills",
-                scope="user",
-                scope_label="个人技能",
-            )
-        )
-
-        # 3. Enabled global plugin skills
-        plugins_root = self.settings.antigravity_config_dir / "plugins"
-        if plugins_root.is_dir():
-            for plug in sorted(plugins_root.iterdir(), key=lambda p: p.name.lower()):
-                if not plug.is_dir() or plug.name.startswith("."):
-                    continue
-                if plug.name in disabled_plugins:
-                    continue
-                collected.extend(
-                    self._scan_dir(
-                        plug / "skills",
-                        scope="plugin",
-                        scope_label="插件技能",
-                        plugin_name=plug.name,
-                    )
-                )
-
-        # 4. Built-in Antigravity skills
-        collected.extend(
-            self._scan_dir(
-                self.settings.antigravity_app_data_dir / "builtin" / "skills",
-                scope="builtin",
-                scope_label="系统内置",
-            )
-        )
+        # 2-4. Shared cached user/plugin/builtin skills (never rescanned per project)
+        collected.extend(self._get_global_skills(now=now, force_refresh=force_refresh))
 
         # Deduplicate preserving priority order and applying workspace exclusions
         deduped: list[dict[str, Any]] = []
@@ -230,5 +247,6 @@ class SkillRegistry:
             seen.add(nm)
             deduped.append(item)
 
-        self._cache[cache_key] = (now, deduped)
+        with self._lock:
+            self._cache[cache_key] = (now, deduped)
         return deduped

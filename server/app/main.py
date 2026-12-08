@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
+import hashlib
 import io
-import json
 import re
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import segno
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
@@ -26,9 +28,10 @@ from app.attachments import (
 )
 from app.auth import AuthManager, extract_token, is_localhost_request
 from app.config import PROJECT_ROOT, Settings, detect_lan_ipv4, load_settings
-from app.docs_reader import read_safe_document, resolve_authorized_path
+from app.docs_reader import _is_within, read_safe_document, resolve_authorized_path
 from app.events import EventHub
 from app.indexer.store import ConversationIndexStore, extract_parent_conversation_id
+from app.json_fast import FastJSONResponse, dumps_bytes, dumps_str
 from app.media_preview import (
     PreviewTicketManager,
     build_content_disposition,
@@ -37,16 +40,15 @@ from app.media_preview import (
     ensure_heic_jpeg,
     ensure_image_thumbnail,
     ensure_video_thumbnail,
-    extract_conversation_referenced_paths,
     extract_first_video_path_from_text,
-    extract_transcript_file_references,
     guess_mime_type,
     render_pdf_page,
 )
 from app.push import WebPushManager
 from app.skills import SkillRegistry
-from app.subagent_tracker import SubagentTracker, extract_unfinished_spawned_children
+from app.subagent_tracker import SubagentTracker
 from app.video_stream import VideoTranscodeManager, build_capped_range_response
+from app.watchers import ConversationStreamHub, KQueueWatcher
 from app.webauthn_lock import FaceIdLockManager, resolve_webauthn_rp
 
 
@@ -186,8 +188,14 @@ class NonSSEGZipMiddleware:
         if scope.get("type") == "http":
             path = str(scope.get("path") or "")
             if not path.endswith("/stream") and not path.startswith(self._BYPASS_PREFIXES):
-                await self.gzip(scope, receive, send)
-                return
+                ae_parts = [
+                    v.decode("latin-1", errors="ignore")
+                    for k, v in (scope.get("headers") or ())
+                    if k.lower() == b"accept-encoding"
+                ]
+                if _accepts_encoding(", ".join(ae_parts), "gzip"):
+                    await self.gzip(scope, receive, send)
+                    return
         await self.app(scope, receive, send)
 
 
@@ -254,6 +262,96 @@ def _read_desktop_annotation_state(
 
 # ---------- App Factory ----------
 
+def _accepts_encoding(header_val: str, encoding: str) -> bool:
+    """Parse Accept-Encoding honoring explicit q=0 rejections and exact coding tokens."""
+    if not header_val:
+        return False
+    target = encoding.lower()
+    for part in header_val.split(","):
+        tok = part.strip().lower()
+        if not tok:
+            continue
+        segs = [s.strip() for s in tok.split(";")]
+        if segs[0] != target:
+            continue
+        q_val = 1.0
+        for param in segs[1:]:
+            if param.startswith("q="):
+                try:
+                    q_val = float(param[2:].strip())
+                except ValueError:
+                    q_val = 0.0
+        return q_val > 0.0
+    return False
+
+
+class _RevisionSnapshotCache:
+    """Thread-safe revision-gated pre-serialized & pre-gzipped JSON response cache with ETag/304."""
+
+    MAX_ENTRIES = 48
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[Any, ...], tuple[int, str, bytes, Optional[bytes]]] = {}
+
+    def get_or_build(
+        self,
+        key: tuple[Any, ...],
+        revision: int,
+        request: Request,
+        builder: Callable[[], Any],
+    ) -> Response:
+        with self._lock:
+            cached = self._entries.get(key)
+            use_cached = cached if (cached is not None and cached[0] >= revision) else None
+
+        if use_cached is None:
+            payload = builder()
+            raw = dumps_bytes(payload)
+            gz = gzip.compress(raw, compresslevel=5) if len(raw) >= 500 else None
+            digest = hashlib.blake2b(raw, digest_size=8).hexdigest()
+            etag = f'W/"r{revision}-{len(raw)}-{digest}"'
+            built = (revision, etag, raw, gz)
+            with self._lock:
+                cur = self._entries.get(key)
+                if cur is not None and cur[0] > revision:
+                    use_cached = cur
+                else:
+                    if len(self._entries) >= self.MAX_ENTRIES and key not in self._entries:
+                        self._entries.clear()
+                    self._entries[key] = built
+                    use_cached = built
+
+        _rev, etag, raw, gz = use_cached
+        inm = (request.headers.get("if-none-match") or "").strip()
+        if inm and (inm == etag or etag in inm):
+            return Response(
+                status_code=304,
+                headers={"ETag": etag, "Cache-Control": "private, no-cache"},
+            )
+        ae = request.headers.get("accept-encoding") or ""
+        if gz is not None and _accepts_encoding(ae, "gzip"):
+            return Response(
+                content=gz,
+                media_type="application/json",
+                headers={
+                    "Content-Encoding": "gzip",
+                    "Vary": "Accept-Encoding",
+                    "ETag": etag,
+                    "Cache-Control": "private, no-cache",
+                },
+            )
+        return Response(
+            content=raw,
+            media_type="application/json",
+            headers={
+                "Vary": "Accept-Encoding",
+                "ETag": etag,
+                "Cache-Control": "private, no-cache",
+            },
+        )
+
+
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
     cfg = settings or load_settings()
     auth = AuthManager(cfg.auth_path)
@@ -265,7 +363,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     faceid_mgr = FaceIdLockManager(cfg.data_dir / "webauthn.json")
     preview_tickets = PreviewTicketManager()
     video_mgr = VideoTranscodeManager(cfg.thumbs_dir)
-    subagent_tracker = SubagentTracker(cfg.brain_dir)
+    subagent_tracker = SubagentTracker(cfg.brain_dir, tail_engine=store.tail_engine)
+    watcher = KQueueWatcher()
+    snapshot_cache = _RevisionSnapshotCache()
     annotations_dir = cfg.antigravity_app_data_dir / "annotations"
     desktop_view_cache: dict[str, tuple[int, Optional[float], bool, Optional[float]]] = {}
 
@@ -273,9 +373,34 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     quick_sync_task: Optional[asyncio.Task[dict[str, Any]]] = None
     last_quick_sync_ts: float = 0.0
     last_quick_sync_result: dict[str, Any] = {}
+    bg_sync_event = asyncio.Event()
+    bg_deep_needed = False
+    read_sync_event = asyncio.Event()
+    last_ann_count: int = -1
+    main_loop_ref: list[Optional[asyncio.AbstractEventLoop]] = [None]
+
+    def _wake_event(ev: asyncio.Event) -> None:
+        lp = main_loop_ref[0]
+        if lp is not None and not lp.is_closed():
+            try:
+                lp.call_soon_threadsafe(ev.set)
+                return
+            except RuntimeError:
+                pass
+        try:
+            ev.set()
+        except RuntimeError:
+            pass
+
+    def _count_annotation_files() -> int:
+        try:
+            return sum(1 for e in annotations_dir.iterdir() if e.name.endswith(".pbtxt"))
+        except OSError:
+            return -1
 
     async def _run_quick_sync_once(*, page_size: int = 20) -> dict[str, Any]:
-        nonlocal last_quick_sync_ts, last_quick_sync_result
+        nonlocal last_quick_sync_ts, last_quick_sync_result, bg_deep_needed
+        ext_reloads_before = store.stats.get("external_db_reloads", 0)
         projects_map = await asyncio.to_thread(store.sync_projects)
         live_merged = 0
         ls_error = ""
@@ -291,6 +416,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             )
         except Exception as exc:
             ls_error = str(exc)
+        if store.stats.get("external_db_reloads", 0) > ext_reloads_before:
+            bg_deep_needed = True
+            _wake_event(bg_sync_event)
         t_stats = await asyncio.to_thread(
             store.sync_transcripts, only_existing=(live_merged > 0)
         )
@@ -325,24 +453,29 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 quick_sync_task = None
 
     async def deep_sync(*, max_pages: int = 20) -> dict[str, Any]:
-        """Low-frequency deep historical sync (startup + every 5 min); isolated from quick_sync.
-        Reconciles against full desktop ListConversations to prune stale subagent/orphan rows."""
+        """Event-driven deep historical reconcile (startup + annotation deletion + 6h fallback).
+        Uses page_size=50 to avoid the LS pageSize=100 super-linear latency cliff."""
         async with deep_sync_lock:
             projects_map = await asyncio.to_thread(store.sync_projects)
             live_merged = 0
             pruned = 0
             ls_error = ""
             try:
-                live_items = await bridge.list_conversations_live(
-                    page_size=100,
-                    max_pages=max_pages,
-                    include_archived=True,
-                    timeout=18.0,
-                )
+                scope_tok = bridge.begin_list_completeness_scope()
+                try:
+                    live_items = await bridge.list_conversations_live(
+                        page_size=50,
+                        max_pages=max_pages,
+                        include_archived=True,
+                        timeout=18.0,
+                    )
+                    list_was_complete = bridge.last_list_was_complete
+                finally:
+                    bridge.end_list_completeness_scope(scope_tok)
                 live_merged = await asyncio.to_thread(
                     store.merge_live_conversations, live_items, projects_map
                 )
-                if bridge.last_list_was_complete and live_items:
+                if list_was_complete and live_items:
                     authoritative_ids = {
                         str(it.get("id") or "").strip()
                         for it in live_items
@@ -357,11 +490,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                         pruned = len(pruned_ids)
                         if pruned_ids:
                             pruned_set = set(pruned_ids)
-                            await asyncio.to_thread(
-                                events.mark_read_where,
-                                lambda n: str(n.get("conversation_id") or "").strip() in pruned_set,
+                            # Mutate EventHub strictly on the event-loop thread (fixes cross-thread queue push)
+                            events.mark_read_where(
+                                lambda n: str(n.get("conversation_id") or "").strip() in pruned_set
                             )
-                            await asyncio.to_thread(_cleanup_subagent_unread)
+                            await _cleanup_subagent_unread_async()
             except Exception as exc:
                 ls_error = str(exc)
             t_stats = await asyncio.to_thread(
@@ -378,43 +511,83 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             }
 
     async def _background_sync_loop() -> None:
+        nonlocal bg_deep_needed, last_ann_count
         last_deep_ts = 0.0
-        # 1. Instant fast sync on boot (~0.7s) so fresh state is available immediately
+        # 1. Instant fast sync on boot (~0.25s) so fresh state is available immediately
         try:
             await quick_sync(force=True)
+            last_ann_count = await asyncio.to_thread(_count_annotation_files)
         except Exception:
             pass
-        # 2. One initial full deep sync in background to align 1:1 with desktop & prune subagents
+        # 2. Slight yield (1.5s) before initial deep reconcile so first foreground request is uncontended
         try:
+            await asyncio.sleep(1.5)
             await deep_sync(max_pages=20)
             last_deep_ts = time.monotonic()
+            last_ann_count = await asyncio.to_thread(_count_annotation_files)
+        except asyncio.CancelledError:
+            raise
         except Exception:
             pass
 
+        # 3. Event-driven sync loop: wakes on Hook / annotation kqueue events, 300s quick fallback,
+        #    and 6h (21,600s) deep fallback (or immediately when an annotation file is deleted).
+        DEEP_FALLBACK_SEC = 21_600.0
+        QUICK_FALLBACK_SEC = 300.0
         while True:
-            await asyncio.sleep(30)
+            bg_sync_event.clear()
+            try:
+                await asyncio.wait_for(bg_sync_event.wait(), timeout=QUICK_FALLBACK_SEC)
+                # Coalesce rapid bursts of hook / filesystem writes
+                await asyncio.sleep(1.5)
+            except asyncio.TimeoutError:
+                pass
+            except asyncio.CancelledError:
+                raise
+
             try:
                 now = time.monotonic()
-                if (now - last_deep_ts) >= 300.0:
+                cur_ann_count = await asyncio.to_thread(_count_annotation_files)
+                if last_ann_count >= 0 and cur_ann_count >= 0 and cur_ann_count < last_ann_count:
+                    bg_deep_needed = True
+                if cur_ann_count >= 0:
+                    last_ann_count = cur_ann_count
+
+                if bg_deep_needed or (now - last_deep_ts) >= DEEP_FALLBACK_SEC:
+                    bg_deep_needed = False
                     await deep_sync(max_pages=20)
                     last_deep_ts = time.monotonic()
                 else:
                     await quick_sync(force=False)
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 pass
 
-    def _cleanup_subagent_unread() -> int:
-        def _is_phantom(n: dict[str, Any]) -> bool:
+    def _find_phantom_unread_ids(unread_items: list[dict[str, Any]]) -> list[str]:
+        ids: list[str] = []
+        for n in unread_items:
+            nid = str(n.get("id") or "").strip()
+            if not nid:
+                continue
             cid = str(n.get("conversation_id") or "").strip()
             if cid:
                 conv = store.get_conversation(cid)
                 if conv and conv.get("parent_conversation_id"):
-                    return True
+                    ids.append(nid)
+                    continue
             if n.get("title") == "(未命名会话)" and not n.get("project_name"):
-                return True
-            return False
+                ids.append(nid)
+        return ids
 
-        return events.mark_read_where(_is_phantom)
+    async def _cleanup_subagent_unread_async() -> int:
+        if not events.has_unread:
+            return 0
+        unread_snapshot = events.list_notifications(only_unread=True)
+        phantom_ids = await asyncio.to_thread(_find_phantom_unread_ids, unread_snapshot)
+        if not phantom_ids:
+            return 0
+        return events.mark_read_ids(phantom_ids)
 
     def _find_desktop_read_notification_ids(unread_items: list[dict[str, Any]]) -> list[str]:
         matched_ids: list[str] = []
@@ -454,15 +627,81 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return events.mark_read_ids(matched_ids)
 
     async def _desktop_read_sync_loop() -> None:
-        while True:
-            await asyncio.sleep(0.5)
-            try:
-                if events.has_unread:
-                    await _reconcile_desktop_read_notifications()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                pass
+        """kqueue-driven desktop read sync (<5ms wakeup, 0 idle 0.5s polling; graceful fallback)."""
+        unwatch_dir: Callable[[], None] = lambda: None
+        dir_watched = False
+        file_unwatches: dict[str, Callable[[], None]] = {}
+
+        def _on_ann_dir_event() -> None:
+            _wake_event(read_sync_event)
+            _wake_event(bg_sync_event)
+
+        def _on_ann_file_event() -> None:
+            _wake_event(read_sync_event)
+
+        def _sync_watches() -> bool:
+            nonlocal unwatch_dir, dir_watched
+            if not watcher.active:
+                return False
+            if dir_watched and (not annotations_dir.is_dir() or not watcher.is_watching(annotations_dir)):
+                unwatch_dir()
+                unwatch_dir = lambda: None
+                dir_watched = False
+            if not dir_watched and annotations_dir.is_dir():
+                fn = watcher.watch(annotations_dir, _on_ann_dir_event)
+                if watcher.is_watching(annotations_dir):
+                    unwatch_dir = fn
+                    dir_watched = True
+                else:
+                    fn()
+
+            wanted_cids = {
+                str(n.get("conversation_id") or "").strip()
+                for n in events.list_notifications(only_unread=True)
+                if str(n.get("conversation_id") or "").strip()
+            }
+            for stale_cid in list(file_unwatches.keys()):
+                if stale_cid not in wanted_cids:
+                    file_unwatches.pop(stale_cid)()
+            for cid in wanted_cids:
+                pbtxt = annotations_dir / f"{cid}.pbtxt"
+                if cid in file_unwatches:
+                    if pbtxt.is_file() and watcher.is_watching(pbtxt):
+                        continue
+                    file_unwatches.pop(cid)()
+                if pbtxt.is_file():
+                    fn = watcher.watch(pbtxt, _on_ann_file_event)
+                    if watcher.is_watching(pbtxt):
+                        file_unwatches[cid] = fn
+                    else:
+                        fn()
+            return dir_watched
+
+        try:
+            while True:
+                read_sync_event.clear()
+                watched = _sync_watches()
+                has_unread = events.has_unread
+                if has_unread:
+                    timeout_sec = 30.0 if watched else 0.25
+                else:
+                    timeout_sec = 300.0 if watched else 2.0
+                try:
+                    await asyncio.wait_for(read_sync_event.wait(), timeout=timeout_sec)
+                except asyncio.TimeoutError:
+                    pass
+                try:
+                    if events.has_unread:
+                        await _reconcile_desktop_read_notifications()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+        finally:
+            unwatch_dir()
+            for fn in list(file_unwatches.values()):
+                fn()
+            file_unwatches.clear()
 
     async def _is_subagent_conversation(
         cid: str, conv: Optional[dict[str, Any]] = None
@@ -518,13 +757,12 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             return []
 
         if discover_from_transcript:
-            p_path = cfg.brain_dir / parent_id / ".system_generated" / "logs" / "transcript.jsonl"
-            if p_path.exists():
-                try:
-                    from app.indexer.transcript_parser import read_jsonl
-
-                    rows = await asyncio.to_thread(read_jsonl, p_path)
-                    candidates = extract_unfinished_spawned_children(rows)
+            try:
+                # Reuses TranscriptTailEngine's incremental state (zero duplicate read_jsonl!)
+                candidates = await asyncio.to_thread(
+                    store.get_unfinished_spawned_children, parent_id
+                )
+                if candidates:
                     existing_ids = {
                         item["id"]
                         for item in await asyncio.to_thread(
@@ -552,8 +790,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                                 )
                         except Exception:
                             continue
-                except Exception:
-                    pass
+            except Exception:
+                pass
 
         stale_ids = await asyncio.to_thread(subagent_tracker.get_stale_candidates, parent_id)
         for stale_cid in stale_ids:
@@ -566,12 +804,59 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
         return await asyncio.to_thread(subagent_tracker.list_for_parent, parent_id)
 
+    async def _fetch_live_run_state(cid: str, current_state: str) -> str:
+        run_state = current_state or "RUN_STATE_IDLE"
+        try:
+            live = await bridge.get_conversation_live(cid, timeout=1.5)
+            live_state = str((live.get("state") or {}).get("runState") or run_state)
+            if live_state == "RUN_STATE_RUNNING" and events.is_stop_requested(cid):
+                live_state = "RUN_STATE_CANCELLING"
+            elif live_state == "RUN_STATE_IDLE" and events.is_stop_requested(cid):
+                events.clear_stop(cid, min_age_seconds=2.0)
+            if live_state != current_state:
+                await asyncio.to_thread(store.set_run_state, cid, live_state)
+            return live_state
+        except Exception:
+            return run_state
+
+    def _apply_stop_override(cid: str, state: str) -> str:
+        if state == "RUN_STATE_RUNNING" and events.is_stop_requested(cid):
+            return "RUN_STATE_CANCELLING"
+        return state
+
+    def _on_stream_new_steps(cid: str, steps: list[dict[str, Any]]) -> None:
+        for st_item in reversed(steps):
+            if st_item.get("kind") == "assistant" and st_item.get("content"):
+                first_vid = extract_first_video_path_from_text(str(st_item["content"]))
+                if first_vid:
+                    asyncio.create_task(_maybe_prewarm_video_path(first_vid, cid))
+                break
+
+    stream_hub = ConversationStreamHub(
+        brain_dir=cfg.brain_dir,
+        watcher=watcher,
+        read_steps_delta=lambda cid, cur, slim, inc_th: store.get_steps(
+            cid, after_step=cur, limit=100, slim=slim, include_thinking=inc_th
+        ),
+        fetch_run_state=_fetch_live_run_state,
+        apply_stop_override=_apply_stop_override,
+        collect_subagents=_collect_active_subagents,
+        on_new_steps=_on_stream_new_steps,
+    )
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        loop = asyncio.get_running_loop()
+        main_loop_ref[0] = loop
+        events.bind_runtime(
+            loop,
+            on_unread_change=lambda: _wake_event(read_sync_event),
+            on_conversation_state=stream_hub.notify_conversation_state,
+        )
         # Sync projects synchronously (<10ms) and kick off conversation indexing in background
         try:
             await asyncio.to_thread(store.sync_projects)
-            await asyncio.to_thread(_cleanup_subagent_unread)
+            await _cleanup_subagent_unread_async()
             await _reconcile_desktop_read_notifications()
         except Exception:
             pass
@@ -580,7 +865,6 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         try:
             yield
         finally:
-            video_mgr.shutdown()
             task.cancel()
             read_sync_task.cancel()
             for bg_task in (task, read_sync_task):
@@ -588,11 +872,20 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     await bg_task
                 except asyncio.CancelledError:
                     pass
+            await stream_hub.shutdown()
+            watcher.close()
+            video_mgr.shutdown()
+            await bridge.aclose()
+            events.flush()
+            events.cleanup_sentinels()
+            auth.save_if_dirty()
+            store.close(checkpoint=True)
 
     app = FastAPI(
         title="Antigravity Mobile Bridge",
-        version="1.7.0",
+        version="1.8.0",
         lifespan=lifespan,
+        default_response_class=FastJSONResponse,
     )
     app.state.settings = cfg
     app.state.auth = auth
@@ -605,6 +898,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.state.preview_tickets = preview_tickets
     app.state.video_mgr = video_mgr
     app.state.subagent_tracker = subagent_tracker
+    app.state.watcher = watcher
+    app.state.stream_hub = stream_hub
 
     app.add_middleware(NonSSEGZipMiddleware, minimum_size=500, compresslevel=5)
     app.add_middleware(
@@ -615,10 +910,13 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         allow_headers=["*"],
     )
 
-    def require_auth(raw_token: Optional[str] = Depends(extract_token)) -> dict[str, Any]:
-        device = auth.verify_token(raw_token)
+    async def require_auth(raw_token: Optional[str] = Depends(extract_token)) -> dict[str, Any]:
+        # Runs directly on the event loop (~3us HMAC lookup, zero anyio threadpool hop)
+        device = auth.verify_token(raw_token, defer_save=True)
         if not device:
             raise HTTPException(status_code=401, detail="未授权访问，请先完成设备配对")
+        if auth._dirty:
+            asyncio.create_task(asyncio.to_thread(auth.save_if_dirty))
         return device
 
     # ---------- Public & Localhost-Only System Endpoints ----------
@@ -628,7 +926,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return {
             "ok": True,
             "service": "antigravity-mobile-bridge",
-            "version": "1.7.0",
+            "version": "1.8.0",
         }
 
     @app.post("/api/runtime/heartbeat")
@@ -671,16 +969,15 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 title = conv.get("title") or title
                 project_name = conv.get("project_name") or ""
                 snippet = conv.get("summary") or ""
-            # Prefer latest assistant text if available & lightly prewarm first large video if present
-            steps_data = await asyncio.to_thread(store.get_steps, cid, after_step=-1, limit=20)
-            for s in reversed(steps_data.get("steps") or []):
-                if s.get("kind") == "assistant" and s.get("content", "").strip():
-                    latest_reply_text = str(s["content"])
-                    snippet = " ".join(latest_reply_text.split())[:160]
-                    first_vid = extract_first_video_path_from_text(latest_reply_text)
-                    if first_vid:
-                        asyncio.create_task(_maybe_prewarm_video_path(first_vid, cid))
-                    break
+            # Reuse O(1) incremental tail cache instead of re-reading full transcript
+            latest_reply_text = await asyncio.to_thread(store.get_latest_assistant_reply, cid)
+            if latest_reply_text:
+                snippet = " ".join(latest_reply_text.split())[:160]
+                first_vid = extract_first_video_path_from_text(latest_reply_text)
+                if first_vid:
+                    asyncio.create_task(_maybe_prewarm_video_path(first_vid, cid))
+            stream_hub.notify_transcript_hint(cid)
+            _wake_event(bg_sync_event)
 
         if body.error:
             snippet = f"执行异常：{body.error[:120]}"
@@ -851,13 +1148,15 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     "notifications": events.list_notifications(only_unread=True)[:20],
                     "approvals": events.list_pending_approvals(),
                 }
-                yield f"event: init\ndata: {json.dumps(init_payload, ensure_ascii=False)}\n\n"
+                yield f"event: init\ndata: {dumps_str(init_payload)}\n\n"
                 while True:
                     if await request.is_disconnected():
                         break
                     try:
                         msg = await asyncio.wait_for(q.get(), timeout=8.0)
-                        yield f"event: {msg['event']}\ndata: {json.dumps(msg['data'], ensure_ascii=False)}\n\n"
+                        if msg is None:
+                            break
+                        yield f"event: {msg['event']}\ndata: {dumps_str(msg['data'])}\n\n"
                     except asyncio.TimeoutError:
                         yield "event: ping\ndata: {}\n\n"
             finally:
@@ -914,7 +1213,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         if not is_localhost_request(request):
             raise HTTPException(status_code=403, detail="配对二维码仅限 Mac 本机查看")
         pairing = auth.get_active_pairing(force_new=refresh)
-        lan_ip = detect_lan_ipv4()
+        lan_ip = await asyncio.to_thread(detect_lan_ipv4)
         return {
             "pin": pairing["pin"],
             "qr_secret": pairing["qr_secret"],
@@ -966,9 +1265,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @app.get("/api/system/status")
     async def system_status(_device: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
-        ls_status = await bridge.check_ls_status()
-        lan_ip = detect_lan_ipv4()
-        counts = await asyncio.to_thread(store.get_counts)
+        ls_status, lan_ip, counts = await asyncio.gather(
+            bridge.check_ls_status(),
+            asyncio.to_thread(detect_lan_ipv4),
+            asyncio.to_thread(store.get_counts),
+        )
         return {
             "hostname": cfg.local_hostname,
             "bonjour_url": f"http://{cfg.bonjour_host}:{cfg.port}",
@@ -977,6 +1278,67 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "desktop_bridge": ls_status,
             "counts": counts,
         }
+
+    @app.get("/api/bootstrap")
+    async def get_home_bootstrap(
+        request: Request,
+        limit: int = Query(default=100, ge=1, le=200),
+        per_project: int = Query(default=3, ge=1, le=20),
+        q: Optional[str] = Query(default=None),
+        refresh: bool = Query(default=False),
+        _device: dict[str, Any] = Depends(require_auth),
+    ) -> Response:
+        """Unified slim HomeView bootstrap (~9.3x smaller cold, 0 B on ETag 304 hit)."""
+        if refresh:
+            await quick_sync(force=True)
+            await _reconcile_desktop_read_notifications()
+        ls_status, lan_ip = await asyncio.gather(
+            bridge.check_ls_status(),
+            asyncio.to_thread(detect_lan_ipv4),
+        )
+        status_sig = (
+            bool(ls_status.get("ls_configured")),
+            str(ls_status.get("ls_address") or ""),
+            bool(ls_status.get("ls_reachable")),
+            bool(ls_status.get("agentapi_available")),
+            str(ls_status.get("error") or ""),
+            str(lan_ip or ""),
+        )
+        rev = store.revision
+        if q:
+            data = await asyncio.to_thread(
+                store.get_bootstrap_data, limit=limit, per_project=per_project, query=q
+            )
+            data["system_status"] = {
+                "hostname": cfg.local_hostname,
+                "bonjour_url": f"http://{cfg.bonjour_host}:{cfg.port}",
+                "lan_ip": lan_ip or "",
+                "lan_url": f"http://{lan_ip}:{cfg.port}" if lan_ip else "",
+                "desktop_bridge": ls_status,
+                "counts": data["counts"],
+            }
+            return FastJSONResponse(content=data)
+        return await asyncio.to_thread(
+            snapshot_cache.get_or_build,
+            ("bootstrap", limit, per_project, status_sig),
+            rev,
+            request,
+            lambda: {
+                **(
+                    boot := store.get_bootstrap_data(
+                        limit=limit, per_project=per_project, query=None
+                    )
+                ),
+                "system_status": {
+                    "hostname": cfg.local_hostname,
+                    "bonjour_url": f"http://{cfg.bonjour_host}:{cfg.port}",
+                    "lan_ip": lan_ip or "",
+                    "lan_url": f"http://{lan_ip}:{cfg.port}" if lan_ip else "",
+                    "desktop_bridge": ls_status,
+                    "counts": boot["counts"],
+                },
+            },
+        )
 
     @app.post("/api/system/sync")
     async def trigger_sync(
@@ -988,27 +1350,48 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return await quick_sync(force=True)
 
     @app.get("/api/projects")
-    async def list_projects(_device: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
-        projects = await asyncio.to_thread(store.list_projects)
-        return {"projects": projects}
+    async def list_projects(
+        request: Request,
+        _device: dict[str, Any] = Depends(require_auth),
+    ) -> Response:
+        return await asyncio.to_thread(
+            snapshot_cache.get_or_build,
+            ("projects",),
+            store.revision,
+            request,
+            lambda: {"projects": store.list_projects()},
+        )
 
     @app.get("/api/projects/grouped")
     async def list_projects_grouped(
+        request: Request,
         per_project: int = Query(default=3, ge=1, le=20),
         q: Optional[str] = Query(default=None),
         refresh: bool = Query(default=False),
+        slim: bool = Query(default=False),
         _device: dict[str, Any] = Depends(require_auth),
-    ) -> dict[str, Any]:
+    ) -> Response:
         """Return Antigravity-style vertical project groups with latest N conversations each."""
         if refresh:
             await quick_sync(force=True)
             await _reconcile_desktop_read_notifications()
-        groups = await asyncio.to_thread(
-            store.list_grouped_by_project,
-            per_project=per_project,
-            query=q,
+        if q:
+            groups = await asyncio.to_thread(
+                store.list_grouped_by_project,
+                per_project=per_project,
+                query=q,
+                slim=slim,
+            )
+            return FastJSONResponse(content={"groups": groups, "project_count": len(groups)})
+        return await asyncio.to_thread(
+            snapshot_cache.get_or_build,
+            ("grouped", per_project, slim),
+            store.revision,
+            request,
+            lambda: (
+                lambda gs: {"groups": gs, "project_count": len(gs)}
+            )(store.list_grouped_by_project(per_project=per_project, slim=slim)),
         )
-        return {"groups": groups, "project_count": len(groups)}
 
     @app.get("/api/models")
     async def list_models(
@@ -1177,28 +1560,50 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @app.get("/api/conversations")
     async def list_conversations(
+        request: Request,
         project_id: Optional[str] = Query(default=None),
         q: Optional[str] = Query(default=None),
         run_state: Optional[str] = Query(default=None),
         include_archived: bool = Query(default=False),
         refresh: bool = Query(default=False),
+        slim: bool = Query(default=False),
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
         _device: dict[str, Any] = Depends(require_auth),
-    ) -> dict[str, Any]:
+    ) -> Response:
         if refresh:
             await quick_sync(force=True)
             await _reconcile_desktop_read_notifications()
-        items = await asyncio.to_thread(
-            store.list_conversations,
-            project_id=project_id,
-            query=q,
-            run_state=run_state,
-            include_archived=include_archived,
-            limit=limit,
-            offset=offset,
+        if q:
+            items = await asyncio.to_thread(
+                store.list_conversations,
+                project_id=project_id,
+                query=q,
+                run_state=run_state,
+                include_archived=include_archived,
+                slim=slim,
+                limit=limit,
+                offset=offset,
+            )
+            return FastJSONResponse(content={"conversations": items, "count": len(items)})
+        return await asyncio.to_thread(
+            snapshot_cache.get_or_build,
+            ("convs", project_id or "", run_state or "", include_archived, slim, limit, offset),
+            store.revision,
+            request,
+            lambda: (
+                lambda its: {"conversations": its, "count": len(its)}
+            )(
+                store.list_conversations(
+                    project_id=project_id,
+                    run_state=run_state,
+                    include_archived=include_archived,
+                    slim=slim,
+                    limit=limit,
+                    offset=offset,
+                )
+            ),
         )
-        return {"conversations": items, "count": len(items)}
 
     @app.post("/api/conversations")
     async def create_conversation(
@@ -1287,20 +1692,26 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     async def get_conversation_steps(
         conversation_id: str,
         after_step: int = Query(default=-1),
+        before_step: Optional[int] = Query(default=None),
         limit: int = Query(default=200, ge=1, le=1000),
         include_full: bool = Query(default=False),
+        slim: bool = Query(default=False),
+        include_thinking: bool = Query(default=True),
         mark_read: bool = Query(default=True),
         _device: dict[str, Any] = Depends(require_auth),
     ) -> dict[str, Any]:
-        """Incremental step sync endpoint powering <0.3s mobile resume after switching apps."""
+        """O(delta) incremental step sync powered by TranscriptTailEngine + sparse pread hydration."""
         if mark_read:
             events.mark_conversation_read(conversation_id)
         payload = await asyncio.to_thread(
             store.get_steps,
             conversation_id,
             after_step=after_step,
+            before_step=before_step,
             limit=limit,
             include_full=include_full,
+            slim=slim,
+            include_thinking=include_thinking,
         )
         run_state = "RUN_STATE_IDLE"
         cached_conv = await asyncio.to_thread(store.get_conversation, conversation_id)
@@ -1327,142 +1738,58 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         )
         return payload
 
+    @app.get("/api/conversations/{conversation_id}/steps/{step_index}/thinking")
+    async def get_conversation_step_thinking(
+        conversation_id: str,
+        step_index: int,
+        _device: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        """On-demand O(1) thinking text fetch for slim-mode lazy trace disclosure."""
+        thinking = await asyncio.to_thread(store.get_step_thinking, conversation_id, step_index)
+        if thinking is None:
+            raise HTTPException(status_code=404, detail="未找到指定步骤")
+        return {
+            "conversation_id": conversation_id,
+            "step_index": step_index,
+            "thinking": thinking,
+        }
+
     @app.get("/api/conversations/{conversation_id}/stream")
     async def stream_conversation_steps(
         conversation_id: str,
         request: Request,
         after_step: int = Query(default=-1),
+        slim: bool = Query(default=False),
+        include_thinking: bool = Query(default=True),
         _device: dict[str, Any] = Depends(require_auth),
     ) -> StreamingResponse:
-        """Real-time SSE stream pushing new transcript steps, live runState, and context updates."""
-        t_path = (
-            cfg.brain_dir
-            / conversation_id
-            / ".system_generated"
-            / "logs"
-            / "transcript.jsonl"
+        """Shared kqueue-driven SSE stream fanning out single-parse transcript updates to N clients."""
+        sub, unsubscribe = stream_hub.subscribe(
+            conversation_id,
+            after_step=after_step,
+            slim=slim,
+            include_thinking=include_thinking,
         )
 
         async def event_gen():
-            cursor = after_step
-            last_run_state = ""
-            last_ctx_sig = ""
-            last_act_sig = ""
-            last_sub_sig = ""
-            last_file_sig: tuple[int, int] = (-1, -1)
-            cached_ctx: dict[str, Any] = {}
-            cached_mod_files: list[dict[str, Any]] = []
-            cached_live_activity: Any = None
-            cached_subagents: list[dict[str, Any]] = []
-            ticks = 0
-            last_emit_ts = time.monotonic()
-            # Flush an immediate initial ping so mobile EventSource.onopen resolves in 1 RTT
-            # instead of blocking behind desktop LS live-state / subagent discovery calls.
-            yield "event: ping\ndata: {}\n\n"
-            while True:
-                if await request.is_disconnected():
-                    break
-
-                # Fast stat() check: skip full JSONL re-parsing when file on disk is unchanged
-                try:
-                    st = t_path.stat()
-                    file_sig = (st.st_mtime_ns, st.st_size)
-                except OSError:
-                    file_sig = (0, 0)
-
-                steps: list[dict[str, Any]] = []
-                latest_idx = cursor
-                ctx = cached_ctx
-                mod_files = cached_mod_files
-                live_activity = cached_live_activity
-                transcript_changed = file_sig != last_file_sig
-
-                if transcript_changed:
-                    data = await asyncio.to_thread(
-                        store.get_steps, conversation_id, after_step=cursor, limit=100
-                    )
-                    last_file_sig = file_sig
-                    steps = data["steps"]
-                    latest_idx = int(data["latest_step_index"])
-                    ctx = data["context"]
-                    mod_files = data["modified_files"]
-                    live_activity = data.get("live_activity")
-                    cached_ctx = ctx
-                    cached_mod_files = mod_files
-                    cached_live_activity = live_activity
-                    # Silently prewarm at most 1 large video from newly arrived assistant reply
-                    if steps:
-                        for st_item in reversed(steps):
-                            if st_item.get("kind") == "assistant" and st_item.get("content"):
-                                first_vid = extract_first_video_path_from_text(
-                                    str(st_item["content"])
-                                )
-                                if first_vid:
-                                    asyncio.create_task(
-                                        _maybe_prewarm_video_path(first_vid, conversation_id)
-                                    )
-                                break
-
-                # Poll live runState every ~2.0s (every 5 ticks) with short 1.5s timeout
-                run_state = last_run_state or "RUN_STATE_IDLE"
-                if ticks % 5 == 0:
+            try:
+                # Flush an immediate initial ping so mobile EventSource.onopen resolves in 1 RTT
+                yield "event: ping\ndata: {}\n\n"
+                while True:
+                    if sub.closed or await request.is_disconnected():
+                        break
                     try:
-                        live = await bridge.get_conversation_live(conversation_id, timeout=1.5)
-                        live_state = str((live.get("state") or {}).get("runState") or run_state)
-                        if live_state == "RUN_STATE_RUNNING" and events.is_stop_requested(conversation_id):
-                            live_state = "RUN_STATE_CANCELLING"
-                        elif live_state == "RUN_STATE_IDLE" and events.is_stop_requested(conversation_id):
-                            events.clear_stop(conversation_id, min_age_seconds=2.0)
-                        run_state = live_state
-                        if run_state != last_run_state:
-                            await asyncio.to_thread(store.set_run_state, conversation_id, run_state)
-                    except Exception:
-                        pass
-                if run_state == "RUN_STATE_RUNNING" and events.is_stop_requested(conversation_id):
-                    run_state = "RUN_STATE_CANCELLING"
-
-                # Refresh active subagents immediately on transcript change or every ~1.2s (3 ticks)
-                if transcript_changed or ticks % 3 == 0:
-                    cached_subagents = await _collect_active_subagents(
-                        conversation_id,
-                        discover_from_transcript=(ticks == 0 or transcript_changed),
-                    )
-
-                ctx_sig = json.dumps(ctx, sort_keys=True)
-                act_sig = json.dumps(live_activity, sort_keys=True, ensure_ascii=False)
-                sub_sig = json.dumps(cached_subagents, sort_keys=True, ensure_ascii=False)
-                if (
-                    steps
-                    or run_state != last_run_state
-                    or ctx_sig != last_ctx_sig
-                    or act_sig != last_act_sig
-                    or sub_sig != last_sub_sig
-                ):
-                    cursor = max(cursor, latest_idx)
-                    last_run_state = run_state
-                    last_ctx_sig = ctx_sig
-                    last_act_sig = act_sig
-                    last_sub_sig = sub_sig
-                    event_payload = {
-                        "conversation_id": conversation_id,
-                        "steps": steps,
-                        "latest_step_index": cursor,
-                        "run_state": run_state,
-                        "context": ctx,
-                        "modified_files": mod_files,
-                        "live_activity": live_activity,
-                        "active_subagents": cached_subagents,
-                    }
-                    last_emit_ts = time.monotonic()
-                    yield f"event: update\ndata: {json.dumps(event_payload, ensure_ascii=False)}\n\n"
-                elif (time.monotonic() - last_emit_ts) >= 8.0:
-                    # Wall-clock 8s heartbeat (immune to desktop LS call latency) so mobile
-                    # watchdogs never false-trigger while still detecting true Wi-Fi <-> 5G stalls.
-                    last_emit_ts = time.monotonic()
-                    yield "event: ping\ndata: {}\n\n"
-
-                ticks += 1
-                await asyncio.sleep(0.4)
+                        # Strict wall-clock 8s heartbeat for mobile Wi-Fi <-> 5G watchdog
+                        frame = await asyncio.wait_for(sub.queue.get(), timeout=8.0)
+                        if frame is None:
+                            break
+                        yield frame
+                    except asyncio.TimeoutError:
+                        if sub.closed:
+                            break
+                        yield "event: ping\ndata: {}\n\n"
+            finally:
+                unsubscribe()
 
         return StreamingResponse(
             event_gen(),
@@ -1583,10 +1910,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                         exact_paths.append(str(mf["path"]))
             if include_transcript_refs:
                 try:
+                    # O(1) incremental cached references across compact & full logs
                     exact_paths.extend(
-                        await asyncio.to_thread(
-                            extract_transcript_file_references, cfg.brain_dir, cid
-                        )
+                        await asyncio.to_thread(store.get_referenced_paths, cid)
                     )
                 except Exception:
                     pass
@@ -2148,8 +2474,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     # ---------- Static Mobile PWA Hosting (Single-Origin LAN + 5G Tunnel) ----------
     web_dist = PROJECT_ROOT / "web" / "dist"
 
-    @app.get("/{full_path:path}", include_in_schema=False)
-    async def serve_pwa(full_path: str) -> Response:
+    @app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    async def serve_pwa(full_path: str, request: Request) -> Response:
         if full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="API endpoint not found")
         if not web_dist.exists():
@@ -2166,10 +2492,26 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         }
         if rel:
             candidate = (web_dist / rel).resolve()
-            if str(candidate).startswith(str(web_dist.resolve())) and candidate.is_file():
-                headers = {}
+            if _is_within(candidate, web_dist.resolve()) and candidate.is_file():
+                headers: dict[str, str] = {}
                 if rel.startswith("assets/"):
                     headers["Cache-Control"] = "public, max-age=31536000, immutable"
+                    # Serve pre-compressed .br / .gz sidecars with zero live compression CPU
+                    if candidate.suffix.lower() in (".js", ".mjs", ".css", ".svg", ".json", ".wasm"):
+                        ae = request.headers.get("accept-encoding") or ""
+                        mime = guess_mime_type(candidate)
+                        if _accepts_encoding(ae, "br"):
+                            br_file = candidate.with_name(candidate.name + ".br")
+                            if br_file.is_file():
+                                headers["Content-Encoding"] = "br"
+                                headers["Vary"] = "Accept-Encoding"
+                                return FileResponse(br_file, media_type=mime, headers=headers)
+                        if _accepts_encoding(ae, "gzip"):
+                            gz_file = candidate.with_name(candidate.name + ".gz")
+                            if gz_file.is_file():
+                                headers["Content-Encoding"] = "gzip"
+                                headers["Vary"] = "Accept-Encoding"
+                                return FileResponse(gz_file, media_type=mime, headers=headers)
                 elif rel in ("sw.js", "manifest.webmanifest"):
                     headers = no_store_headers
                 return FileResponse(candidate, headers=headers)
@@ -2183,10 +2525,15 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         index_file = web_dist / "index.html"
         if not index_file.exists():
             raise HTTPException(status_code=503, detail="web/dist/index.html 缺失")
-        return FileResponse(
-            index_file,
-            headers=no_store_headers,
-        )
+        try:
+            ist = index_file.stat()
+            etag = f'W/"idx-{ist.st_mtime_ns}-{ist.st_size}"'
+            inm = (request.headers.get("if-none-match") or "").strip()
+            if inm and (inm == etag or etag in inm):
+                return Response(status_code=304, headers={**no_store_headers, "ETag": etag})
+            return FileResponse(index_file, headers={**no_store_headers, "ETag": etag})
+        except OSError:
+            return FileResponse(index_file, headers=no_store_headers)
 
     return app
 

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import mimetypes
+import os
 import re
 import shutil
 import subprocess
@@ -15,6 +17,9 @@ from fastapi import HTTPException, UploadFile
 from PIL import Image, ImageOps
 
 from app.config import Settings
+from app.media_preview import ensure_image_thumbnail, ensure_video_thumbnail
+
+UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB streaming chunks (caps RAM at ~1 MB vs 100 MB spike)
 
 MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024  # 100 MB per file (matches Cloudflare tunnel ceiling)
 
@@ -126,21 +131,12 @@ async def save_uploaded_file(
     project_id: str = "",
     conversation_id: str = "",
 ) -> dict[str, Any]:
-    """Persist an uploaded file into `<project>/.mobile-inbox/` (or fallback inbox) with thumbnail."""
+    """Stream an uploaded file in 1 MB chunks into `<project>/.mobile-inbox/` without blocking
+    the event loop on disk writes, Pillow thumbnailing, or ffmpeg poster extraction."""
     safe_name = sanitize_filename(upload.filename or "upload.bin")
     ext = Path(safe_name).suffix.lower()
     if ext and ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"不支持的文件类型: {ext}")
-
-    content = await upload.read()
-    size = len(content)
-    if size == 0:
-        raise HTTPException(status_code=400, detail=f"文件 {safe_name} 为空")
-    if size > MAX_FILE_SIZE_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail=f"文件 {safe_name} 超过 100MB 限制（当前 {size / 1024 / 1024:.1f}MB）",
-        )
 
     att_id = uuid.uuid4().hex[:16]
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -151,9 +147,40 @@ async def save_uploaded_file(
     else:
         target_dir = settings.fallback_inbox_dir / batch_folder
 
-    target_dir.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(target_dir.mkdir, parents=True, exist_ok=True)
     stored_path = target_dir / safe_name
-    stored_path.write_bytes(content)
+    tmp_path = target_dir / f".{safe_name}.{att_id[:6]}.part"
+
+    size = 0
+    fp = await asyncio.to_thread(tmp_path.open, "wb")
+    try:
+        while True:
+            chunk = await upload.read(UPLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > MAX_FILE_SIZE_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"文件 {safe_name} 超过 100MB 限制（当前 >{MAX_FILE_SIZE_BYTES // 1024 // 1024}MB）",
+                )
+            await asyncio.to_thread(fp.write, chunk)
+        await asyncio.to_thread(fp.close)
+        if size == 0:
+            raise HTTPException(status_code=400, detail=f"文件 {safe_name} 为空")
+        await asyncio.to_thread(os.replace, tmp_path, stored_path)
+    except BaseException:
+        try:
+            fp.close()
+        except Exception:
+            pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+            if not any(target_dir.iterdir()):
+                target_dir.rmdir()
+        except OSError:
+            pass
+        raise
 
     mime_type = (
         upload.content_type
@@ -163,12 +190,20 @@ async def save_uploaded_file(
 
     thumb_path_str = ""
     if ext in IMAGE_EXTENSIONS or mime_type.startswith("image/"):
-        thumb_file = settings.thumbs_dir / f"{att_id}.jpg"
-        if _generate_thumbnail(stored_path, thumb_file):
+        thumb_file = await asyncio.to_thread(
+            ensure_image_thumbnail, stored_path, settings.thumbs_dir, max_dim=480
+        )
+        if thumb_file is None:
+            fallback_thumb = settings.thumbs_dir / f"{att_id}.jpg"
+            if await asyncio.to_thread(_generate_thumbnail, stored_path, fallback_thumb):
+                thumb_file = fallback_thumb
+        if thumb_file is not None:
             thumb_path_str = str(thumb_file)
     elif ext in VIDEO_EXTENSIONS or mime_type.startswith("video/"):
-        thumb_file = settings.thumbs_dir / f"{att_id}.jpg"
-        if _generate_video_thumbnail(stored_path, thumb_file):
+        thumb_file = await asyncio.to_thread(
+            ensure_video_thumbnail, stored_path, settings.thumbs_dir, max_dim=480
+        )
+        if thumb_file is not None:
             thumb_path_str = str(thumb_file)
 
     return {
@@ -191,7 +226,7 @@ def register_existing_attachment(
     project_id: str = "",
     conversation_id: str = "",
 ) -> dict[str, Any]:
-    """Zero-copy registration of an already-authorized local file for mobile re-edit with attachments."""
+    """Zero-copy registration of an already-authorized local file, reusing content-hashed thumbs."""
     if not resolved_path.exists() or not resolved_path.is_file():
         raise HTTPException(status_code=404, detail="原附件文件不存在或已被移除")
     size = resolved_path.stat().st_size
@@ -202,12 +237,12 @@ def register_existing_attachment(
 
     thumb_path_str = ""
     if ext in IMAGE_EXTENSIONS or mime_type.startswith("image/"):
-        thumb_file = settings.thumbs_dir / f"{att_id}.jpg"
-        if _generate_thumbnail(resolved_path, thumb_file):
+        thumb_file = ensure_image_thumbnail(resolved_path, settings.thumbs_dir, max_dim=480)
+        if thumb_file is not None:
             thumb_path_str = str(thumb_file)
     elif ext in VIDEO_EXTENSIONS or mime_type.startswith("video/"):
-        thumb_file = settings.thumbs_dir / f"{att_id}.jpg"
-        if _generate_video_thumbnail(resolved_path, thumb_file):
+        thumb_file = ensure_video_thumbnail(resolved_path, settings.thumbs_dir, max_dim=480)
+        if thumb_file is not None:
             thumb_path_str = str(thumb_file)
 
     return {

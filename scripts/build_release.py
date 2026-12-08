@@ -98,9 +98,11 @@ def build_release(version: str, skip_build: bool = False) -> Path:
         stage / "server" / "data" / "tunnel.env.example",
     )
 
-    # Web (source + public + pre-built dist)
+    # Web (source + public + build scripts + pre-built dist)
     shutil.copytree(ROOT / "web" / "src", stage / "web" / "src", ignore=ignore_junk)
     shutil.copytree(ROOT / "web" / "public", stage / "web" / "public", ignore=ignore_junk)
+    if (ROOT / "web" / "scripts").exists():
+        shutil.copytree(ROOT / "web" / "scripts", stage / "web" / "scripts", ignore=ignore_junk)
     shutil.copytree(ROOT / "web" / "dist", stage / "web" / "dist", ignore=ignore_junk)
     for fname in ("package.json", "pnpm-lock.yaml", "tsconfig.json", "vite.config.ts", "index.html"):
         shutil.copy2(ROOT / "web" / fname, stage / "web" / fname)
@@ -161,7 +163,9 @@ def build_release(version: str, skip_build: bool = False) -> Path:
     forbidden_re = load_forbidden_regex()
     leaks: list[str] = []
     for p in stage.rglob("*"):
-        if not p.is_file() or p.suffix.lower() in (".png", ".jpg", ".jpeg", ".gif", ".ico", ".woff2"):
+        if not p.is_file() or p.suffix.lower() in (
+            ".png", ".jpg", ".jpeg", ".gif", ".ico", ".woff2", ".br", ".gz"
+        ):
             continue
         text = p.read_text(encoding="utf-8", errors="ignore")
         m = forbidden_re.search(text)

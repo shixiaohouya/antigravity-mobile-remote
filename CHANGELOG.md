@@ -2,6 +2,41 @@
 
 All notable changes to **Antigravity Mobile Remote** are documented in this file.
 
+## [v1.8.0] - 2026-12-08
+
+### First-Principles Full-Stack Performance Engine
+- **Incremental Transcript Tail Engine & `orjson` (`tail_engine.py`, `json_fast.py`, `transcript_parser.py`, `subagent_tracker.py`)**:
+  - Replaced full-file transcript re-reads with `TranscriptTailEngine` (32-entry LRU, `os.pread` incremental delta reads, partial-line safety, inode/truncation auto-rebuild, sparse `transcript_full.jsonl` offset index with single-line hydration, lazy `referenced_paths`, and position-indexed maps supporting non-monotonic rollback `step_index`).
+  - Integrated `orjson==3.13.0` (with stdlib JSON fallback and `FastJSONResponse`) and shared incremental tail state directly with `subagent_tracker.py`.
+  - Added slim step payloads (`slim=true`, `include_thinking=false`, `before_step` pagination) and dedicated lazy endpoint `GET /api/conversations/{id}/steps/{step_index}/thinking`.
+- **Native macOS `kqueue` Watchers & Shared SSE Fan-Out (`watchers.py`, `main.py`, `events.py`)**:
+  - Replaced idle polling with BSD `select.kqueue()` file/directory event watchers for transcript updates and desktop `annotations/*.pbtxt` read-sync.
+  - Built single-producer `ConversationStreamHub` sharing one parse across concurrent SSE viewers (`2.11 ms` measured fan-out across 100 subscribers), with frame caching, `state_gen` ordering, and bounded queue backpressure (`None` sentinel teardown on `QueueFull`).
+  - Switched background reconciliation to event-driven hooks/kqueue wakeups with 300s quick fallback and 6h deep fallback.
+- **Persistent SQLite WAL Pool, Diff-Gated Writes & `GET /api/bootstrap` (`store.py`, `desktop_bridge.py`, `main.py`, `config.py`, `auth.py`)**:
+  - Upgraded `ConversationIndexStore` to 1 persistent write connection + bounded 4-connection read-only WAL pool (`cache_size=-32000`, `mmap_size=64MB`, `wal_autocheckpoint=400`), diff-gated `sync_projects()` / `merge_live_conversations()`, and SQL window-function `list_grouped_by_project()`.
+  - Added unified `GET /api/bootstrap` combining conversations, project groups, projects, and system status behind a thread-safe `_RevisionSnapshotCache` with weak `blake2b` ETag/`304 Not Modified` support and pre-gzipped bytes.
+  - Clamped `ConversationService/ListConversations` `pageSize <= 50` with `parentConversationId: ""` (avoiding the `4.1–6.7 s` latency cliff measured at `pageSize=100`), added persistent `httpx.AsyncClient(trust_env=False)`, `ContextVar`-isolated `last_list_was_complete`, cached `detect_lan_ipv4()` (30s TTL) & `runtime_ls.json` `(mtime_ns, size)` lookups, and deferred `last_seen_at` writes on `async def require_auth`.
+  - Added `uvloop`/`httptools` startup config and quiet access-log filtering for health/stop-status probes in `run.py`, streaming 1 MB attachment uploads with `BaseException` `.part` cleanup, single-flight media thumbnail locks + 800-file/200 MB LRU eviction, cached `ffmpeg` binary discovery with synchronous `os.close(fd)` range cleanup, and 60s cached 8 KB-capped skill frontmatter reads.
+- **Sentinel-Guarded Low-Latency Hooks (`hooks.json.example`, `install.sh`, `plugin/hooks/*.py`)**:
+  - Split `PreToolUse` with `.stop_active` & `.bridge_alive` sentinel fast paths (plus `\uXXXX` escape-aware shell `case` pre-filter for `run_command`) and replaced `urllib.request` with raw loopback `socket` HTTP/1.1 with CRLF/status/chunked hardening.
+  - Updated `install.sh` to render `hooks.json` directly from `hooks.json.example`.
+- **Precompressed Brotli/Gzip Assets & Faster PWA Reload/Sync (`precompress.mjs`, `sw.js`, `App.tsx`, `HomeView.tsx`, `api.ts`, `cache.ts`)**:
+  - Added zero-dependency Node `zlib` precompressor (`web/scripts/precompress.mjs`, integrated into `pnpm build` and `scripts/build_release.py`): compresses all 12 static assets from `766.16 KB` raw down to **`190.76 KB` Brotli (`-75.1%`)** / `223.16 KB` Gzip (`-70.9%`), served via `GET`/`HEAD` negotiation in `serve_pwa()`.
+  - Added `React.memo` background render isolation on `HomeView.tsx`, structural sharing on `buildDisplayTurns`, `NonSSEGZipMiddleware` honoring `gzip;q=0`, and Network-First SW navigation (`agy-mobile-shell-v12.26`) with a 1,200 ms timeout fallback (bypassed on explicit `/?_r=` hard reloads).
+  - Optimized hard-reload & pull-to-refresh over high-RTT tunnels: `handleHardReload` now preserves immutable `agy-mobile-assets-v2` bundles (reusing `119.76 KB` Brotli / `69.6%` of initial entry chunks across unchanged vendor releases), removes the duplicate `fetch('/?_r=...')` round-trip, activates waiting Service Workers directly (`450 ms` cap), shrinks SW `install` precache to `["/"]` only (caching icons lazily in `agy-mobile-assets-v2`), and defers/throttles (60s) `reg.update()` after pull-to-refresh finishes.
+
+### UX & Readability Upgrades
+- **One-Card-Per-Turn & Compact 3-Layer Step Disclosure (`stepTrace.ts`, `ChatView.tsx`, `ChatTurnItem.tsx`, `i18n.tsx`)**:
+  - Collapsed all intermediate assistant progress updates within a single user turn into the final reply card (no more sprawling multi-card progress runs or dangling empty trace cards on interrupted turns), while still keeping the latest progress note live as the card body during active runs.
+  - Filtered pure internal bookkeeping/wait tools (`update_focus`, `update_steps`, `read_board`, `swarm_wait`, `manage_task`, `list_plugin_accounts`) into a compact folded-count label, grouped substantive tools into localized category chips (`×N`), capped default visible tool details to the latest 4 lines and progress notes to the latest 2 previews (expanding to full Markdown on tap), separated reasoning into a lazy sub-toggle (capped at 4 concurrent `/thinking` requests, latest 3 parts shown by default), and auto-expanded traces when in-chat search hits folded content.
+
+### Reliability & Self-Healing Hardening
+- **Settings Isolation Guard & External SQLite Auto-Heal (`config.py`, `store.py`, `main.py`, `test_perf_engine.py`)**:
+  - Added `Settings.__post_init__` to automatically rebind default production paths (`db_path`, `auth_path`, `runtime_ls_path`, `fallback_inbox_dir`, `thumbs_dir`, `brain_dir`, `projects_dir`) whenever callers override root directories via `dataclasses.replace(load_settings(), ...)`, while honoring explicit custom paths.
+  - Added microsecond `PRAGMA data_version` detection in `ConversationIndexStore` to invalidate stale in-memory signature caches, bump ETag `revision`, and trigger automatic background `deep_sync` recovery whenever an external connection writes to `index.db`.
+  - Expanded backend regression suite from 19 to **38 passing tests** (19 new performance, concurrency, rollback, hook-security, and self-healing tests in `server/tests/test_perf_engine.py`).
+
 ## [v1.7.0] - 2026-12-07
 
 ### Highlights & Upgrades

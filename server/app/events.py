@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 
 @dataclass
@@ -46,10 +47,136 @@ class EventHub:
 
     def __init__(self, persist_path: Path) -> None:
         self.persist_path = persist_path
-        self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._data_dir = persist_path.parent
+        self._subscribers: set[asyncio.Queue[Optional[dict[str, Any]]]] = set()
         self._notifications: list[dict[str, Any]] = self._load_notifications()
         self._approvals: dict[str, PendingApproval] = {}
         self._stop_requests: dict[str, tuple[float, float]] = {}
+        self._stop_timer_handle: Optional[asyncio.TimerHandle] = None
+        self._stop_timer_exp: float = 0.0
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._seq_lock = threading.Lock()
+        self._save_seq = 0
+        self._written_seq = 0
+        self._save_lock = threading.Lock()
+        self._save_pending = False
+        self._stop_sentinel_on = False
+        self._online_sentinel_on = False
+        self._stop_sentinel_path = self._data_dir / ".stop_active"
+        self._online_sentinel_path = self._data_dir / ".mobile_online"
+        self._alive_sentinel_path = self._data_dir / ".bridge_alive"
+        self._on_unread_change: Optional[Callable[[], None]] = None
+        self._on_conv_state: Optional[Callable[[str, str], None]] = None
+        self._set_sentinel(self._stop_sentinel_path, False)
+        self._set_sentinel(self._online_sentinel_path, False)
+
+    def bind_runtime(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        on_unread_change: Optional[Callable[[], None]] = None,
+        on_conversation_state: Optional[Callable[[str, str], None]] = None,
+    ) -> None:
+        self._loop = loop
+        self._on_unread_change = on_unread_change
+        self._on_conv_state = on_conversation_state
+        self._set_sentinel(self._alive_sentinel_path, True)
+        if self._stop_requests or self._stop_sentinel_on:
+            self._sync_stop_sentinel()
+
+    def cleanup_sentinels(self) -> None:
+        self._cancel_stop_timer()
+        self._stop_sentinel_on = False
+        self._online_sentinel_on = False
+        for p in (self._stop_sentinel_path, self._online_sentinel_path, self._alive_sentinel_path):
+            self._set_sentinel(p, False)
+
+    @staticmethod
+    def _set_sentinel(path: Path, active: bool) -> None:
+        try:
+            if active:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch(exist_ok=True)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _cancel_stop_timer(self) -> None:
+        handle = self._stop_timer_handle
+        self._stop_timer_handle = None
+        self._stop_timer_exp = 0.0
+        if handle is not None:
+            try:
+                handle.cancel()
+            except Exception:
+                pass
+
+    def _on_stop_timer(self) -> None:
+        self._stop_timer_handle = None
+        self._stop_timer_exp = 0.0
+        self._sync_stop_sentinel()
+
+    def _arm_stop_timer(self, min_exp: float) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        if (
+            self._stop_timer_handle is not None
+            and not self._stop_timer_handle.cancelled()
+            and abs(self._stop_timer_exp - min_exp) < 1e-3
+        ):
+            return
+
+        def _install() -> None:
+            self._cancel_stop_timer()
+            if not self._stop_requests:
+                return
+            earliest = min(exp for _req, exp in self._stop_requests.values())
+            delay = max(0.05, (earliest - time.time()) + 0.2)
+            self._stop_timer_exp = earliest
+            self._stop_timer_handle = loop.call_later(delay, self._on_stop_timer)
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            _install()
+        else:
+            try:
+                loop.call_soon_threadsafe(_install)
+            except RuntimeError:
+                pass
+
+    def _sync_stop_sentinel(self) -> None:
+        now = time.time()
+        expired = [cid for cid, (_req, exp) in self._stop_requests.items() if exp <= now]
+        for cid in expired:
+            self._stop_requests.pop(cid, None)
+        want = bool(self._stop_requests)
+        if want != self._stop_sentinel_on:
+            self._stop_sentinel_on = want
+            self._set_sentinel(self._stop_sentinel_path, want)
+        if want:
+            min_exp = min(exp for _req, exp in self._stop_requests.values())
+            self._arm_stop_timer(min_exp)
+        else:
+            self._cancel_stop_timer()
+
+    def _sync_online_sentinel(self) -> None:
+        want = bool(self._subscribers)
+        if want != self._online_sentinel_on:
+            self._online_sentinel_on = want
+            self._set_sentinel(self._online_sentinel_path, want)
+
+    def _notify_unread_changed(self) -> None:
+        cb = self._on_unread_change
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
 
     def _load_notifications(self) -> list[dict[str, Any]]:
         if not self.persist_path.exists():
@@ -62,40 +189,101 @@ class EventHub:
             pass
         return []
 
+    def _snapshot_notifications_locked(self) -> tuple[int, str]:
+        with self._seq_lock:
+            self._save_seq += 1
+            seq = self._save_seq
+            items = [dict(n) for n in self._notifications[: self.MAX_NOTIFICATIONS]]
+            payload = json.dumps(items, ensure_ascii=False, indent=2)
+            return seq, payload
+
+    def _write_notifications_sync(self, seq: int, payload: str) -> None:
+        with self._save_lock:
+            if seq <= self._written_seq:
+                return
+            try:
+                self.persist_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.persist_path.with_suffix(".tmp")
+                tmp.write_text(payload, encoding="utf-8")
+                tmp.replace(self.persist_path)
+                self._written_seq = seq
+            except Exception:
+                pass
+
     def _save_notifications(self) -> None:
-        try:
-            self.persist_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.persist_path.with_suffix(".tmp")
-            tmp.write_text(
-                json.dumps(self._notifications[: self.MAX_NOTIFICATIONS], ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            tmp.replace(self.persist_path)
-        except Exception:
-            pass
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            if not self._save_pending:
+                self._save_pending = True
+
+                def _schedule() -> None:
+                    self._save_pending = False
+                    seq, payload = self._snapshot_notifications_locked()
+                    try:
+                        loop.run_in_executor(None, self._write_notifications_sync, seq, payload)
+                    except RuntimeError:
+                        self._write_notifications_sync(seq, payload)
+
+                try:
+                    loop.call_soon_threadsafe(_schedule)
+                    return
+                except RuntimeError:
+                    self._save_pending = False
+        seq, payload = self._snapshot_notifications_locked()
+        self._write_notifications_sync(seq, payload)
+
+    def flush(self) -> None:
+        seq, payload = self._snapshot_notifications_locked()
+        self._write_notifications_sync(seq, payload)
 
     @property
     def active_subscriber_count(self) -> int:
         return len(self._subscribers)
 
-    def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
-        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
+    def subscribe(self) -> asyncio.Queue[Optional[dict[str, Any]]]:
+        q: asyncio.Queue[Optional[dict[str, Any]]] = asyncio.Queue(maxsize=64)
         self._subscribers.add(q)
+        self._sync_online_sentinel()
         return q
 
-    def unsubscribe(self, q: asyncio.Queue[dict[str, Any]]) -> None:
+    def unsubscribe(self, q: asyncio.Queue[Optional[dict[str, Any]]]) -> None:
         self._subscribers.discard(q)
+        self._sync_online_sentinel()
 
-    def _broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
-        msg = {"event": event_type, "data": payload}
-        dead: list[asyncio.Queue[dict[str, Any]]] = []
+    def _broadcast_on_loop(self, msg: dict[str, Any]) -> None:
+        dead: list[asyncio.Queue[Optional[dict[str, Any]]]] = []
         for q in list(self._subscribers):
             try:
                 q.put_nowait(msg)
             except asyncio.QueueFull:
+                while not q.empty():
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                try:
+                    q.put_nowait(None)
+                except asyncio.QueueFull:
+                    pass
                 dead.append(q)
-        for q in dead:
-            self._subscribers.discard(q)
+        if dead:
+            for q in dead:
+                self._subscribers.discard(q)
+            self._sync_online_sentinel()
+
+    def _broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
+        msg = {"event": event_type, "data": payload}
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if self._loop is not None and not self._loop.is_closed() and running is not self._loop:
+            try:
+                self._loop.call_soon_threadsafe(self._broadcast_on_loop, msg)
+                return
+            except RuntimeError:
+                pass
+        self._broadcast_on_loop(msg)
 
     def push_notification(
         self,
@@ -134,6 +322,7 @@ class EventHub:
         self._notifications = self._notifications[: self.MAX_NOTIFICATIONS]
         self._save_notifications()
         self._broadcast("notification", item)
+        self._notify_unread_changed()
         return item
 
     @property
@@ -158,6 +347,7 @@ class EventHub:
                             "conversation_id": n.get("conversation_id", ""),
                         },
                     )
+                    self._notify_unread_changed()
                 return True
         return False
 
@@ -174,6 +364,7 @@ class EventHub:
         if read_ids:
             self._save_notifications()
             self._broadcast("notifications_read", {"ids": read_ids, "conversation_id": ""})
+            self._notify_unread_changed()
         return len(read_ids)
 
     def mark_conversation_read(self, conversation_id: str) -> int:
@@ -189,6 +380,7 @@ class EventHub:
                 "notifications_read",
                 {"ids": read_ids, "conversation_id": conversation_id},
             )
+            self._notify_unread_changed()
         return len(read_ids)
 
     def broadcast_conversation_state(self, conversation_id: str, run_state: str) -> None:
@@ -198,6 +390,12 @@ class EventHub:
             "conversation_state",
             {"conversation_id": conversation_id, "run_state": run_state},
         )
+        cb = self._on_conv_state
+        if cb is not None:
+            try:
+                cb(conversation_id, run_state)
+            except Exception:
+                pass
 
     def request_stop(self, conversation_id: str, ttl_seconds: float = 90.0) -> None:
         cid = (conversation_id or "").strip()
@@ -205,12 +403,15 @@ class EventHub:
             return
         now = time.time()
         self._stop_requests[cid] = (now, now + max(5.0, float(ttl_seconds)))
+        self._sync_stop_sentinel()
         # Immediately cancel any pending mobile approval for this conversation so hooks unblock cleanly
         for ap_id, ap in list(self._approvals.items()):
             if ap.conversation_id == cid and not ap.future.done():
                 self.resolve_approval(ap_id, "deny", "用户已从手机端点击停止")
 
     def is_stop_requested(self, conversation_id: str) -> bool:
+        if self._stop_sentinel_on:
+            self._sync_stop_sentinel()
         cid = (conversation_id or "").strip()
         if not cid:
             return False
@@ -220,10 +421,13 @@ class EventHub:
         _req_at, exp = entry
         if exp <= time.time():
             self._stop_requests.pop(cid, None)
+            self._sync_stop_sentinel()
             return False
         return True
 
     def clear_stop(self, conversation_id: str, *, min_age_seconds: float = 0.0) -> None:
+        if self._stop_sentinel_on:
+            self._sync_stop_sentinel()
         cid = (conversation_id or "").strip()
         if not cid:
             return
@@ -234,6 +438,7 @@ class EventHub:
         if min_age_seconds > 0.0 and (time.time() - req_at) < min_age_seconds:
             return
         self._stop_requests.pop(cid, None)
+        self._sync_stop_sentinel()
 
     def mark_read_where(self, predicate) -> int:
         read_ids: list[str] = []
@@ -245,6 +450,7 @@ class EventHub:
         if read_ids:
             self._save_notifications()
             self._broadcast("notifications_read", {"ids": read_ids, "conversation_id": ""})
+            self._notify_unread_changed()
         return len(read_ids)
 
     def clear_notifications(self) -> int:
@@ -252,6 +458,7 @@ class EventHub:
         self._notifications = []
         self._save_notifications()
         self._broadcast("notifications_cleared", {"ok": True})
+        self._notify_unread_changed()
         return count
 
     def list_pending_approvals(self) -> list[dict[str, Any]]:

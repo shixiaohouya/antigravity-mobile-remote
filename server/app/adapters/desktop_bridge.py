@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import os
 import re
@@ -36,7 +37,66 @@ class DesktopBridge:
         self._ls_status_cache: Optional[dict[str, Any]] = None
         self._ls_status_cache_ts: float = 0.0
         self._ls_status_cache_addr: str = ""
-        self.last_list_was_complete: bool = False
+        self._last_list_was_complete: bool = False
+        self._last_list_complete_var: contextvars.ContextVar[Optional[bool]] = (
+            contextvars.ContextVar(f"agy_list_complete_{id(self)}", default=None)
+        )
+        # Persistent loopback HTTP/1.1 keep-alive pool bound to the owning event loop
+        self._http_client: Optional[httpx.AsyncClient] = None
+        self._http_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._agentapi_available_cache: Optional[bool] = None
+
+    @property
+    def last_list_was_complete(self) -> bool:
+        scoped = self._last_list_complete_var.get()
+        if scoped is not None:
+            return scoped
+        return self._last_list_was_complete
+
+    @last_list_was_complete.setter
+    def last_list_was_complete(self, value: bool) -> None:
+        bval = bool(value)
+        self._last_list_was_complete = bval
+        self._last_list_complete_var.set(bval)
+
+    def begin_list_completeness_scope(self) -> contextvars.Token[Optional[bool]]:
+        """Isolate `last_list_was_complete` per asyncio task so quick_sync cannot race deep_sync."""
+        return self._last_list_complete_var.set(False)
+
+    def end_list_completeness_scope(self, token: contextvars.Token[Optional[bool]]) -> None:
+        self._last_list_complete_var.reset(token)
+
+    def _is_agentapi_available(self) -> bool:
+        if self._agentapi_available_cache is None:
+            self._agentapi_available_cache = Path(self.settings.agentapi_bin).exists() or bool(
+                os.access(self.settings.agentapi_bin, os.X_OK)
+            )
+        return self._agentapi_available_cache
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if self._http_client is not None and not self._http_client.is_closed and self._http_loop is loop:
+            return self._http_client
+        # trust_env=False guarantees local loopback requests bypass HTTP_PROXY / TUN
+        self._http_client = httpx.AsyncClient(
+            trust_env=False,
+            limits=httpx.Limits(
+                max_keepalive_connections=8,
+                max_connections=16,
+                keepalive_expiry=60.0,
+            ),
+        )
+        self._http_loop = loop
+        return self._http_client
+
+    async def aclose(self) -> None:
+        if self._http_client is not None and not self._http_client.is_closed:
+            try:
+                await self._http_client.aclose()
+            except Exception:
+                pass
+        self._http_client = None
+        self._http_loop = None
 
     def _ls_headers_and_base(self) -> tuple[str, dict[str, str]]:
         addr, csrf = self.settings.get_ls_credentials()
@@ -57,13 +117,13 @@ class DesktopBridge:
         self, method: str, payload: dict[str, Any], timeout: float = 15.0
     ) -> dict[str, Any]:
         base_url, headers = self._ls_headers_and_base()
+        addr = base_url.removeprefix("http://")
         url = f"{base_url}/product.v1.ConversationService/{method}"
-        # trust_env=False guarantees local loopback requests bypass HTTP_PROXY / TUN
-        async with httpx.AsyncClient(trust_env=False, timeout=timeout) as client:
-            try:
-                resp = await client.post(url, headers=headers, json=payload)
-            except httpx.HTTPError as exc:
-                raise DesktopBridgeError(f"无法连接 Antigravity 桌面端 ({url}): {exc}") from exc
+        client = self._get_http_client()
+        try:
+            resp = await client.post(url, headers=headers, json=payload, timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise DesktopBridgeError(f"无法连接 Antigravity 桌面端 ({url}): {exc}") from exc
 
         if resp.status_code != 200:
             raise DesktopBridgeError(
@@ -75,17 +135,13 @@ class DesktopBridge:
             raise DesktopBridgeError(f"ConversationService/{method} JSON 解析失败: {exc}") from exc
 
         # Any successful LS RPC proves LS is reachable right now — refresh status cache for free
-        addr, _ = self.settings.get_ls_credentials()
         if addr:
-            agentapi_exists = Path(self.settings.agentapi_bin).exists() or bool(
-                os.access(self.settings.agentapi_bin, os.X_OK)
-            )
             self._ls_status_cache = {
                 "ls_configured": True,
                 "ls_address": addr,
                 "ls_reachable": True,
                 "agentapi_bin": self.settings.agentapi_bin,
-                "agentapi_available": agentapi_exists,
+                "agentapi_available": self._is_agentapi_available(),
                 "error": "",
             }
             self._ls_status_cache_addr = addr
@@ -105,9 +161,7 @@ class DesktopBridge:
         ):
             return dict(self._ls_status_cache)
 
-        agentapi_exists = Path(self.settings.agentapi_bin).exists() or bool(
-            os.access(self.settings.agentapi_bin, os.X_OK)
-        )
+        agentapi_exists = self._is_agentapi_available()
         status: dict[str, Any] = {
             "ls_configured": bool(addr and csrf),
             "ls_address": addr or "",
@@ -132,7 +186,7 @@ class DesktopBridge:
     async def list_conversations_live(
         self,
         *,
-        page_size: int = 100,
+        page_size: int = 50,
         max_pages: int = 5,
         include_archived: bool = False,
         timeout: float = 15.0,
@@ -140,10 +194,14 @@ class DesktopBridge:
         all_items: list[dict[str, Any]] = []
         page_token = ""
         self.last_list_was_complete = False
+        # Clamp pageSize <= 50 to avoid LS super-linear latency cliff measured at pageSize=100
+        # (135ms @ 50 vs 4,084-6,667ms @ 100), and filter top-level conversations server-side.
+        safe_page_size = min(max(page_size, 1), 50)
         for _ in range(max_pages):
             body: dict[str, Any] = {
-                "pageSize": min(max(page_size, 1), 100),
+                "pageSize": safe_page_size,
                 "includeArchived": include_archived,
+                "parentConversationId": "",
             }
             if page_token:
                 body["pageToken"] = page_token

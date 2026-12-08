@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sys
 from pathlib import Path
@@ -40,6 +41,30 @@ def print_pairing_banner(force_new: bool = False) -> None:
     print("=" * 60)
 
 
+class _QuietHealthAccessFilter(logging.Filter):
+    """Suppress noisy high-frequency loopback health & stop-status access log lines."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        return "/api/health" not in msg and "/api/hooks/stop-status/" not in msg
+
+
+def _pick_uvicorn_accel() -> tuple[str, str]:
+    loop_impl = "auto"
+    http_impl = "auto"
+    try:
+        import uvloop  # noqa: F401
+        loop_impl = "uvloop"
+    except ImportError:
+        pass
+    try:
+        import httptools  # noqa: F401
+        http_impl = "httptools"
+    except ImportError:
+        pass
+    return loop_impl, http_impl
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Antigravity Mobile Bridge Server")
     parser.add_argument("--host", default=os.environ.get("AGY_MOBILE_HOST", "0.0.0.0"))
@@ -56,10 +81,14 @@ def main() -> None:
         return
 
     print_pairing_banner(force_new=args.refresh_pair)
+    logging.getLogger("uvicorn.access").addFilter(_QuietHealthAccessFilter())
+    loop_impl, http_impl = _pick_uvicorn_accel()
     uvicorn.run(
         "app.main:app",
         host=args.host,
         port=args.port,
+        loop=loop_impl,
+        http=http_impl,
         log_level="info",
         access_log=True,
         timeout_graceful_shutdown=2,

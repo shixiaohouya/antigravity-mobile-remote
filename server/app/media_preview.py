@@ -3,6 +3,7 @@ HTML relative-asset ticket host, and unified file-kind classification."""
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import mimetypes
 import os
@@ -56,10 +57,72 @@ _FILE_URI_RE = re.compile(r"file://[^\s)\"'<>]+", re.IGNORECASE)
 _MD_FILE_LINK_RE = re.compile(r"\]\((file://[^)\r\n]+)\)", re.IGNORECASE)
 _PDF_PAGES_RE = re.compile(r"^Pages:\s*(\d+)\s*$", re.MULTILINE)
 _MAX_PDF_CACHE_FILES = 260
+_MAX_MEDIA_THUMB_FILES = 800
+_MAX_MEDIA_THUMB_BYTES = 200 * 1024 * 1024  # 200 MB LRU cap on m_/v_/h_ thumbnails
 _PDF_PAGE_COUNT_CACHE: dict[tuple[str, int], int] = {}
 _PDF_CACHE_LOCK = threading.Lock()
+_THUMB_SF_LOCK = threading.Lock()
+_THUMB_SF_LOCKS: dict[str, threading.Lock] = {}
+_THUMB_PRUNE_COUNTER = 0
+_REFS_CACHE_LOCK = threading.Lock()
+_REFS_CACHE: dict[str, tuple[tuple[int, int, int, int], list[str]]] = {}
 
 
+def _get_thumb_lock(key: str) -> threading.Lock:
+    with _THUMB_SF_LOCK:
+        lk = _THUMB_SF_LOCKS.get(key)
+        if lk is None:
+            if len(_THUMB_SF_LOCKS) > 512:
+                # Drop uncontended entries only
+                idle_keys = [k for k, v in _THUMB_SF_LOCKS.items() if not v.locked()]
+                for k in idle_keys[:256]:
+                    _THUMB_SF_LOCKS.pop(k, None)
+            lk = threading.Lock()
+            _THUMB_SF_LOCKS[key] = lk
+        return lk
+
+
+def _maybe_prune_media_thumbs(thumbs_dir: Path) -> None:
+    """Periodic bounded LRU eviction for m_*.jpg, v_*.jpg, and h_*.jpg cache entries."""
+    global _THUMB_PRUNE_COUNTER
+    _THUMB_PRUNE_COUNTER += 1
+    if _THUMB_PRUNE_COUNTER % 16 != 0:
+        return
+    try:
+        entries: list[tuple[float, int, Path]] = []
+        total_bytes = 0
+        for p in thumbs_dir.iterdir():
+            if not p.is_file():
+                continue
+            nm = p.name
+            if not (nm.startswith(("m_", "v_", "h_")) and nm.endswith(".jpg")):
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            total_bytes += st.st_size
+            entries.append((st.st_mtime, st.st_size, p))
+        if len(entries) <= _MAX_MEDIA_THUMB_FILES and total_bytes <= _MAX_MEDIA_THUMB_BYTES:
+            return
+        entries.sort(key=lambda item: item[0])
+        target_files = int(_MAX_MEDIA_THUMB_FILES * 0.75)
+        target_bytes = int(_MAX_MEDIA_THUMB_BYTES * 0.75)
+        rem_files = len(entries)
+        for _mt, sz, p in entries:
+            if rem_files <= target_files and total_bytes <= target_bytes:
+                break
+            try:
+                p.unlink(missing_ok=True)
+                rem_files -= 1
+                total_bytes -= sz
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+@functools.lru_cache(maxsize=16)
 def _find_binary(name: str) -> str:
     found = shutil.which(name)
     if found:
@@ -114,8 +177,11 @@ def _normalize_ref_path(raw: str) -> str:
     if not s:
         return ""
     if s.lower().startswith("file://"):
-        parsed = urllib.parse.urlparse(s)
-        s = urllib.parse.unquote(parsed.path or "")
+        try:
+            parsed = urllib.parse.urlparse(s)
+            s = urllib.parse.unquote(parsed.path or "")
+        except ValueError:
+            return ""
     if "#" in s:
         s = s.split("#", 1)[0]
     s = s.rstrip(".,;:!?`])}>\"'")
@@ -168,17 +234,36 @@ def extract_conversation_referenced_paths(steps: Iterable[dict[str, Any]]) -> li
 
 
 def extract_transcript_file_references(brain_dir: Path, conversation_id: str) -> list[str]:
-    """Scan the full untruncated transcript logs (`transcript_full.jsonl` preferred, fallback
-    `transcript.jsonl`) across ALL steps so long replies and >500-step chats never hit false 403."""
+    """Scan untruncated transcript logs with (mtime_ns, size) caching to eliminate 403 storms."""
     cid = (conversation_id or "").strip()
     if not cid:
         return []
     logs_dir = brain_dir / cid / ".system_generated" / "logs"
-    candidates = [logs_dir / "transcript_full.jsonl", logs_dir / "transcript.jsonl"]
-    source_files = [p for p in candidates if p.is_file()]
-    if not source_files:
+    full_p = logs_dir / "transcript_full.jsonl"
+    comp_p = logs_dir / "transcript.jsonl"
+    try:
+        fst = full_p.stat()
+        f_sig = (fst.st_mtime_ns, fst.st_size)
+    except OSError:
+        f_sig = (0, 0)
+    try:
+        cst = comp_p.stat()
+        c_sig = (cst.st_mtime_ns, cst.st_size)
+    except OSError:
+        c_sig = (0, 0)
+    if f_sig == (0, 0) and c_sig == (0, 0):
         return []
 
+    cache_key = f"{brain_dir}:{cid}"
+    sig = (f_sig[0], f_sig[1], c_sig[0], c_sig[1])
+    with _REFS_CACHE_LOCK:
+        cached = _REFS_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return list(cached[1])
+
+    from app.json_fast import loads_bytes
+
+    source_files = [p for p, s in ((full_p, f_sig), (comp_p, c_sig)) if s != (0, 0)]
     out: list[str] = []
     seen: set[str] = set()
 
@@ -188,39 +273,37 @@ def extract_transcript_file_references(brain_dir: Path, conversation_id: str) ->
             seen.add(clean)
             out.append(clean)
 
-    # Scan transcript_full.jsonl (untruncated) plus transcript.jsonl (in case a fresh step
-    # was appended moments before _full flushed).
     for target_file in source_files:
         try:
-            with target_file.open("r", encoding="utf-8", errors="ignore") as fp:
-                for line in fp:
+            with target_file.open("rb") as fp:
+                for raw_line in fp:
                     if (
-                        "file://" not in line
-                        and '"media"' not in line
-                        and '"attachments"' not in line
-                        and '"tool_calls"' not in line
+                        b"file://" not in raw_line
+                        and b'"media"' not in raw_line
+                        and b'"attachments"' not in raw_line
+                        and b'"tool_calls"' not in raw_line
                     ):
                         continue
                     try:
-                        import json as _json
-
-                        row = _json.loads(line)
-                    except Exception:
-                        _extract_file_uris_from_text(line, out, seen)
+                        row = loads_bytes(raw_line)
+                    except ValueError:
+                        _extract_file_uris_from_text(
+                            raw_line.decode("utf-8", errors="ignore"), out, seen
+                        )
                         continue
                     if not isinstance(row, dict):
                         continue
-                    for mp in row.get("media") or []:
+                    for mp in row.get("media") or ():
                         if isinstance(mp, str):
                             _add(mp)
                         elif isinstance(mp, dict):
                             for k in ("path", "uri", "filePath"):
                                 if isinstance(mp.get(k), str):
                                     _add(mp[k])
-                    for att in row.get("attachments") or []:
+                    for att in row.get("attachments") or ():
                         if isinstance(att, dict) and isinstance(att.get("path"), str):
                             _add(att["path"])
-                    for tc in row.get("tool_calls") or []:
+                    for tc in row.get("tool_calls") or ():
                         if not isinstance(tc, dict):
                             continue
                         args = tc.get("args") or tc.get("arguments") or {}
@@ -234,6 +317,11 @@ def extract_transcript_file_references(brain_dir: Path, conversation_id: str) ->
                         _extract_file_uris_from_text(content, out, seen)
         except OSError:
             continue
+
+    with _REFS_CACHE_LOCK:
+        if len(_REFS_CACHE) >= 64:
+            _REFS_CACHE.clear()
+        _REFS_CACHE[cache_key] = (sig, list(out))
     return out
 
 
@@ -243,8 +331,11 @@ def extract_first_video_path_from_text(text: str) -> str:
         return ""
     for m in _FILE_URI_RE.finditer(text):
         raw = m.group(0).rstrip(".,;:!?`])}>\"'")
-        parsed = urllib.parse.urlparse(raw)
-        clean = urllib.parse.unquote(parsed.path or "")
+        try:
+            parsed = urllib.parse.urlparse(raw)
+            clean = urllib.parse.unquote(parsed.path or "")
+        except ValueError:
+            continue
         if "#" in clean:
             clean = clean.split("#", 1)[0]
         if clean.startswith("/") and Path(clean).suffix.lower() in VIDEO_EXTS:
@@ -267,37 +358,41 @@ def ensure_video_thumbnail(src_path: Path, thumbs_dir: Path, *, max_dim: int = 6
     if thumb_file.exists() and thumb_file.stat().st_size > 0:
         return thumb_file
 
-    thumbs_dir.mkdir(parents=True, exist_ok=True)
-    tmp_file = thumbs_dir / f"v_{key}_{secrets.token_hex(4)}.tmp.jpg"
-    for seek in ("00:00:00.200", "00:00:00.000"):
-        try:
-            subprocess.run(
-                [
-                    ffmpeg_bin,
-                    "-y",
-                    "-hide_banner",
-                    "-loglevel", "error",
-                    "-ss", seek,
-                    "-i", str(src_path),
-                    "-vframes", "1",
-                    "-vf", f"scale='min({max_dim},iw)':-2",
-                    "-q:v", "4",
-                    str(tmp_file),
-                ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=8,
-            )
-            if tmp_file.exists() and tmp_file.stat().st_size > 0:
-                os.replace(tmp_file, thumb_file)
-                return thumb_file
-        except Exception:
+    with _get_thumb_lock(f"v_{key}"):
+        if thumb_file.exists() and thumb_file.stat().st_size > 0:
+            return thumb_file
+        thumbs_dir.mkdir(parents=True, exist_ok=True)
+        tmp_file = thumbs_dir / f"v_{key}_{secrets.token_hex(4)}.tmp.jpg"
+        for seek in ("00:00:00.200", "00:00:00.000"):
             try:
-                tmp_file.unlink(missing_ok=True)
-            except OSError:
-                pass
-            continue
+                subprocess.run(
+                    [
+                        ffmpeg_bin,
+                        "-y",
+                        "-hide_banner",
+                        "-loglevel", "error",
+                        "-ss", seek,
+                        "-i", str(src_path),
+                        "-vframes", "1",
+                        "-vf", f"scale='min({max_dim},iw)':-2",
+                        "-q:v", "4",
+                        str(tmp_file),
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=8,
+                )
+                if tmp_file.exists() and tmp_file.stat().st_size > 0:
+                    os.replace(tmp_file, thumb_file)
+                    _maybe_prune_media_thumbs(thumbs_dir)
+                    return thumb_file
+            except Exception:
+                try:
+                    tmp_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
     return None
 
 
@@ -316,46 +411,51 @@ def ensure_image_thumbnail(src_path: Path, thumbs_dir: Path, *, max_dim: int = 6
     if thumb_file.exists() and thumb_file.stat().st_size > 0:
         return thumb_file
 
-    thumbs_dir.mkdir(parents=True, exist_ok=True)
-    tmp_file = thumbs_dir / f"m_{key}_{secrets.token_hex(4)}.tmp.jpg"
-    try:
-        with Image.open(src_path) as img:
-            img = ImageOps.exif_transpose(img)
-            if img.mode not in ("RGB", "L"):
-                img = img.convert("RGB")
-            img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
-            img.save(tmp_file, format="JPEG", quality=82, optimize=True)
-        os.replace(tmp_file, thumb_file)
-        return thumb_file
-    except Exception:
+    with _get_thumb_lock(f"m_{key}"):
+        if thumb_file.exists() and thumb_file.stat().st_size > 0:
+            return thumb_file
+        thumbs_dir.mkdir(parents=True, exist_ok=True)
+        tmp_file = thumbs_dir / f"m_{key}_{secrets.token_hex(4)}.tmp.jpg"
         try:
-            tmp_file.unlink(missing_ok=True)
-        except OSError:
-            pass
-        if ext in (".heic", ".heif") and Path("/usr/bin/sips").exists():
+            with Image.open(src_path) as img:
+                img = ImageOps.exif_transpose(img)
+                if img.mode not in ("RGB", "L"):
+                    img = img.convert("RGB")
+                img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                img.save(tmp_file, format="JPEG", quality=82, optimize=True)
+            os.replace(tmp_file, thumb_file)
+            _maybe_prune_media_thumbs(thumbs_dir)
+            return thumb_file
+        except Exception:
             try:
-                subprocess.run(
-                    [
-                        "/usr/bin/sips",
-                        "-s", "format", "jpeg",
-                        "-s", "formatOptions", "82",
-                        "-Z", str(max_dim),
-                        str(src_path),
-                        "--out", str(tmp_file),
-                    ],
-                    check=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=10,
-                )
-                if tmp_file.exists() and tmp_file.stat().st_size > 0:
-                    os.replace(tmp_file, thumb_file)
-                    return thumb_file
-            except Exception:
+                tmp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if ext in (".heic", ".heif") and Path("/usr/bin/sips").exists():
                 try:
-                    tmp_file.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                    subprocess.run(
+                        [
+                            "/usr/bin/sips",
+                            "-s", "format", "jpeg",
+                            "-s", "formatOptions", "82",
+                            "-Z", str(max_dim),
+                            str(src_path),
+                            "--out", str(tmp_file),
+                        ],
+                        check=True,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10,
+                    )
+                    if tmp_file.exists() and tmp_file.stat().st_size > 0:
+                        os.replace(tmp_file, thumb_file)
+                        _maybe_prune_media_thumbs(thumbs_dir)
+                        return thumb_file
+                except Exception:
+                    try:
+                        tmp_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
     return None
 
 

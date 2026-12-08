@@ -33,12 +33,14 @@ export interface ConversationItem {
   created_at: string;
   updated_at: string;
   step_count: number;
-  context: Partial<ContextMetrics>;
-  modified_files: ModifiedFile[];
+  context?: Partial<ContextMetrics> | null;
+  context_used_percent?: number;
+  modified_files?: ModifiedFile[];
   pinned: boolean;
   starred: boolean;
   archived: boolean;
-  tags: string[];
+  tags?: string[];
+  parent_conversation_id?: string;
 }
 
 export interface ProjectItem {
@@ -61,6 +63,34 @@ export interface ProjectConversationGroup {
   conversations: ConversationItem[];
 }
 
+export interface BootstrapGroup {
+  project_id: string;
+  project_name: string;
+  primary_folder: string;
+  total_count: number;
+  running_count: number;
+  last_active_at: string;
+  has_more: boolean;
+  conversation_ids: string[];
+}
+
+export interface BootstrapPayload {
+  revision: number;
+  projects: ProjectItem[];
+  conversations: ConversationItem[];
+  recent_ids: string[];
+  groups: BootstrapGroup[];
+  counts: {
+    conversations: number;
+    projects: number;
+  };
+  system_status: SystemStatus;
+}
+
+export type BootstrapResult =
+  | { notModified: true }
+  | { notModified: false; data: BootstrapPayload };
+
 export interface ModelItem {
   id: string;
   label: string;
@@ -68,8 +98,11 @@ export interface ModelItem {
 
 export interface ToolCallItem {
   name: string;
-  args: Record<string, unknown>;
+  summary?: string;
+  args?: Record<string, unknown>;
 }
+
+export type StepToolCall = ToolCallItem;
 
 export interface StepAttachment {
   filename: string;
@@ -90,6 +123,7 @@ export interface TranscriptStep {
   attachments?: StepAttachment[];
   model?: string | null;
   thinking?: string;
+  has_thinking?: boolean;
   tool_calls?: ToolCallItem[];
   usage?: {
     input_tokens: number;
@@ -121,12 +155,29 @@ export interface StepsPayload {
   conversation_id: string;
   steps: TranscriptStep[];
   latest_step_index: number;
-  total_raw_steps: number;
+  total_raw_steps?: number;
   run_state: string;
   context: ContextMetrics;
-  modified_files: ModifiedFile[];
+  modified_files?: ModifiedFile[];
   live_activity?: LiveActivity | null;
   active_subagents?: ActiveSubagentItem[];
+  has_more_before?: boolean;
+  ctx_rev?: number;
+  mod_files_rev?: number;
+  act_rev?: number;
+}
+
+export interface StepsQueryOptions {
+  beforeStep?: number;
+  slim?: boolean;
+  includeThinking?: boolean;
+  markRead?: boolean;
+}
+
+export interface StepThinkingPayload {
+  conversation_id: string;
+  step_index: number;
+  thinking: string;
 }
 
 export interface UploadedAttachment {
@@ -179,8 +230,8 @@ export interface CachedThread {
   runState: string;
   context: ContextMetrics | null;
   modifiedFiles: ModifiedFile[];
-  draft: string;
-  scrollTop: number;
+  draft?: string;
+  scrollTop?: number;
   updatedAt: number;
 }
 

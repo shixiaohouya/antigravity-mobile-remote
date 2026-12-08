@@ -37,11 +37,18 @@ export const MarkdownBlock = memo(function MarkdownBlock({
     if (copyCodeBtn) {
       e.preventDefault();
       e.stopPropagation();
+      const rawAttr = copyCodeBtn.dataset.copyCode || "";
       let decoded = "";
-      try {
-        decoded = decodeURIComponent(copyCodeBtn.dataset.copyCode || "");
-      } catch {
-        decoded = copyCodeBtn.closest(".agy-code-wrap")?.querySelector("code")?.textContent || "";
+      if (rawAttr && rawAttr !== "1") {
+        try {
+          decoded = decodeURIComponent(rawAttr);
+        } catch {
+          decoded =
+            copyCodeBtn.closest(".agy-code-wrap")?.querySelector("code")?.textContent || "";
+        }
+      } else {
+        decoded =
+          copyCodeBtn.closest(".agy-code-wrap")?.querySelector("code")?.textContent || "";
       }
       const ok = await copyTextReliable(decoded);
       if (ok) {

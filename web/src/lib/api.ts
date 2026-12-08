@@ -5,6 +5,8 @@
 
 import type {
   AgentNotification,
+  BootstrapPayload,
+  BootstrapResult,
   ConversationItem,
   DocumentContentPayload,
   FaceIdStatusPayload,
@@ -18,6 +20,8 @@ import type {
   PushConfigPayload,
   SkillItem,
   StepsPayload,
+  StepsQueryOptions,
+  StepThinkingPayload,
   SystemStatus,
   UploadedAttachment,
   VideoHlsPayload,
@@ -27,6 +31,19 @@ import { getActiveLang, translate, type Lang } from "./i18n";
 
 const TOKEN_STORAGE_KEY = "agy_mobile_device_token_v1";
 const DEVICE_NAME_KEY = "agy_mobile_device_name_v1";
+const MAX_BOOTSTRAP_ETAGS = 16;
+const bootstrapEtagCache = new Map<string, string>();
+let bootstrapEtagGen = 0;
+
+// Short-lived single-flight prefetch cache for Touch-Start conversation preloading (~120ms head start)
+const PREFETCH_TTL_MS = 8_000;
+const MAX_PREFETCH_ENTRIES = 4;
+const stepsPrefetchCache = new Map<string, { ts: number; promise: Promise<StepsPayload> }>();
+
+export function clearBootstrapEtagCache(): void {
+  bootstrapEtagGen += 1;
+  bootstrapEtagCache.clear();
+}
 
 export function getStoredToken(): string {
   try {
@@ -37,6 +54,8 @@ export function getStoredToken(): string {
 }
 
 export function setStoredToken(token: string, deviceName?: string): void {
+  clearBootstrapEtagCache();
+  stepsPrefetchCache.clear();
   try {
     localStorage.setItem(TOKEN_STORAGE_KEY, token);
     if (deviceName) localStorage.setItem(DEVICE_NAME_KEY, deviceName);
@@ -46,6 +65,8 @@ export function setStoredToken(token: string, deviceName?: string): void {
 }
 
 export function clearStoredToken(): void {
+  clearBootstrapEtagCache();
+  stepsPrefetchCache.clear();
   try {
     localStorage.removeItem(TOKEN_STORAGE_KEY);
   } catch {
@@ -91,7 +112,7 @@ export class ApiError extends Error {
   }
 }
 
-async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function rawApiFetch(path: string, init: RequestInit = {}): Promise<Response> {
   const token = getStoredToken();
   const headers = new Headers(init.headers || {});
   if (token) {
@@ -131,15 +152,24 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
     throw new ApiError(401, translate("app.auth_expired"));
   }
 
+  return resp;
+}
+
+async function throwHttpError(resp: Response): Promise<never> {
+  let detail = translate("api.request_failed", { status: resp.status });
+  try {
+    const data = await resp.json();
+    if (data?.detail) detail = String(data.detail);
+  } catch {
+    // ignore
+  }
+  throw new ApiError(resp.status, detail);
+}
+
+async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const resp = await rawApiFetch(path, init);
   if (!resp.ok) {
-    let detail = translate("api.request_failed", { status: resp.status });
-    try {
-      const data = await resp.json();
-      if (data?.detail) detail = String(data.detail);
-    } catch {
-      // ignore
-    }
-    throw new ApiError(resp.status, detail);
+    await throwHttpError(resp);
   }
   return (await resp.json()) as T;
 }
@@ -184,13 +214,59 @@ export function withAuthToken(url: string): string {
   return `${url}${sep}token=${encodeURIComponent(token)}`;
 }
 
-// Short-lived single-flight prefetch cache for Touch-Start conversation preloading (~120ms head start)
-const PREFETCH_TTL_MS = 8_000;
-const MAX_PREFETCH_ENTRIES = 4;
-const stepsPrefetchCache = new Map<string, { ts: number; promise: Promise<StepsPayload> }>();
+function makeStepsPrefetchKey(
+  id: string,
+  afterStep: number,
+  includeFull: boolean,
+  limit: number,
+  opts?: StepsQueryOptions
+): string {
+  const before =
+    opts?.beforeStep !== undefined && Number.isFinite(opts.beforeStep)
+      ? String(opts.beforeStep)
+      : "";
+  const slim = opts?.slim ? 1 : 0;
+  const includeThinking = opts?.includeThinking === false ? 0 : 1;
+  const markRead = opts?.markRead ? 1 : 0;
+  return `${id}:${afterStep}:${before}:${includeFull ? 1 : 0}:${limit}:${slim}:${includeThinking}:${markRead}`;
+}
 
-function makeStepsPrefetchKey(id: string, afterStep: number, includeFull: boolean, limit: number): string {
-  return `${id}:${afterStep}:${includeFull ? 1 : 0}:${limit}`;
+function buildStepsUrl(
+  id: string,
+  afterStep: number,
+  includeFull: boolean,
+  limit: number,
+  opts?: StepsQueryOptions,
+  defaultMarkRead?: boolean
+): string {
+  const sp = new URLSearchParams();
+  sp.set("after_step", String(afterStep));
+  if (opts?.beforeStep !== undefined && Number.isFinite(opts.beforeStep)) {
+    sp.set("before_step", String(opts.beforeStep));
+  }
+  sp.set("limit", String(limit));
+  sp.set("include_full", String(includeFull));
+  if (opts?.slim !== undefined) {
+    sp.set("slim", String(opts.slim));
+  }
+  if (opts?.includeThinking !== undefined) {
+    sp.set("include_thinking", String(opts.includeThinking));
+  }
+  const markRead = opts?.markRead !== undefined ? opts.markRead : defaultMarkRead;
+  if (markRead !== undefined) {
+    sp.set("mark_read", String(markRead));
+  }
+  return `/api/conversations/${encodeURIComponent(id)}/steps?${sp.toString()}`;
+}
+
+function rememberBootstrapEtag(key: string, etag: string): void {
+  if (bootstrapEtagCache.has(key)) {
+    bootstrapEtagCache.delete(key);
+  } else if (bootstrapEtagCache.size >= MAX_BOOTSTRAP_ETAGS) {
+    const oldest = bootstrapEtagCache.keys().next().value;
+    if (oldest !== undefined) bootstrapEtagCache.delete(oldest);
+  }
+  bootstrapEtagCache.set(key, etag);
 }
 
 function pruneStepsPrefetchCache(now: number): void {
@@ -435,6 +511,52 @@ export const api = {
 
   systemStatus: () => apiFetch<SystemStatus>("/api/system/status"),
 
+  async bootstrap(params?: {
+    limit?: number;
+    per_project?: number;
+    q?: string;
+    refresh?: boolean;
+  }): Promise<BootstrapResult> {
+    const limit = params?.limit ?? 100;
+    const perProject = params?.per_project ?? 3;
+    const q = params?.q ?? "";
+    const sp = new URLSearchParams();
+    sp.set("limit", String(limit));
+    sp.set("per_project", String(perProject));
+    if (q) sp.set("q", q);
+    if (params?.refresh) sp.set("refresh", "true");
+
+    const reqToken = getStoredToken();
+    const reqGen = bootstrapEtagGen;
+    const cacheKey = `${limit}:${perProject}:${q}`;
+    const cachedEtag = bootstrapEtagCache.get(cacheKey);
+    const headers: HeadersInit | undefined = cachedEtag
+      ? { "If-None-Match": cachedEtag }
+      : undefined;
+
+    const resp = await rawApiFetch(`/api/bootstrap?${sp.toString()}`, { headers });
+    const nextEtag = resp.headers.get("etag")?.trim() || "";
+
+    if (resp.status === 304) {
+      if (bootstrapEtagGen === reqGen && getStoredToken() === reqToken && nextEtag) {
+        rememberBootstrapEtag(cacheKey, nextEtag);
+      }
+      return { notModified: true };
+    }
+    if (!resp.ok) {
+      await throwHttpError(resp);
+    }
+    const data = (await resp.json()) as BootstrapPayload;
+    if (bootstrapEtagGen === reqGen && getStoredToken() === reqToken) {
+      if (nextEtag) {
+        rememberBootstrapEtag(cacheKey, nextEtag);
+      } else {
+        bootstrapEtagCache.delete(cacheKey);
+      }
+    }
+    return { notModified: false, data };
+  },
+
   listProjects: () => apiFetch<{ projects: ProjectItem[] }>("/api/projects"),
 
   listProjectsGrouped: (params?: { per_project?: number; q?: string; refresh?: boolean }) => {
@@ -662,21 +784,35 @@ export const api = {
       }
     ),
 
-  getSteps: (id: string, afterStep = -1, includeFull = false, limit = 60) =>
-    apiFetch<StepsPayload>(
-      `/api/conversations/${encodeURIComponent(id)}/steps?after_step=${afterStep}&limit=${limit}&include_full=${includeFull}`
+  getSteps: (
+    id: string,
+    afterStep = -1,
+    includeFull = false,
+    limit = 60,
+    opts?: StepsQueryOptions
+  ) => apiFetch<StepsPayload>(buildStepsUrl(id, afterStep, includeFull, limit, opts)),
+
+  getStepThinking: (conversationId: string, stepIndex: number) =>
+    apiFetch<StepThinkingPayload>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/steps/${encodeURIComponent(String(stepIndex))}/thinking`
     ),
 
-  prefetchSteps: (id: string, afterStep = -1, includeFull = true, limit = 60): void => {
+  prefetchSteps: (
+    id: string,
+    afterStep = -1,
+    includeFull = true,
+    limit = 60,
+    opts?: StepsQueryOptions
+  ): void => {
     if (!id || !getStoredToken()) return;
     const now = Date.now();
     pruneStepsPrefetchCache(now);
-    const key = makeStepsPrefetchKey(id, afterStep, includeFull, limit);
+    const key = makeStepsPrefetchKey(id, afterStep, includeFull, limit, opts);
     const existing = stepsPrefetchCache.get(key);
     if (existing && now - existing.ts <= PREFETCH_TTL_MS) return;
 
     const promise = apiFetch<StepsPayload>(
-      `/api/conversations/${encodeURIComponent(id)}/steps?after_step=${afterStep}&limit=${limit}&include_full=${includeFull}&mark_read=false`
+      buildStepsUrl(id, afterStep, includeFull, limit, opts, false)
     ).catch((err) => {
       const cur = stepsPrefetchCache.get(key);
       if (cur && cur.promise === promise) {
@@ -693,9 +829,10 @@ export const api = {
     id: string,
     afterStep = -1,
     includeFull = true,
-    limit = 60
+    limit = 60,
+    opts?: StepsQueryOptions
   ): Promise<StepsPayload> | null => {
-    const key = makeStepsPrefetchKey(id, afterStep, includeFull, limit);
+    const key = makeStepsPrefetchKey(id, afterStep, includeFull, limit, opts);
     const entry = stepsPrefetchCache.get(key);
     if (!entry) return null;
     stepsPrefetchCache.delete(key);
@@ -780,15 +917,26 @@ export const api = {
     getAfterStep: () => number,
     onUpdate: (payload: StepsPayload) => void,
     opts?: {
+      slim?: boolean;
+      includeThinking?: boolean;
       onStateChange?: (state: ConnectionState) => void;
       onReconnected?: (wasVisibleDisconnect: boolean) => void;
     }
   ): () => void {
     return createResilientEventSource({
-      buildUrl: () =>
-        withAuthToken(
-          `/api/conversations/${encodeURIComponent(conversationId)}/stream?after_step=${getAfterStep()}`
-        ),
+      buildUrl: () => {
+        const sp = new URLSearchParams();
+        sp.set("after_step", String(getAfterStep()));
+        if (opts?.slim !== undefined) {
+          sp.set("slim", String(opts.slim));
+        }
+        if (opts?.includeThinking !== undefined) {
+          sp.set("include_thinking", String(opts.includeThinking));
+        }
+        return withAuthToken(
+          `/api/conversations/${encodeURIComponent(conversationId)}/stream?${sp.toString()}`
+        );
+      },
       attachListeners: (nextEs, markAlive) => {
         nextEs.addEventListener("update", (ev) => {
           markAlive();

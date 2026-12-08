@@ -6,4 +6,5 @@ Pillow==11.1.0
 segno==1.6.1
 pywebpush==2.5.0
 webauthn==3.0.1
+orjson==3.13.0
 pytest==8.3.4

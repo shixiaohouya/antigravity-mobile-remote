@@ -1,8 +1,18 @@
 /* Service Worker for Antigravity Mobile PWA: instant app-shell boot + native iOS Web Push */
-const CACHE_NAME = "agy-mobile-shell-v12.23";
+const CACHE_NAME = "agy-mobile-shell-v12.26";
 const ASSETS_CACHE_NAME = "agy-mobile-assets-v2";
 const MAX_CACHED_ASSETS = 48;
-const SHELL_URLS = ["/", "/manifest.webmanifest", "/icon.svg", "/favicon-32.png", "/apple-touch-icon.png", "/icon-192.png"];
+const NAV_NETWORK_TIMEOUT_MS = 1200;
+// Pre-cache only the ~536B HTML shell during SW install so version upgrades activate in 1 RTT;
+// icons & manifest are persisted lazily inside ASSETS_CACHE_NAME across releases.
+const SHELL_URLS = ["/"];
+const STATIC_ASSET_PATHS = new Set([
+  "/manifest.webmanifest",
+  "/icon.svg",
+  "/favicon-32.png",
+  "/apple-touch-icon.png",
+  "/icon-192.png",
+]);
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -104,12 +114,13 @@ self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return;
   const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
 
   // Never intercept API or SSE streams
   if (url.pathname.startsWith("/api/")) return;
 
-  // Immutable hashed Vite bundles (vendor + lazy chunks): persistent cache-first across releases
-  if (url.pathname.startsWith("/assets/")) {
+  // Immutable hashed Vite bundles & static app icons: persistent cache-first across releases
+  if (url.pathname.startsWith("/assets/") || STATIC_ASSET_PATHS.has(url.pathname)) {
     event.respondWith(
       caches.open(ASSETS_CACHE_NAME).then((cache) =>
         cache.match(req).then(
@@ -139,18 +150,71 @@ self.addEventListener("fetch", (event) => {
 
   // Navigation / index.html: strictly Network-First (no-store) so iOS standalone PWA
   // ALWAYS loads the latest index.html without needing to swipe-kill the app.
-  // Falls back to cached shell only when completely offline.
+  // If the network takes longer than 1,200ms and a cached shell exists, return the cached
+  // shell while keeping the network fetch alive to refresh the cache in the background.
   if (req.mode === "navigate" || url.pathname === "/") {
+    const forceFresh = url.searchParams.has("_r");
+    const cachedPromise = caches
+      .open(CACHE_NAME)
+      .then((cache) => cache.match("/"))
+      .then((hit) => hit || caches.match("/"))
+      .catch(() => undefined);
+
+    let refreshPromise = Promise.resolve();
+    const networkPromise = fetch(new Request("/", { cache: "no-store" })).then((resp) => {
+      const ct = (resp.headers.get("content-type") || "").toLowerCase();
+      if (resp.ok && resp.status === 200 && ct.includes("text/html")) {
+        const copy = resp.clone();
+        refreshPromise = caches
+          .open(CACHE_NAME)
+          .then((c) => c.put("/", copy))
+          .catch(() => {});
+      }
+      return resp;
+    });
+
+    // Register waitUntil synchronously so the SW stays alive until both the in-flight
+    // fetch and cache update finish even when the 1,200ms cache fallback responds first.
+    event.waitUntil(
+      networkPromise.then(
+        () => refreshPromise,
+        () => {}
+      )
+    );
+
+    // Explicit hard-reload (/?_r=...) must wait for the fresh HTML instead of racing stale cache at 1.2s
+    if (forceFresh) {
+      event.respondWith(
+        networkPromise.catch(() =>
+          cachedPromise.then((cached) => cached || Response.error())
+        )
+      );
+      return;
+    }
+
     event.respondWith(
-      fetch(new Request("/", { cache: "no-store" }))
-        .then((resp) => {
-          if (resp.ok) {
-            const copy = resp.clone();
-            caches.open(CACHE_NAME).then((c) => c.put("/", copy));
+      new Promise((resolve) => {
+        let settled = false;
+        const finish = (resp) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeoutId);
+          resolve(resp);
+        };
+
+        const timeoutId = setTimeout(() => {
+          cachedPromise.then((cached) => {
+            if (cached) finish(cached);
+          });
+        }, NAV_NETWORK_TIMEOUT_MS);
+
+        networkPromise.then(
+          (resp) => finish(resp),
+          () => {
+            cachedPromise.then((cached) => finish(cached || Response.error()));
           }
-          return resp;
-        })
-        .catch(() => caches.match("/").then((c) => c || Response.error()))
+        );
+      })
     );
   }
 });

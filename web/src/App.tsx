@@ -39,6 +39,74 @@ const LazyNewChatSheet = lazyWithChunkRetry(() =>
   import("./components/NewChatSheet").then((m) => ({ default: m.NewChatSheet }))
 );
 
+function sameContextMetrics(
+  a: Partial<ContextMetrics> | null | undefined,
+  b: ContextMetrics | undefined
+): boolean {
+  if (b === undefined) return true;
+  if (a === b) return true;
+  if (!a) return false;
+  return (
+    a.model === b.model &&
+    a.context_used_tokens === b.context_used_tokens &&
+    a.context_limit_tokens === b.context_limit_tokens &&
+    a.context_used_percent === b.context_used_percent &&
+    a.cache_hit_rate === b.cache_hit_rate &&
+    a.cache_read_tokens === b.cache_read_tokens &&
+    a.last_input_tokens === b.last_input_tokens &&
+    a.last_output_tokens === b.last_output_tokens &&
+    a.cumulative_total_tokens === b.cumulative_total_tokens &&
+    a.cumulative_new_tokens === b.cumulative_new_tokens &&
+    a.model_calls === b.model_calls &&
+    a.user_turns === b.user_turns
+  );
+}
+
+function sameModifiedFiles(
+  a: ModifiedFile[] | undefined,
+  b: ModifiedFile[] | undefined
+): boolean {
+  if (b === undefined) return true;
+  if (a === b) return true;
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (
+      a[i].path !== b[i].path ||
+      a[i].name !== b[i].name ||
+      a[i].edit_count !== b[i].edit_count ||
+      a[i].last_step !== b[i].last_step ||
+      a[i].last_tool !== b[i].last_tool ||
+      a[i].updated_at !== b[i].updated_at
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasConversationMetaDiff(
+  c: ConversationItem,
+  patch: { run_state?: string; context?: ContextMetrics; modified_files?: ModifiedFile[] }
+): boolean {
+  if (patch.run_state !== undefined && patch.run_state !== c.run_state) return true;
+  if (!sameContextMetrics(c.context, patch.context)) return true;
+  if (!sameModifiedFiles(c.modified_files, patch.modified_files)) return true;
+  return false;
+}
+
+function applyConversationMetaPatch(
+  c: ConversationItem,
+  patch: { run_state?: string; context?: ContextMetrics; modified_files?: ModifiedFile[] }
+): ConversationItem {
+  return {
+    ...c,
+    run_state: patch.run_state ?? c.run_state,
+    context: patch.context ?? c.context,
+    context_used_percent: patch.context?.context_used_percent ?? c.context_used_percent,
+    modified_files: patch.modified_files ?? c.modified_files,
+  };
+}
+
 export default function App() {
   const { t } = useI18n();
   const tRef = useRef(t);
@@ -92,6 +160,62 @@ export default function App() {
   const activeConversationIdRef = useRef<string | null>(null);
   const hiddenAtRef = useRef<number>(0);
   const faceIdEnabledRef = useRef<boolean>(faceIdEnabled);
+  const conversationsRef = useRef<ConversationItem[]>(conversations);
+  const projectGroupsRef = useRef<ProjectConversationGroup[]>(projectGroups);
+  const notificationsRef = useRef<AgentNotification[]>(notifications);
+  const modelsCountRef = useRef<number>(models.length);
+  const visibleSyncCountRef = useRef<number>(0);
+  const lastSavedConvsRef = useRef<ConversationItem[]>(conversations);
+  const lastSavedGroupsRef = useRef<ProjectConversationGroup[]>(projectGroups);
+  const lastSwUpdateCheckRef = useRef<number>(0);
+  const metaCacheTimerRef = useRef<number | null>(null);
+
+  conversationsRef.current = conversations;
+  projectGroupsRef.current = projectGroups;
+  notificationsRef.current = notifications;
+  modelsCountRef.current = models.length;
+
+  const flushMetaCacheNow = useCallback(() => {
+    if (metaCacheTimerRef.current !== null) {
+      window.clearTimeout(metaCacheTimerRef.current);
+      metaCacheTimerRef.current = null;
+    }
+    if (conversationsRef.current !== lastSavedConvsRef.current) {
+      lastSavedConvsRef.current = conversationsRef.current;
+      mirrorCache.setConversations(conversationsRef.current);
+    }
+    if (projectGroupsRef.current !== lastSavedGroupsRef.current) {
+      lastSavedGroupsRef.current = projectGroupsRef.current;
+      mirrorCache.setProjectGroups(projectGroupsRef.current);
+    }
+  }, []);
+
+  // Debounced 1000ms mirrorCache persistence strictly outside React setState updaters
+  useEffect(() => {
+    const convDirty = conversations !== lastSavedConvsRef.current;
+    const groupDirty = projectGroups !== lastSavedGroupsRef.current;
+    if (!convDirty && !groupDirty) return;
+    if (metaCacheTimerRef.current !== null) {
+      window.clearTimeout(metaCacheTimerRef.current);
+    }
+    metaCacheTimerRef.current = window.setTimeout(() => {
+      metaCacheTimerRef.current = null;
+      if (conversationsRef.current !== lastSavedConvsRef.current) {
+        lastSavedConvsRef.current = conversationsRef.current;
+        mirrorCache.setConversations(conversationsRef.current);
+      }
+      if (projectGroupsRef.current !== lastSavedGroupsRef.current) {
+        lastSavedGroupsRef.current = projectGroupsRef.current;
+        mirrorCache.setProjectGroups(projectGroupsRef.current);
+      }
+    }, 1000);
+  }, [conversations, projectGroups]);
+
+  useEffect(() => {
+    return () => {
+      flushMetaCacheNow();
+    };
+  }, [flushMetaCacheNow]);
 
   useEffect(() => {
     faceIdEnabledRef.current = faceIdEnabled;
@@ -103,6 +227,13 @@ export default function App() {
 
   const markConversationReadNow = useCallback((cid: string | null) => {
     if (!cid) return;
+    const hasUnread = notificationsRef.current.some(
+      (n) => !n.read && n.conversation_id === cid
+    );
+    if (!hasUnread) return;
+    notificationsRef.current = notificationsRef.current.filter(
+      (n) => n.conversation_id !== cid
+    );
     setNotifications((prev) => {
       const hasAny = prev.some((n) => n.conversation_id === cid);
       return hasAny ? prev.filter((n) => n.conversation_id !== cid) : prev;
@@ -335,52 +466,69 @@ export default function App() {
   const handleHardReload = useCallback(async () => {
     showToast(t("app.reloading"));
     try {
+      // Only clear unhashed shell caches; preserve `agy-mobile-assets-v2` (content-hashed
+      // immutable vendor/chunk bundles + icons) so reloads don't re-download ~130kB of unchanged JS.
       if ("caches" in window) {
         const keys = await caches.keys();
-        await Promise.all(keys.map((k) => caches.delete(k)));
+        await Promise.all(
+          keys.filter((k) => k !== "agy-mobile-assets-v2").map((k) => caches.delete(k))
+        );
       }
       if ("serviceWorker" in navigator) {
         const reg = await navigator.serviceWorker.getRegistration();
         if (reg) {
-          await reg.update().catch(() => {});
-          const targetSw = reg.waiting || reg.installing;
-          if (targetSw) {
-            await new Promise<void>((resolve) => {
+          const activateWorker = (worker: ServiceWorker, capMs: number) =>
+            new Promise<void>((resolve) => {
               let settled = false;
-              const done = () => {
+              const onCtrl = () => {
                 if (!settled) {
                   settled = true;
+                  window.clearTimeout(timer);
+                  navigator.serviceWorker.removeEventListener("controllerchange", onCtrl);
                   resolve();
                 }
               };
-              const timer = window.setTimeout(done, 1500);
-              const onCtrl = () => {
-                window.clearTimeout(timer);
-                navigator.serviceWorker.removeEventListener("controllerchange", onCtrl);
-                done();
-              };
+              const timer = window.setTimeout(() => {
+                if (!settled) {
+                  settled = true;
+                  navigator.serviceWorker.removeEventListener("controllerchange", onCtrl);
+                  resolve();
+                }
+              }, capMs);
               navigator.serviceWorker.addEventListener("controllerchange", onCtrl);
-              if (reg.waiting) {
-                reg.waiting.postMessage({ type: "SKIP_WAITING" });
+              if (worker.state === "installed") {
+                worker.postMessage({ type: "SKIP_WAITING" });
               } else {
-                targetSw.addEventListener("statechange", () => {
-                  if (targetSw.state === "installed") {
-                    targetSw.postMessage({ type: "SKIP_WAITING" });
-                  } else if (targetSw.state === "activated") {
-                    window.clearTimeout(timer);
-                    done();
+                worker.addEventListener("statechange", () => {
+                  if (worker.state === "installed") {
+                    worker.postMessage({ type: "SKIP_WAITING" });
+                  } else if (worker.state === "activated") {
+                    onCtrl();
                   }
                 });
               }
             });
+
+          if (reg.waiting) {
+            // New SW is already downloaded & waiting — activate immediately without an extra /sw.js RTT
+            await activateWorker(reg.waiting, 450);
+          } else {
+            // Bound reg.update() so high-RTT tunnels never stall navigation reload
+            await Promise.race([
+              reg.update().catch(() => {}),
+              new Promise<void>((resolve) => window.setTimeout(resolve, 900)),
+            ]);
+            const targetSw = reg.waiting || reg.installing;
+            if (targetSw) {
+              await activateWorker(targetSw, 450);
+            }
           }
         }
       }
-      await fetch(`/?_r=${Date.now()}`, { cache: "no-store" }).catch(() => {});
     } catch {
       // proceed to reload anyway
     }
-    // Use cache-busting location.replace so iOS standalone PWA never reuses WebKit's stale navigation entry
+    // Single cache-busting navigation directly fetches fresh index.html (no wasted duplicate fetch)
     window.location.replace(`/?_r=${Date.now()}`);
   }, [showToast, t]);
 
@@ -393,27 +541,75 @@ export default function App() {
   const refreshHomeData = useCallback(
     async (forceServerSync = false) => {
       if (!getStoredToken()) return;
-      setSyncing(true);
+      const showSpinner =
+        forceServerSync ||
+        (conversationsRef.current.length === 0 && projectGroupsRef.current.length === 0);
+      if (showSpinner) {
+        visibleSyncCountRef.current += 1;
+        setSyncing(true);
+      }
       try {
-        const [convRes, groupRes, projRes, statusRes] = await Promise.all([
-          api.listConversations({ limit: 100, refresh: forceServerSync }),
-          api.listProjectsGrouped({ per_project: 3, refresh: forceServerSync }),
-          api.listProjects(),
-          api.systemStatus(),
-        ]);
-        setConversations(convRes.conversations);
-        setProjectGroups(groupRes.groups);
-        setProjects(projRes.projects);
-        setSystemStatus(statusRes);
-        mirrorCache.setConversations(convRes.conversations);
-        mirrorCache.setProjectGroups(groupRes.groups);
-        mirrorCache.setProjects(projRes.projects);
+        const res = await api.bootstrap({
+          limit: 100,
+          per_project: 3,
+          refresh: forceServerSync,
+        });
+        if (res.notModified) {
+          return;
+        }
+        const boot = res.data;
+        const byId = new Map<string, ConversationItem>();
+        for (const c of boot.conversations) {
+          byId.set(c.id, c);
+        }
+        const nextConvs: ConversationItem[] = [];
+        for (const id of boot.recent_ids) {
+          const item = byId.get(id);
+          if (item) nextConvs.push(item);
+        }
+        const nextGroups: ProjectConversationGroup[] = boot.groups.map((g) => {
+          const groupConvs: ConversationItem[] = [];
+          for (const id of g.conversation_ids) {
+            const item = byId.get(id);
+            if (item) groupConvs.push(item);
+          }
+          return {
+            project_id: g.project_id,
+            project_name: g.project_name,
+            primary_folder: g.primary_folder,
+            total_count: g.total_count,
+            running_count: g.running_count,
+            last_active_at: g.last_active_at,
+            has_more: g.has_more,
+            conversations: groupConvs,
+          };
+        });
+        conversationsRef.current = nextConvs;
+        projectGroupsRef.current = nextGroups;
+        lastSavedConvsRef.current = nextConvs;
+        lastSavedGroupsRef.current = nextGroups;
+        if (metaCacheTimerRef.current !== null) {
+          window.clearTimeout(metaCacheTimerRef.current);
+          metaCacheTimerRef.current = null;
+        }
+        setConversations(nextConvs);
+        setProjectGroups(nextGroups);
+        setProjects(boot.projects);
+        setSystemStatus(boot.system_status);
+        mirrorCache.setConversations(nextConvs);
+        mirrorCache.setProjectGroups(nextGroups);
+        mirrorCache.setProjects(boot.projects);
       } catch (err: unknown) {
         if (err instanceof ApiError && err.status === 401) {
           handleAuthExpired();
         }
       } finally {
-        setSyncing(false);
+        if (showSpinner) {
+          visibleSyncCountRef.current = Math.max(0, visibleSyncCountRef.current - 1);
+          if (visibleSyncCountRef.current === 0) {
+            setSyncing(false);
+          }
+        }
       }
     },
     [handleAuthExpired]
@@ -433,8 +629,16 @@ export default function App() {
         mirrorCache.getLastViewState(),
       ]);
       if (cancelled) return;
-      if (cachedConvs?.length) setConversations(cachedConvs);
-      if (cachedGroups?.length) setProjectGroups(cachedGroups);
+      if (cachedConvs?.length) {
+        conversationsRef.current = cachedConvs;
+        lastSavedConvsRef.current = cachedConvs;
+        setConversations(cachedConvs);
+      }
+      if (cachedGroups?.length) {
+        projectGroupsRef.current = cachedGroups;
+        lastSavedGroupsRef.current = cachedGroups;
+        setProjectGroups(cachedGroups);
+      }
       if (cachedProjs?.length) setProjects(cachedProjs);
       if (cachedModels?.length) setModels(cachedModels);
       if (viewState) {
@@ -517,26 +721,39 @@ export default function App() {
         },
         onConversationState: ({ conversation_id, run_state }) => {
           if (cancelled || !conversation_id || !run_state) return;
-          setConversations((prev) =>
-            prev.map((c) => (c.id === conversation_id ? { ...c, run_state } : c))
-          );
-          setProjectGroups((prev) =>
-            prev.map((g) => {
+          setConversations((prev) => {
+            let touched = false;
+            const next = prev.map((c) => {
+              if (c.id !== conversation_id || c.run_state === run_state) return c;
+              touched = true;
+              return { ...c, run_state };
+            });
+            return touched ? next : prev;
+          });
+          setProjectGroups((prev) => {
+            let anyTouched = false;
+            const next = prev.map((g) => {
               let touched = false;
+              let runningDelta = 0;
               const nextConvs = g.conversations.map((c) => {
-                if (c.id === conversation_id) {
-                  touched = true;
-                  return { ...c, run_state };
-                }
-                return c;
+                if (c.id !== conversation_id || c.run_state === run_state) return c;
+                touched = true;
+                const wasRunning = c.run_state === "RUN_STATE_RUNNING";
+                const isNowRunning = run_state === "RUN_STATE_RUNNING";
+                if (wasRunning && !isNowRunning) runningDelta -= 1;
+                else if (!wasRunning && isNowRunning) runningDelta += 1;
+                return { ...c, run_state };
               });
               if (!touched) return g;
-              const runningCount = nextConvs.filter(
-                (c) => c.run_state === "RUN_STATE_RUNNING"
-              ).length;
+              anyTouched = true;
+              const runningCount =
+                runningDelta !== 0
+                  ? Math.max(0, g.running_count + runningDelta)
+                  : g.running_count;
               return { ...g, conversations: nextConvs, running_count: runningCount };
-            })
-          );
+            });
+            return anyTouched ? next : prev;
+          });
         },
         onApprovalRequest: (ap) => {
           if (cancelled) return;
@@ -646,27 +863,46 @@ export default function App() {
       cid: string,
       patch: { run_state?: string; context?: ContextMetrics; modified_files?: ModifiedFile[] }
     ) => {
-      const applyPatch = (c: ConversationItem) =>
-        c.id === cid
-          ? {
-              ...c,
-              run_state: patch.run_state ?? c.run_state,
-              context: patch.context ?? c.context,
-              modified_files: patch.modified_files ?? c.modified_files,
-            }
-          : c;
+      // Pure functional updaters: return prev unchanged when shallow-equal (0 re-render, 0 disk write).
+      // Any real change is persisted via the 1000ms debounced effect above, never inside setState.
       setConversations((prev) => {
-        const next = prev.map(applyPatch);
-        mirrorCache.setConversations(next);
-        return next;
+        let touched = false;
+        const next = prev.map((c) => {
+          if (c.id !== cid || !hasConversationMetaDiff(c, patch)) return c;
+          touched = true;
+          return applyConversationMetaPatch(c, patch);
+        });
+        return touched ? next : prev;
       });
       setProjectGroups((prev) => {
-        const next = prev.map((g) => ({
-          ...g,
-          conversations: g.conversations.map(applyPatch),
-        }));
-        mirrorCache.setProjectGroups(next);
-        return next;
+        let anyTouched = false;
+        const next = prev.map((g) => {
+          let groupTouched = false;
+          let runningDelta = 0;
+          const nextConvs = g.conversations.map((c) => {
+            if (c.id !== cid || !hasConversationMetaDiff(c, patch)) return c;
+            groupTouched = true;
+            if (patch.run_state !== undefined && patch.run_state !== c.run_state) {
+              const wasRunning = c.run_state === "RUN_STATE_RUNNING";
+              const isNowRunning = patch.run_state === "RUN_STATE_RUNNING";
+              if (wasRunning && !isNowRunning) runningDelta -= 1;
+              else if (!wasRunning && isNowRunning) runningDelta += 1;
+            }
+            return applyConversationMetaPatch(c, patch);
+          });
+          if (!groupTouched) return g;
+          anyTouched = true;
+          const runningCount =
+            runningDelta !== 0
+              ? Math.max(0, g.running_count + runningDelta)
+              : g.running_count;
+          return {
+            ...g,
+            running_count: runningCount,
+            conversations: nextConvs,
+          };
+        });
+        return anyTouched ? next : prev;
       });
     },
     []
@@ -714,11 +950,7 @@ export default function App() {
       }
 
       // 2. Optimistically prepend into HomeView & open the new conversation IMMEDIATELY (0ms wait!)
-      setConversations((prev) => {
-        const next = [createdConv, ...prev.filter((c) => c.id !== createdConv.id)];
-        mirrorCache.setConversations(next);
-        return next;
-      });
+      setConversations((prev) => [createdConv, ...prev.filter((c) => c.id !== createdConv.id)]);
       setProjectGroups((prev) => {
         const pid = createdConv.project_id || "";
         let matched = false;
@@ -747,7 +979,6 @@ export default function App() {
             conversations: [createdConv],
           });
         }
-        mirrorCache.setProjectGroups(next);
         return next;
       });
       setSelectedConversationCache(createdConv);
@@ -779,15 +1010,11 @@ export default function App() {
               }
             : c;
 
-        setConversations((prev) => {
-          const next = patch.archived
-            ? prev.filter((c) => c.id !== cid)
-            : prev.map(mergeConv);
-          mirrorCache.setConversations(next);
-          return next;
-        });
-        setProjectGroups((prev) => {
-          const next = prev
+        setConversations((prev) =>
+          patch.archived ? prev.filter((c) => c.id !== cid) : prev.map(mergeConv)
+        );
+        setProjectGroups((prev) =>
+          prev
             .map((g) => {
               const hadConv = g.conversations.some((c) => c.id === cid);
               const nextConvs = patch.archived
@@ -795,14 +1022,13 @@ export default function App() {
                 : g.conversations.map(mergeConv);
               return {
                 ...g,
-                total_count: patch.archived && hadConv ? Math.max(0, g.total_count - 1) : g.total_count,
+                total_count:
+                  patch.archived && hadConv ? Math.max(0, g.total_count - 1) : g.total_count,
                 conversations: nextConvs,
               };
             })
-            .filter((g) => g.conversations.length > 0 || g.total_count > 0);
-          mirrorCache.setProjectGroups(next);
-          return next;
-        });
+            .filter((g) => g.conversations.length > 0 || g.total_count > 0)
+        );
         setExpandedAllByProject((prev) => {
           let changed = false;
           const next: Record<string, ConversationItem[]> = {};
@@ -853,6 +1079,79 @@ export default function App() {
     [showToast, t]
   );
 
+  const handleChangeViewMode = useCallback((m: "projects" | "recent") => {
+    homeScrollTopRef.current = 0;
+    setViewMode(m);
+  }, []);
+
+  const handleOpenConversation = useCallback(
+    (conv: ConversationItem) => {
+      markConversationReadNow(conv.id);
+      setSelectedConversationCache(conv);
+      setActiveConversationId(conv.id);
+    },
+    [markConversationReadNow]
+  );
+
+  const handleOpenNewChat = useCallback((presetPid?: string) => {
+    setNewChatPresetProjectId(presetPid || "");
+    setNewChatEverOpened(true);
+    setNewChatOpen(true);
+    if (modelsCountRef.current === 0) {
+      api
+        .listModels()
+        .then((r) => {
+          if (r.models.length > 0) {
+            setModels(r.models);
+            mirrorCache.setModels(r.models);
+          }
+        })
+        .catch(() => {});
+    }
+  }, []);
+
+  const handleRefreshHome = useCallback(async () => {
+    // Prioritize /api/bootstrap?refresh=true without competing against /sw.js over high-RTT tunnels
+    await refreshHomeData(true);
+    showToast(tRef.current("app.synced_list"));
+    const now = Date.now();
+    if ("serviceWorker" in navigator && now - lastSwUpdateCheckRef.current >= 60_000) {
+      lastSwUpdateCheckRef.current = now;
+      navigator.serviceWorker
+        .getRegistration()
+        .then((r) => r?.update())
+        .catch(() => {});
+    }
+  }, [refreshHomeData, showToast]);
+
+  const handleHomeScrollChange = useCallback((y: number) => {
+    homeScrollTopRef.current = y;
+  }, []);
+
+  const handleLogout = useCallback(() => {
+    flushMetaCacheNow();
+    clearStoredToken();
+    setLocalFaceIdPref(false);
+    setFaceIdEnabled(false);
+    setAppLocked(false);
+    setPaired(false);
+  }, [flushMetaCacheNow]);
+
+  const handleToggleNotifications = useCallback(() => {
+    setNotificationsOpen((v) => !v);
+  }, []);
+
+  const notificationBell = useMemo(
+    () => (
+      <NotificationBellButton
+        notifications={notifications}
+        open={notificationsOpen}
+        onToggle={handleToggleNotifications}
+      />
+    ),
+    [notifications, notificationsOpen, handleToggleNotifications]
+  );
+
   if (!paired) {
     return (
       <PairingView
@@ -864,14 +1163,6 @@ export default function App() {
       />
     );
   }
-
-  const notificationBell = (
-    <NotificationBellButton
-      notifications={notifications}
-      open={notificationsOpen}
-      onToggle={() => setNotificationsOpen((v) => !v)}
-    />
-  );
 
   return (
     <div className="h-full w-full overflow-hidden relative lg-canvas">
@@ -888,41 +1179,10 @@ export default function App() {
           projectGroups={projectGroups}
           projects={projects}
           viewMode={viewMode}
-          onChangeViewMode={(m) => {
-            homeScrollTopRef.current = 0;
-            setViewMode(m);
-          }}
-          onOpenConversation={(conv) => {
-            markConversationReadNow(conv.id);
-            setSelectedConversationCache(conv);
-            setActiveConversationId(conv.id);
-          }}
-          onOpenNewChat={(presetPid) => {
-            setNewChatPresetProjectId(presetPid || "");
-            setNewChatEverOpened(true);
-            setNewChatOpen(true);
-            if (models.length === 0) {
-              api
-                .listModels()
-                .then((r) => {
-                  if (r.models.length > 0) {
-                    setModels(r.models);
-                    mirrorCache.setModels(r.models);
-                  }
-                })
-                .catch(() => {});
-            }
-          }}
-          onRefresh={async () => {
-            if ("serviceWorker" in navigator) {
-              navigator.serviceWorker
-                .getRegistration()
-                .then((r) => r?.update())
-                .catch(() => {});
-            }
-            await refreshHomeData(true);
-            showToast(t("app.synced_list"));
-          }}
+          onChangeViewMode={handleChangeViewMode}
+          onOpenConversation={handleOpenConversation}
+          onOpenNewChat={handleOpenNewChat}
+          onRefresh={handleRefreshHome}
           onHardReload={handleHardReload}
           onToast={showToast}
           updateAvailable={updateAvailable}
@@ -938,9 +1198,7 @@ export default function App() {
           expandedAllByProject={expandedAllByProject}
           onChangeExpandedAllByProject={setExpandedAllByProject}
           initialScrollTop={homeScrollTopRef.current}
-          onScrollPositionChange={(y) => {
-            homeScrollTopRef.current = y;
-          }}
+          onScrollPositionChange={handleHomeScrollChange}
           isBackground={Boolean(activeConversation)}
           onUpdateConversation={handleUpdateConversation}
           pushEnabled={pushEnabled}
@@ -950,13 +1208,7 @@ export default function App() {
           faceIdEnabled={faceIdEnabled}
           faceIdBusy={faceIdBusy}
           onToggleFaceId={handleToggleFaceId}
-          onLogout={() => {
-            clearStoredToken();
-            setLocalFaceIdPref(false);
-            setFaceIdEnabled(false);
-            setAppLocked(false);
-            setPaired(false);
-          }}
+          onLogout={handleLogout}
         />
       </div>
 

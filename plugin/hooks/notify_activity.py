@@ -1,27 +1,32 @@
 #!/usr/bin/env python3
-"""Antigravity PreInvocation Hook: syncs desktop activity to mobile (clears unread & marks running)."""
+"""Antigravity PreInvocation Hook: syncs desktop activity to mobile (zero urllib.request overhead)."""
 
 from __future__ import annotations
 
 import json
 import os
+import socket
 import sys
-import urllib.request
 
-BRIDGE_URL = f"http://127.0.0.1:{os.environ.get('AGY_MOBILE_PORT', '8789')}/api/hooks/activity"
+BRIDGE_PORT = int(os.environ.get("AGY_MOBILE_PORT", "8789"))
+BRIDGE_PATH = "/api/hooks/activity"
 
 
-def _post_local(url: str, payload: dict) -> None:
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=1.0):
-        pass
+def _post_local(path: str, payload: dict, timeout: float = 1.0) -> None:
+    """Direct loopback HTTP/1.1 POST via raw socket (saves ~29ms urllib/ssl import, bypasses proxies)."""
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    req = (
+        f"POST {path} HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{BRIDGE_PORT}\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode("ascii") + body
+    with socket.create_connection(("127.0.0.1", BRIDGE_PORT), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall(req)
+        # Wait briefly for status line so server receives complete request
+        sock.recv(256)
 
 
 def main() -> None:
@@ -41,7 +46,7 @@ def main() -> None:
             "csrf_token": os.environ.get("ANTIGRAVITY_CSRF_TOKEN", ""),
         }
         try:
-            _post_local(BRIDGE_URL, payload)
+            _post_local(BRIDGE_PATH, payload, timeout=1.0)
         except Exception:
             # Never block or slow down Antigravity if bridge is stopped
             pass

@@ -3,6 +3,8 @@ smooth 720p MP4 fallback cache, and 2MB capped HTTP 206 Range video streamer."""
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import hashlib
 import os
 import re
@@ -13,7 +15,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, AsyncIterator, Optional
 
 from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -28,6 +30,7 @@ _SINGLE_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 _HLS_ASSET_RE = re.compile(r"^(?:index\.m3u8|seg_\d{5}\.ts)$")
 
 
+@functools.lru_cache(maxsize=1)
 def find_ffmpeg_bin() -> str:
     found = shutil.which("ffmpeg")
     if found:
@@ -67,16 +70,28 @@ def _dir_size_bytes(path: Path) -> int:
     return total
 
 
-def _iter_file_range(path: Path, start: int, length: int, chunk_size: int = 65536) -> Iterator[bytes]:
-    remaining = length
-    with path.open("rb") as fp:
-        fp.seek(start)
+async def _iter_file_range(
+    path: Path, start: int, length: int, chunk_size: int = 262144
+) -> AsyncIterator[bytes]:
+    """Stream capped byte ranges in 256 KB chunks via os.pread (4x fewer threadpool hops)."""
+    fd = await asyncio.to_thread(os.open, str(path), os.O_RDONLY)
+    try:
+        offset = start
+        remaining = length
         while remaining > 0:
-            data = fp.read(min(chunk_size, remaining))
+            to_read = min(chunk_size, remaining)
+            data = await asyncio.to_thread(os.pread, fd, to_read, offset)
             if not data:
                 break
-            remaining -= len(data)
+            n = len(data)
+            offset += n
+            remaining -= n
             yield data
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def build_capped_range_response(
@@ -197,10 +212,9 @@ class VideoTranscodeManager:
             return self._has_hw_h264, self._has_hw_aac
 
     def _video_key(self, src_path: Path) -> str:
-        mtime_ns = src_path.stat().st_mtime_ns
-        size = src_path.stat().st_size
+        st = src_path.stat()
         return hashlib.sha256(
-            f"{src_path}:{mtime_ns}:{size}:540p24_650k_2s_v3".encode("utf-8")
+            f"{src_path}:{st.st_mtime_ns}:{st.st_size}:540p24_650k_2s_v3".encode("utf-8")
         ).hexdigest()[:20]
 
     def _video_filter(self) -> str:
@@ -331,11 +345,13 @@ class VideoTranscodeManager:
                     except OSError:
                         pass
 
+            hw_in = ["-hwaccel", "videotoolbox"] if (use_hw and has_hw_v) else []
             cmd = [
                 self.ffmpeg_bin,
                 "-y",
                 "-hide_banner",
                 "-loglevel", "error",
+                *hw_in,
                 "-i", str(job.src_path),
                 *self._build_codec_args(use_hw=use_hw),
                 "-f", "hls",
@@ -558,12 +574,14 @@ class VideoTranscodeManager:
                 has_hw_v, _ = self._detect_encoders()
                 attempts = [True, False] if has_hw_v else [False]
                 for use_hw in attempts:
+                    hw_in = ["-hwaccel", "videotoolbox"] if (use_hw and has_hw_v) else []
                     res = subprocess.run(
                         [
                             self.ffmpeg_bin,
                             "-y",
                             "-hide_banner",
                             "-loglevel", "error",
+                            *hw_in,
                             "-i", str(src_path),
                             *self._build_codec_args(use_hw=use_hw),
                             "-movflags", "+faststart",

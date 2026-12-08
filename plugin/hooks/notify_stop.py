@@ -5,24 +5,27 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import sys
-import urllib.request
 
-BRIDGE_URL = f"http://127.0.0.1:{os.environ.get('AGY_MOBILE_PORT', '8789')}/api/hooks/stop"
+BRIDGE_PORT = int(os.environ.get("AGY_MOBILE_PORT", "8789"))
+BRIDGE_PATH = "/api/hooks/stop"
 
 
-def _post_local(url: str, payload: dict) -> None:
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    # Empty ProxyHandler guarantees localhost calls never route through macOS system proxy
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=2.0):
-        pass
+def _post_local(path: str, payload: dict, timeout: float = 2.0) -> None:
+    """Direct loopback HTTP/1.1 POST via raw socket (saves ~29ms urllib/ssl import, bypasses proxies)."""
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    req = (
+        f"POST {path} HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{BRIDGE_PORT}\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode("ascii") + body
+    with socket.create_connection(("127.0.0.1", BRIDGE_PORT), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall(req)
+        sock.recv(256)
 
 
 def main() -> None:
@@ -44,13 +47,13 @@ def main() -> None:
 
     try:
         if payload["conversation_id"]:
-            _post_local(BRIDGE_URL, payload)
+            _post_local(BRIDGE_PATH, payload, timeout=2.0)
     except Exception:
         # Never block or fail Antigravity if mobile bridge is stopped
         pass
 
     # Stop hook contract: empty/allow stops normally
-    print(json.dumps({"decision": "allow"}))
+    print('{"decision":"allow"}')
 
 
 if __name__ == "__main__":

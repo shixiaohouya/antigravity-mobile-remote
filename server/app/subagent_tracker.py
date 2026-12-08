@@ -154,14 +154,18 @@ class _TrackedSubagent:
 class SubagentTracker:
     """In-memory tracker of active child/workflow subagents keyed by parent conversation."""
 
-    def __init__(self, brain_dir: Path) -> None:
+    def __init__(self, brain_dir: Path, *, tail_engine: Any = None) -> None:
         self.brain_dir = brain_dir
+        self._tail_engine = tail_engine
         self._lock = threading.Lock()
         self._active: dict[str, _TrackedSubagent] = {}  # child_id -> record
         self._snap_cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
         self._role_cache: dict[str, tuple[tuple[int, int], dict[str, dict[str, str]]]] = {}
 
     def _lookup_role_from_parent(self, parent_id: str, child_id: str) -> dict[str, str]:
+        if self._tail_engine is not None:
+            roles = self._tail_engine.get_spawned_subagent_roles(parent_id)
+            return dict(roles.get(child_id, {}))
         p_path = self.brain_dir / parent_id / ".system_generated" / "logs" / "transcript.jsonl"
         try:
             st = p_path.stat()

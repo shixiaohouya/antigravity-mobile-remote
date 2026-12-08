@@ -125,43 +125,19 @@ sidecar_data = {
 }
 sidecar_path.write_text(json.dumps(sidecar_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-# 5.2 hooks.json
+# 5.2 hooks.json (render from hooks.json.example so sentinel fast-paths & split PreToolUse stay in sync)
 py_cmd = shlex.quote(venv_py)
+hooks_example = plugin_dir / "hooks.json.example"
 hooks_path = plugin_dir / "hooks.json"
-hooks_data = {
-    "mobile-activity-sync": {
-        "PreInvocation": [
-            {
-                "type": "command",
-                "command": f"{py_cmd} ./hooks/notify_activity.py",
-                "timeout": 3,
-            }
-        ]
-    },
-    "mobile-stop-notify": {
-        "Stop": [
-            {
-                "type": "command",
-                "command": f"{py_cmd} ./hooks/notify_stop.py",
-                "timeout": 5,
-            }
-        ]
-    },
-    "mobile-high-risk-approval": {
-        "PreToolUse": [
-            {
-                "matcher": "run_command",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": f"{py_cmd} ./hooks/remote_approval.py",
-                        "timeout": 65,
-                    }
-                ],
-            }
-        ]
-    },
-}
+hooks_data = json.loads(hooks_example.read_text(encoding="utf-8"))
+for group in hooks_data.values():
+    for entries in group.values():
+        for entry in entries:
+            if isinstance(entry.get("command"), str):
+                entry["command"] = entry["command"].replace("/usr/bin/env python3", py_cmd)
+            for sub in entry.get("hooks", []):
+                if isinstance(sub.get("command"), str):
+                    sub["command"] = sub["command"].replace("/usr/bin/env python3", py_cmd)
 hooks_path.write_text(json.dumps(hooks_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 # 5.3 skills/mobile-remote/SKILL.md

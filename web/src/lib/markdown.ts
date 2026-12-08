@@ -114,14 +114,12 @@ export function extractReplyMedia(md: string): ExtractedReplyMedia[] {
   return items;
 }
 
-/**
- * Render Markdown to sanitized HTML with:
- * - Per-code-block language header & one-tap Copy button
- * - Compact inline local `file://` chips (Text / HTML / Image / Video / PDF / Audio)
- *   so prose paragraphs never break around tall media blocks
- */
-export function renderSafeMarkdown(md: string, lang: Lang = getActiveLang()): string {
-  if (!md) return "";
+const rendererCache = new Map<Lang, InstanceType<typeof marked.Renderer>>();
+
+function getRenderer(lang: Lang): InstanceType<typeof marked.Renderer> {
+  const cached = rendererCache.get(lang);
+  if (cached) return cached;
+
   const copyLabel = escapeHtml(translate("md.copy", undefined, lang));
   const defaultDocLabel = translate("md.doc_default", undefined, lang);
   const renderer = new marked.Renderer();
@@ -130,12 +128,11 @@ export function renderSafeMarkdown(md: string, lang: Lang = getActiveLang()): st
   renderer.code = ({ text, lang: codeLang }) => {
     const cleanLang = (codeLang || "").trim().split(/\s+/)[0] || "text";
     const escapedCode = escapeHtml(text || "");
-    const encodedRaw = encodeURIComponent(text || "");
     return (
       `<div class="agy-code-wrap">` +
       `<div class="agy-code-head">` +
       `<span class="agy-code-lang">${escapeHtml(cleanLang)}</span>` +
-      `<button type="button" class="agy-code-copy-btn" data-copy-code="${encodedRaw}">${copyLabel}</button>` +
+      `<button type="button" class="agy-code-copy-btn" data-copy-code="1">${copyLabel}</button>` +
       `</div>` +
       `<pre><code>${escapedCode}</code></pre>` +
       `</div>`
@@ -190,7 +187,19 @@ export function renderSafeMarkdown(md: string, lang: Lang = getActiveLang()): st
     return `<a href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer"${tAttr}>${label}</a>`;
   };
 
-  const out = marked.parse(md, { renderer });
+  rendererCache.set(lang, renderer);
+  return renderer;
+}
+
+/**
+ * Render Markdown to sanitized HTML with:
+ * - Per-code-block language header & one-tap Copy button
+ * - Compact inline local `file://` chips (Text / HTML / Image / Video / PDF / Audio)
+ *   so prose paragraphs never break around tall media blocks
+ */
+export function renderSafeMarkdown(md: string, lang: Lang = getActiveLang()): string {
+  if (!md) return "";
+  const out = marked.parse(md, { renderer: getRenderer(lang) });
   if (typeof out !== "string") return "";
   // Wrap every table in a dedicated horizontal scroll container so it never widens the page
   return out

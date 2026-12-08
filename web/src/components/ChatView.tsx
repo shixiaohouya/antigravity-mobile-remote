@@ -32,6 +32,7 @@ import type {
   ModifiedFile,
   SkillItem,
   StepAttachment,
+  StepsPayload,
   TranscriptStep,
   UploadedAttachment,
 } from "../types";
@@ -58,6 +59,7 @@ import {
   LiveProgressCard,
   type MergedTurn,
 } from "./ChatTurnItem";
+import { isNoiseTool } from "../lib/stepTrace";
 import type { LightboxImageItem } from "./ImageLightbox";
 import { ContextPopover } from "./ContextPopover";
 import { lazyWithChunkRetry, SheetErrorBoundary } from "../lib/lazyRetry";
@@ -125,51 +127,223 @@ function summarizeToolCall(name: string, args: Record<string, unknown>): string 
   return name;
 }
 
-/** Merge raw transcript steps into clean readable User / Assistant conversation turns. */
-function buildDisplayTurns(steps: TranscriptStep[]): MergedTurn[] {
+const SLIM_STEPS_OPTS = { slim: true, includeThinking: false } as const;
+const OLDER_HISTORY_PAGE_SIZE = 80;
+const EMPTY_STRS: string[] = [];
+const EMPTY_NUMS: number[] = [];
+const EMPTY_ATTS: StepAttachment[] = [];
+const EMPTY_TOOLS: { name: string; summary: string }[] = [];
+
+function isDoneStepStatus(status: string | undefined): boolean {
+  const normalized = (status || "").trim().toUpperCase();
+  return normalized === "DONE" || normalized === "STEP_STATUS_DONE";
+}
+
+function sameStringArray(a: string[], b: string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameNumberArray(a: number[] | undefined, b: number[] | undefined): boolean {
+  const aa = a && a.length > 0 ? a : EMPTY_NUMS;
+  const bb = b && b.length > 0 ? b : EMPTY_NUMS;
+  if (aa === bb) return true;
+  if (aa.length !== bb.length) return false;
+  for (let i = 0; i < aa.length; i += 1) {
+    if (aa[i] !== bb[i]) return false;
+  }
+  return true;
+}
+
+function sameToolCalls(
+  a: { name: string; summary: string }[],
+  b: { name: string; summary: string }[]
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i].name !== b[i].name || a[i].summary !== b[i].summary) return false;
+  }
+  return true;
+}
+
+function sameAttachments(a: StepAttachment[], b: StepAttachment[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (
+      a[i].path !== b[i].path ||
+      a[i].filename !== b[i].filename ||
+      a[i].mime_type !== b[i].mime_type ||
+      a[i].is_image !== b[i].is_image
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isSameMergedTurn(a: MergedTurn, b: MergedTurn): boolean {
+  return (
+    a.id === b.id &&
+    a.kind === b.kind &&
+    a.origin === b.origin &&
+    a.content === b.content &&
+    a.model === b.model &&
+    a.createdAt === b.createdAt &&
+    sameStringArray(a.media, b.media) &&
+    sameAttachments(a.attachments, b.attachments) &&
+    sameStringArray(a.thinkingParts, b.thinkingParts) &&
+    sameNumberArray(a.thinkingStepIndices, b.thinkingStepIndices) &&
+    sameToolCalls(a.toolCalls, b.toolCalls) &&
+    sameStringArray(a.progressNotes, b.progressNotes) &&
+    a.hiddenNoiseCount === b.hiddenNoiseCount
+  );
+}
+
+function isSameStepShallow(a: TranscriptStep, b: TranscriptStep): boolean {
+  if (a === b) return true;
+  if (
+    a.step_index !== b.step_index ||
+    a.kind !== b.kind ||
+    a.origin !== b.origin ||
+    a.subtype !== b.subtype ||
+    a.status !== b.status ||
+    a.created_at !== b.created_at ||
+    a.content !== b.content ||
+    a.model !== b.model ||
+    a.thinking !== b.thinking ||
+    Boolean(a.has_thinking) !== Boolean(b.has_thinking)
+  ) {
+    return false;
+  }
+  const aTcs = a.tool_calls || [];
+  const bTcs = b.tool_calls || [];
+  if (aTcs.length !== bTcs.length) return false;
+  for (let i = 0; i < aTcs.length; i += 1) {
+    if (aTcs[i].name !== bTcs[i].name || aTcs[i].summary !== bTcs[i].summary) {
+      return false;
+    }
+    if (
+      aTcs[i].summary === undefined &&
+      bTcs[i].summary === undefined &&
+      aTcs[i].args !== bTcs[i].args
+    ) {
+      return false;
+    }
+  }
+  const aAtts = a.attachments || EMPTY_ATTS;
+  const bAtts = b.attachments || EMPTY_ATTS;
+  if (!sameAttachments(aAtts, bAtts)) return false;
+  const aMedia = a.media || EMPTY_STRS;
+  const bMedia = b.media || EMPTY_STRS;
+  return sameStringArray(aMedia, bMedia);
+}
+
+/** Merge raw transcript steps into one clean Assistant card per user turn (folding intermediate progress & filtering noise tools). */
+function buildDisplayTurns(steps: TranscriptStep[], prevTurns: MergedTurn[] = []): MergedTurn[] {
+  const prevById = prevTurns.length > 0 ? new Map<string, MergedTurn>() : null;
+  if (prevById) {
+    for (const pt of prevTurns) {
+      prevById.set(pt.id, pt);
+    }
+  }
+
   const turns: MergedTurn[] = [];
   let pendingThinking: string[] = [];
+  let pendingThinkingIndices: number[] = [];
   let pendingTools: { name: string; summary: string }[] = [];
+  let pendingProgressNotes: string[] = [];
+  let pendingHiddenNoise = 0;
+  let pendingContent = "";
+  let pendingContentStepIndex = -1;
   let pendingModel: string | null = null;
   let pendingCreatedAt = "";
+  let pendingFirstStepIndex = -1;
 
-  function flushPendingAssistantOnly() {
-    if (pendingThinking.length === 0 && pendingTools.length === 0) return;
-    turns.push({
-      id: `trace-${turns.length}-${pendingCreatedAt}`,
+  function pushShared(candidate: MergedTurn) {
+    const prev = prevById?.get(candidate.id);
+    turns.push(prev && isSameMergedTurn(prev, candidate) ? prev : candidate);
+  }
+
+  function flushAssistantRound() {
+    if (
+      !pendingContent &&
+      pendingThinking.length === 0 &&
+      pendingThinkingIndices.length === 0 &&
+      pendingTools.length === 0 &&
+      pendingProgressNotes.length === 0
+    ) {
+      pendingHiddenNoise = 0;
+      pendingModel = null;
+      pendingCreatedAt = "";
+      pendingFirstStepIndex = -1;
+      pendingContentStepIndex = -1;
+      return;
+    }
+    const id = pendingContent
+      ? `a-${pendingContentStepIndex >= 0 ? pendingContentStepIndex : turns.length}`
+      : `trace-${pendingFirstStepIndex >= 0 ? pendingFirstStepIndex : turns.length}`;
+    pushShared({
+      id,
       kind: "assistant",
-      content: "",
-      media: [],
-      attachments: [],
-      thinkingParts: pendingThinking,
-      toolCalls: pendingTools,
+      content: pendingContent,
+      media: EMPTY_STRS,
+      attachments: EMPTY_ATTS,
+      thinkingParts: pendingThinking.length > 0 ? pendingThinking : EMPTY_STRS,
+      thinkingStepIndices:
+        pendingThinkingIndices.length > 0 ? pendingThinkingIndices : EMPTY_NUMS,
+      toolCalls: pendingTools.length > 0 ? pendingTools : EMPTY_TOOLS,
+      progressNotes: pendingProgressNotes.length > 0 ? pendingProgressNotes : EMPTY_STRS,
+      hiddenNoiseCount: pendingHiddenNoise,
       model: pendingModel,
       createdAt: pendingCreatedAt,
     });
     pendingThinking = [];
+    pendingThinkingIndices = [];
     pendingTools = [];
+    pendingProgressNotes = [];
+    pendingHiddenNoise = 0;
+    pendingContent = "";
+    pendingContentStepIndex = -1;
     pendingModel = null;
     pendingCreatedAt = "";
+    pendingFirstStepIndex = -1;
   }
 
   for (const s of steps) {
     if (s.kind === "user") {
-      flushPendingAssistantOnly();
-      const fallbackAtts: StepAttachment[] = (s.media || []).map((mp) => ({
-        filename: mp.split("/").pop() || "file",
-        mime_type: /\.(png|jpe?g|webp|gif|bmp|heic)$/i.test(mp) ? "image/png" : "application/octet-stream",
-        path: mp,
-        is_image: /\.(png|jpe?g|webp|gif|bmp|heic)$/i.test(mp),
-      }));
-      turns.push({
+      flushAssistantRound();
+      const rawMedia = s.media && s.media.length > 0 ? s.media : EMPTY_STRS;
+      const resolvedAtts: StepAttachment[] =
+        s.attachments && s.attachments.length > 0
+          ? s.attachments
+          : rawMedia.length > 0
+          ? rawMedia.map((mp) => ({
+              filename: mp.split("/").pop() || "file",
+              mime_type: /\.(png|jpe?g|webp|gif|bmp|heic)$/i.test(mp)
+                ? "image/png"
+                : "application/octet-stream",
+              path: mp,
+              is_image: /\.(png|jpe?g|webp|gif|bmp|heic)$/i.test(mp),
+            }))
+          : EMPTY_ATTS;
+      pushShared({
         id: `u-${s.step_index}`,
         kind: "user",
         origin: s.origin,
         content: s.content,
-        media: s.media || [],
-        attachments: s.attachments && s.attachments.length > 0 ? s.attachments : fallbackAtts,
-        thinkingParts: [],
-        toolCalls: [],
+        media: rawMedia,
+        attachments: resolvedAtts,
+        thinkingParts: EMPTY_STRS,
+        thinkingStepIndices: EMPTY_NUMS,
+        toolCalls: EMPTY_TOOLS,
+        progressNotes: EMPTY_STRS,
+        hiddenNoiseCount: 0,
         createdAt: s.created_at,
       });
       continue;
@@ -178,51 +352,71 @@ function buildDisplayTurns(steps: TranscriptStep[]): MergedTurn[] {
     if (s.kind === "assistant") {
       if (s.model) pendingModel = s.model;
       if (!pendingCreatedAt) pendingCreatedAt = s.created_at;
-      if (s.thinking?.trim()) pendingThinking.push(s.thinking.trim());
+      if (pendingFirstStepIndex < 0) pendingFirstStepIndex = s.step_index;
+      const trimmedThinking = s.thinking?.trim();
+      if (trimmedThinking) {
+        pendingThinking.push(trimmedThinking);
+      } else if (s.has_thinking && s.thinking === undefined) {
+        pendingThinkingIndices.push(s.step_index);
+      }
       if (s.tool_calls?.length) {
         for (const tc of s.tool_calls) {
+          if (isNoiseTool(tc.name)) {
+            pendingHiddenNoise += 1;
+            continue;
+          }
+          const summary =
+            typeof tc.summary === "string" && tc.summary.length > 0
+              ? tc.summary
+              : summarizeToolCall(tc.name, tc.args || {});
           pendingTools.push({
             name: tc.name,
-            summary: summarizeToolCall(tc.name, tc.args || {}),
+            summary,
           });
         }
       }
-      if (s.content?.trim()) {
-        turns.push({
-          id: `a-${s.step_index}`,
-          kind: "assistant",
-          content: s.content.trim(),
-          media: [],
-          attachments: [],
-          thinkingParts: pendingThinking,
-          toolCalls: pendingTools,
-          model: s.model || pendingModel,
-          createdAt: s.created_at,
-        });
-        pendingThinking = [];
-        pendingTools = [];
-        pendingModel = null;
-        pendingCreatedAt = "";
+      const trimmedContent = s.content?.trim();
+      if (trimmedContent) {
+        if (pendingContent) {
+          pendingProgressNotes.push(pendingContent);
+        }
+        pendingContent = trimmedContent;
+        pendingContentStepIndex = s.step_index;
+        if (s.created_at) pendingCreatedAt = s.created_at;
       }
       continue;
     }
 
     if (s.kind === "system" && s.subtype === "error_message" && s.content?.trim()) {
-      flushPendingAssistantOnly();
-      turns.push({
+      flushAssistantRound();
+      pushShared({
         id: `sys-${s.step_index}`,
         kind: "system",
         content: s.content.trim(),
-        media: [],
-        attachments: [],
-        thinkingParts: [],
-        toolCalls: [],
+        media: EMPTY_STRS,
+        attachments: EMPTY_ATTS,
+        thinkingParts: EMPTY_STRS,
+        thinkingStepIndices: EMPTY_NUMS,
+        toolCalls: EMPTY_TOOLS,
+        progressNotes: EMPTY_STRS,
+        hiddenNoiseCount: 0,
         createdAt: s.created_at,
       });
     }
   }
 
-  flushPendingAssistantOnly();
+  flushAssistantRound();
+
+  if (turns.length === prevTurns.length) {
+    let allIdentical = true;
+    for (let i = 0; i < turns.length; i += 1) {
+      if (turns[i] !== prevTurns[i]) {
+        allIdentical = false;
+        break;
+      }
+    }
+    if (allIdentical) return prevTurns;
+  }
   return turns;
 }
 
@@ -268,6 +462,8 @@ export function ChatView({
   } | null>(null);
   const conversationImagesRef = useRef<LightboxImageItem[]>([]);
   const [expandedTraces, setExpandedTraces] = useState<Record<string, boolean>>({});
+  const [loadingThinkingTurns, setLoadingThinkingTurns] = useState<Record<string, boolean>>({});
+  const [thinkingErrorTurns, setThinkingErrorTurns] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string>("");
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [composerFocused, setComposerFocused] = useState(false);
@@ -281,8 +477,7 @@ export function ChatView({
   const [selectedModelId, setSelectedModelId] = useState<string>("");
   const modelsLoadedRef = useRef(false);
   const [activeSubagents, setActiveSubagents] = useState<ActiveSubagentItem[]>([]);
-  const [totalRawSteps, setTotalRawSteps] = useState(0);
-  const [historyLimit, setHistoryLimit] = useState(60);
+  const [hasMoreBefore, setHasMoreBefore] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const skillsLoadedRef = useRef(false);
   const [docPreview, setDocPreview] = useState<{ path: string; title: string } | null>(null);
@@ -393,6 +588,19 @@ export function ChatView({
   const latestStepRef = useRef<number>(-1);
   const stepsRef = useRef<TranscriptStep[]>([]);
   const draftRef = useRef<string>("");
+  const draftHydratedRef = useRef<boolean>(false);
+  const runStateRef = useRef<string>(conversation.run_state);
+  const contextRef = useRef<ContextMetrics | null>(
+    (conversation.context as ContextMetrics) || null
+  );
+  const modifiedFilesRef = useRef<ModifiedFile[]>(conversation.modified_files || []);
+  const streamStateRef = useRef<ConnectionState>("connected");
+  const activeCidRef = useRef<string>(conversation.id);
+  const loadingThinkingStepsRef = useRef<Set<number>>(new Set());
+  const hydratedThinkingRef = useRef<Map<number, string>>(new Map());
+  const prevTurnsRef = useRef<MergedTurn[]>([]);
+  const prevTurnsCidRef = useRef<string>(conversation.id);
+  const postSendTimerRef = useRef<number | null>(null);
   const nearBottomRef = useRef<boolean>(true);
   const openingSnapRef = useRef<boolean>(true);
   const conn = detectConnectionKind(lang);
@@ -408,6 +616,22 @@ export function ChatView({
   useEffect(() => {
     draftRef.current = draft;
   }, [draft]);
+
+  useEffect(() => {
+    runStateRef.current = runState;
+  }, [runState]);
+
+  useEffect(() => {
+    contextRef.current = context;
+  }, [context]);
+
+  useEffect(() => {
+    modifiedFilesRef.current = modifiedFiles;
+  }, [modifiedFiles]);
+
+  useEffect(() => {
+    streamStateRef.current = streamState;
+  }, [streamState]);
 
   useEffect(() => {
     setRenameDraft(conversation.title);
@@ -453,6 +677,12 @@ export function ChatView({
     setStopping(false);
     setChatSearchQuery("");
     setChatSearchIdx(0);
+    setHasMoreBefore(false);
+    setExpandedTraces({});
+    setLoadingThinkingTurns({});
+    setThinkingErrorTurns({});
+    loadingThinkingStepsRef.current.clear();
+    hydratedThinkingRef.current.clear();
     lastAutoJumpedQueryRef.current = "";
   }, [conversation.id]);
 
@@ -506,39 +736,120 @@ export function ChatView({
     });
   }, []);
 
-  const mergeIncoming = useCallback(
-    (incoming: {
-      steps: TranscriptStep[];
-      latest_step_index: number;
-      run_state: string;
-      context: ContextMetrics;
-      modified_files: ModifiedFile[];
-      live_activity?: LiveActivity | null;
-      active_subagents?: ActiveSubagentItem[];
-    }) => {
-      let nextSteps = stepsRef.current;
-      if (incoming.steps.length > 0) {
-        const byIndex = new Map<number, TranscriptStep>();
-        for (const s of nextSteps) byIndex.set(s.step_index, s);
-        for (const s of incoming.steps) byIndex.set(s.step_index, s);
-        nextSteps = Array.from(byIndex.values()).sort((a, b) => a.step_index - b.step_index);
-        setSteps(nextSteps);
+  const mergeStepsPreservingThinking = useCallback(
+    (
+      baseSteps: TranscriptStep[],
+      incomingSteps: TranscriptStep[],
+      fromStream = false
+    ) => {
+      if (incomingSteps.length === 0) {
+        return { nextSteps: baseSteps, changed: false };
+      }
+      const byIndex = new Map<number, TranscriptStep>();
+      for (const s of baseSteps) {
+        byIndex.set(s.step_index, s);
+      }
+      let changed = false;
+      for (const raw of incomingSteps) {
+        const prev = byIndex.get(raw.step_index);
+        let candidate = raw;
+        // Protect completed & full-hydrated steps against stale or truncated concurrent SSE frames
+        if (fromStream && prev && prev.kind === candidate.kind) {
+          const prevDone = isDoneStepStatus(prev.status);
+          const candDone = isDoneStepStatus(candidate.status);
+          if (prevDone && !candDone) {
+            continue;
+          }
+          const keepPrevContent =
+            (prev.content?.length || 0) > (candidate.content?.length || 0);
+          const keepPrevAttachments =
+            (prev.attachments?.length || 0) > (candidate.attachments?.length || 0);
+          if (keepPrevContent || keepPrevAttachments) {
+            candidate = {
+              ...candidate,
+              content: keepPrevContent ? prev.content : candidate.content,
+              attachments: keepPrevAttachments ? prev.attachments : candidate.attachments,
+            };
+          }
+        }
+        if (raw.kind === "assistant" && raw.thinking === undefined) {
+          const cachedThinking = hydratedThinkingRef.current.get(raw.step_index);
+          if (cachedThinking !== undefined) {
+            candidate = {
+              ...candidate,
+              thinking: cachedThinking,
+              has_thinking: Boolean(cachedThinking.trim()),
+            };
+          } else if (prev && prev.thinking !== undefined) {
+            candidate = {
+              ...candidate,
+              thinking: prev.thinking,
+              has_thinking: Boolean(prev.thinking.trim()),
+            };
+          }
+        } else if (raw.kind === "assistant" && raw.thinking !== undefined) {
+          hydratedThinkingRef.current.set(raw.step_index, raw.thinking);
+        }
+        if (prev && isSameStepShallow(prev, candidate)) {
+          continue;
+        }
+        byIndex.set(raw.step_index, candidate);
+        changed = true;
+      }
+      if (!changed) {
+        return { nextSteps: baseSteps, changed: false };
+      }
+      const nextSteps = Array.from(byIndex.values()).sort(
+        (a, b) => a.step_index - b.step_index
+      );
+      return { nextSteps, changed: true };
+    },
+    []
+  );
 
+  const mergeIncoming = useCallback(
+    (
+      incoming: Omit<StepsPayload, "conversation_id"> & { conversation_id?: string },
+      fromStream = false
+    ) => {
+      const { nextSteps, changed: stepsChanged } = mergeStepsPreservingThinking(
+        stepsRef.current,
+        incoming.steps,
+        fromStream
+      );
+      if (stepsChanged) {
+        stepsRef.current = nextSteps;
+        setSteps(nextSteps);
+      }
+
+      if (incoming.steps.length > 0) {
         // Retire any optimistic bubbles once the real user step lands in transcript.jsonl
         const maxIncomingUserIdx = incoming.steps
           .filter((s) => s.kind === "user")
           .reduce((mx, s) => Math.max(mx, s.step_index), -1);
         if (maxIncomingUserIdx >= 0) {
-          setPendingMessages((prev) =>
-            prev.filter((pm) => pm.status === "failed" || pm.baselineStepIndex >= maxIncomingUserIdx)
-          );
+          setPendingMessages((prev) => {
+            const filtered = prev.filter(
+              (pm) => pm.status === "failed" || pm.baselineStepIndex >= maxIncomingUserIdx
+            );
+            return filtered.length === prev.length ? prev : filtered;
+          });
         }
       }
 
-      const nextLatest = Math.max(latestStepRef.current, incoming.latest_step_index);
-      latestStepRef.current = nextLatest;
-      setLatestStepIndex(nextLatest);
-      setRunState(incoming.run_state);
+      const prevLatest = latestStepRef.current;
+      const nextLatest = Math.max(prevLatest, incoming.latest_step_index);
+      if (nextLatest !== prevLatest) {
+        latestStepRef.current = nextLatest;
+        setLatestStepIndex(nextLatest);
+      }
+
+      const prevRunState = runStateRef.current;
+      if (incoming.run_state !== prevRunState) {
+        runStateRef.current = incoming.run_state;
+        setRunState(incoming.run_state);
+      }
+
       if (
         incoming.run_state === "RUN_STATE_RUNNING" ||
         incoming.run_state === "RUN_STATE_CANCELLING"
@@ -553,53 +864,95 @@ export function ChatView({
       if (incoming.active_subagents !== undefined) {
         setActiveSubagents(incoming.active_subagents || []);
       }
+
+      const prevContext = contextRef.current;
+      const nextContext = incoming.context ?? prevContext;
       if (incoming.context) {
+        contextRef.current = incoming.context;
         setContext(incoming.context);
         if (incoming.context.model) {
           setSelectedModelId((cur) => (cur && cur === incoming.context.model ? "" : cur));
         }
       }
-      if (incoming.modified_files) setModifiedFiles(incoming.modified_files);
+
+      // Slim SSE deltas omit modified_files (or may send null) when unchanged: strictly preserve existing list!
+      const hasIncomingModFiles = Array.isArray(incoming.modified_files);
+      const nextModifiedFiles = hasIncomingModFiles
+        ? incoming.modified_files!
+        : modifiedFilesRef.current;
+      if (hasIncomingModFiles) {
+        modifiedFilesRef.current = nextModifiedFiles;
+        setModifiedFiles(nextModifiedFiles);
+      }
 
       onMetaUpdated(conversation.id, {
         run_state: incoming.run_state,
         context: incoming.context,
-        modified_files: incoming.modified_files,
+        modified_files: hasIncomingModFiles ? nextModifiedFiles : undefined,
       });
 
-      mirrorCache.saveThread({
-        conversationId: conversation.id,
-        steps: nextSteps,
-        latestStepIndex: nextLatest,
-        runState: incoming.run_state,
-        context: incoming.context,
-        modifiedFiles: incoming.modified_files || [],
-        draft: draftRef.current,
-        scrollTop: scrollRef.current?.scrollTop || 0,
-        updatedAt: Date.now(),
-      });
+      if (
+        stepsChanged ||
+        nextLatest !== prevLatest ||
+        incoming.run_state !== prevRunState ||
+        hasIncomingModFiles ||
+        nextContext !== prevContext
+      ) {
+        mirrorCache.saveThread({
+          conversationId: conversation.id,
+          steps: nextSteps,
+          latestStepIndex: nextLatest,
+          runState: incoming.run_state,
+          context: nextContext,
+          modifiedFiles: nextModifiedFiles,
+          updatedAt: Date.now(),
+        });
+      }
 
-      if (incoming.steps.length > 0 && nearBottomRef.current) {
+      if (stepsChanged && nearBottomRef.current) {
         requestAnimationFrame(() => scrollToBottom(true));
       }
     },
-    [conversation.id, onMetaUpdated, scrollToBottom]
+    [conversation.id, mergeStepsPreservingThinking, onMetaUpdated, scrollToBottom]
   );
 
   const syncIncremental = useCallback(
-    async (forceFull = false, customLimit?: number) => {
+    async (
+      forceFull = false,
+      customLimit?: number,
+      prefetchedPromise?: Promise<StepsPayload> | null
+    ) => {
+      const cid = conversation.id;
       setSyncing(true);
       try {
         const cursor = forceFull ? -1 : latestStepRef.current;
         const limit = customLimit ?? (cursor < 0 ? 60 : 200);
-        const prefetched = !forceFull
-          ? api.consumePrefetchedSteps(conversation.id, cursor, true, limit)
-          : null;
-        const payload = prefetched
-          ? await prefetched
-          : await api.getSteps(conversation.id, cursor, true, limit);
-        if (typeof payload.total_raw_steps === "number") {
-          setTotalRawSteps(payload.total_raw_steps);
+        const prefetched =
+          prefetchedPromise !== undefined
+            ? prefetchedPromise
+            : !forceFull
+            ? api.consumePrefetchedSteps(cid, cursor, true, limit, SLIM_STEPS_OPTS)
+            : null;
+        let payload: StepsPayload;
+        if (prefetched) {
+          try {
+            payload = await prefetched;
+          } catch (err: unknown) {
+            if (err instanceof ApiError && err.status === 401) throw err;
+            payload = await api.getSteps(cid, cursor, true, limit, {
+              ...SLIM_STEPS_OPTS,
+              markRead: true,
+            });
+          }
+        } else {
+          payload = await api.getSteps(cid, cursor, true, limit, {
+            ...SLIM_STEPS_OPTS,
+            markRead: true,
+          });
+        }
+        if (activeCidRef.current !== cid) return;
+        if (cursor < 0) {
+          setHasMoreBefore(Boolean(payload.has_more_before));
         }
         if (forceFull) {
           stepsRef.current = [];
@@ -611,7 +964,9 @@ export function ChatView({
           onAuthExpired();
         }
       } finally {
-        setSyncing(false);
+        if (activeCidRef.current === cid) {
+          setSyncing(false);
+        }
       }
     },
     [conversation.id, mergeIncoming, onAuthExpired]
@@ -619,30 +974,63 @@ export function ChatView({
 
   async function handleLoadOlderHistory() {
     if (loadingOlder) return;
-    const nextLimit = historyLimit < 240 ? 240 : historyLimit + 300;
-    const el = scrollRef.current;
-    const prevScrollHeight = el ? el.scrollHeight : 0;
-    const prevScrollTop = el ? el.scrollTop : 0;
+    const minStepIndex = stepsRef.current[0]?.step_index;
+    if (minStepIndex === undefined || minStepIndex <= 0) {
+      setHasMoreBefore(false);
+      return;
+    }
+    const cid = conversation.id;
     setLoadingOlder(true);
     openingSnapRef.current = false;
     nearBottomRef.current = false;
     try {
-      const payload = await api.getSteps(conversation.id, -1, true, nextLimit);
-      if (typeof payload.total_raw_steps === "number") {
-        setTotalRawSteps(payload.total_raw_steps);
-      }
-      setHistoryLimit(nextLimit);
-      mergeIncoming(payload);
-      requestAnimationFrame(() => {
-        if (scrollRef.current) {
-          const delta = scrollRef.current.scrollHeight - prevScrollHeight;
-          scrollRef.current.scrollTop = Math.max(0, prevScrollTop + delta);
-        }
+      const payload = await api.getSteps(cid, -1, true, OLDER_HISTORY_PAGE_SIZE, {
+        beforeStep: minStepIndex,
+        slim: true,
+        includeThinking: false,
+        markRead: false,
       });
-    } catch {
-      onToast(t("chat.load_older_failed"));
+      if (activeCidRef.current !== cid) return;
+      const olderSteps = payload.steps || [];
+      setHasMoreBefore(Boolean(payload.has_more_before) && olderSteps.length > 0);
+      // Prepend strictly without jumping latestStepRef forward past unseen live tail steps
+      const { nextSteps, changed } = mergeStepsPreservingThinking(
+        stepsRef.current,
+        olderSteps
+      );
+      if (changed) {
+        // Sample scroll metrics right before committing prepended nodes to avoid mid-flight drift
+        const el = scrollRef.current;
+        const prevScrollHeight = el ? el.scrollHeight : 0;
+        const prevScrollTop = el ? el.scrollTop : 0;
+        stepsRef.current = nextSteps;
+        setSteps(nextSteps);
+        mirrorCache.saveThread({
+          conversationId: cid,
+          steps: nextSteps,
+          latestStepIndex: latestStepRef.current,
+          runState: runStateRef.current,
+          context: contextRef.current,
+          modifiedFiles: modifiedFilesRef.current,
+          updatedAt: Date.now(),
+        });
+        requestAnimationFrame(() => {
+          if (scrollRef.current) {
+            const delta = scrollRef.current.scrollHeight - prevScrollHeight;
+            scrollRef.current.scrollTop = Math.max(0, prevScrollTop + delta);
+          }
+        });
+      }
+    } catch (err: unknown) {
+      if (err instanceof ApiError && err.status === 401) {
+        onAuthExpired();
+      } else {
+        onToast(t("chat.load_older_failed"));
+      }
     } finally {
-      setLoadingOlder(false);
+      if (activeCidRef.current === cid) {
+        setLoadingOlder(false);
+      }
     }
   }
 
@@ -657,48 +1045,85 @@ export function ChatView({
     });
   }, []);
 
-  // Step 1: Hydrate INSTANTLY from IndexedDB (<50ms), jump straight to latest message, then pull delta + open SSE
+  // Step 1: Hydrate INSTANTLY from IndexedDB (<50ms), jump straight to latest message, then sync + open SSE
   useEffect(() => {
+    const cid = conversation.id;
     let cancelled = false;
     let closeSse: (() => void) | null = null;
     let lastWakeAt = Date.now();
+    activeCidRef.current = cid;
+    draftHydratedRef.current = false;
     openingSnapRef.current = true;
     nearBottomRef.current = true;
     setShowScrollBottom(false);
     setStreamState("connected");
+    streamStateRef.current = "connected";
 
     function attachSse() {
       if (cancelled || document.visibilityState !== "visible") return;
       if (closeSse) closeSse();
       closeSse = api.openStepsStream(
-        conversation.id,
+        cid,
         () => latestStepRef.current,
         (payload) => {
-          if (!cancelled) mergeIncoming(payload);
+          if (!cancelled && activeCidRef.current === cid) {
+            mergeIncoming(payload, true);
+          }
         },
         {
+          slim: true,
+          includeThinking: false,
           onStateChange: (st) => {
-            if (!cancelled) setStreamState(st);
+            if (!cancelled) {
+              streamStateRef.current = st;
+              setStreamState(st);
+            }
           },
           onReconnected: () => {
-            if (!cancelled) syncIncremental(false);
+            if (!cancelled) void syncIncremental(false);
           },
         }
       );
     }
 
     async function boot() {
-      const cached = await mirrorCache.getThread(conversation.id);
+      const cached = await mirrorCache.getThread(cid);
       if (cancelled) return;
+
+      // Migrate legacy CachedThread.draft to localStorage & strip it from IndexedDB (prevents 0-step draft resurrection)
+      const storedDraft = mirrorCache.getDraft(cid);
+      const hasLegacyDraft = Boolean(cached && cached.draft);
+      const legacyDraft = !storedDraft && cached?.draft ? cached.draft : "";
+      const initialDraft = storedDraft || legacyDraft;
+      if (legacyDraft) {
+        mirrorCache.setDraft(cid, legacyDraft);
+      }
+      if (hasLegacyDraft && cached) {
+        const { draft: _droppedDraft, ...cleanedCached } = cached;
+        void _droppedDraft;
+        mirrorCache.saveThread(cleanedCached);
+      }
+      draftRef.current = initialDraft;
+      if (initialDraft) {
+        setDraft(initialDraft);
+      }
+      draftHydratedRef.current = true;
+
       if (cached && cached.steps.length > 0) {
         stepsRef.current = cached.steps;
         latestStepRef.current = cached.latestStepIndex;
+        runStateRef.current = cached.runState;
+        if (cached.context) {
+          contextRef.current = cached.context;
+          setContext(cached.context);
+        }
+        const cachedModFiles = cached.modifiedFiles || [];
+        modifiedFilesRef.current = cachedModFiles;
         setSteps(cached.steps);
         setLatestStepIndex(cached.latestStepIndex);
         setRunState(cached.runState);
-        if (cached.context) setContext(cached.context);
-        setModifiedFiles(cached.modifiedFiles || []);
-        if (cached.draft) setDraft(cached.draft);
+        setModifiedFiles(cachedModFiles);
+        setHasMoreBefore(cached.steps[0].step_index > 0);
         // Always jump directly to the newest conversation record upon opening
         snapToBottom();
         window.setTimeout(() => {
@@ -706,9 +1131,26 @@ export function ChatView({
         }, 120);
       }
 
-      // Immediately pull delta steps only (?after_step=N)
-      await syncIncremental(false);
-      if (cancelled) return;
+      const cursor = latestStepRef.current;
+      const limit = cursor < 0 ? 60 : 200;
+      const prefetched = api.consumePrefetchedSteps(cid, cursor, true, limit, SLIM_STEPS_OPTS);
+
+      if (prefetched) {
+        // Consume single-flight touch-start prefetch first, then subscribe SSE from latest cursor (0 dup steps)
+        await syncIncremental(false, limit, prefetched);
+        if (cancelled) return;
+        attachSse();
+      } else if (cursor >= 0) {
+        // Warm cache hit without prefetch: run delta GET (with mark_read) & SSE concurrently (1 RTT, not 2!)
+        attachSse();
+        await syncIncremental(false, limit, null);
+        if (cancelled) return;
+      } else {
+        // Cold empty cache without prefetch: 1 RTT initial page (with mark_read + has_more_before), then SSE
+        await syncIncremental(false, limit, null);
+        if (cancelled) return;
+        attachSse();
+      }
 
       if (openingSnapRef.current) {
         snapToBottom();
@@ -716,12 +1158,9 @@ export function ChatView({
           if (!cancelled && openingSnapRef.current) snapToBottom();
         }, 160);
       }
-
-      // Attach live SSE stream with Wi-Fi <-> 5G seamless handoff, grace window & catch-up
-      attachSse();
     }
 
-    boot();
+    void boot();
 
     // Zero-power-drain background guard: close SSE immediately on hide; instant delta-sync + reconnect on return
     function handleVisibility() {
@@ -730,11 +1169,14 @@ export function ChatView({
           closeSse();
           closeSse = null;
         }
+        if (scrollRef.current) {
+          mirrorCache.setScrollTop(cid, scrollRef.current.scrollTop);
+        }
         return;
       }
       if (document.visibilityState === "visible") {
         lastWakeAt = Date.now();
-        syncIncremental(false);
+        void syncIncremental(false);
         attachSse();
       }
     }
@@ -743,7 +1185,7 @@ export function ChatView({
       if (!ev.persisted || document.visibilityState !== "visible") return;
       if (Date.now() - lastWakeAt < 800 && closeSse) return;
       lastWakeAt = Date.now();
-      syncIncremental(false);
+      void syncIncremental(false);
       attachSse();
     }
 
@@ -752,39 +1194,53 @@ export function ChatView({
 
     return () => {
       cancelled = true;
+      if (activeCidRef.current === cid) {
+        activeCidRef.current = "";
+      }
+      if (postSendTimerRef.current !== null) {
+        window.clearTimeout(postSendTimerRef.current);
+        postSendTimerRef.current = null;
+      }
       if (closeSse) closeSse();
       document.removeEventListener("visibilitychange", handleVisibility);
       window.removeEventListener("pageshow", handlePageShow);
-      // Persist draft + scroll position on exit
-      mirrorCache.saveThread({
-        conversationId: conversation.id,
-        steps: stepsRef.current,
-        latestStepIndex: latestStepRef.current,
-        runState,
-        context,
-        modifiedFiles,
-        draft: draftRef.current,
-        scrollTop: scrollRef.current?.scrollTop || 0,
-        updatedAt: Date.now(),
-      });
+      // Persist draft & scrollTop in lightweight localStorage (never blocks IndexedDB)
+      if (draftHydratedRef.current) {
+        if (draftRef.current) {
+          mirrorCache.setDraft(cid, draftRef.current);
+        } else {
+          mirrorCache.clearDraft(cid);
+        }
+      }
+      if (scrollRef.current) {
+        mirrorCache.setScrollTop(cid, scrollRef.current.scrollTop);
+      }
+      // Persist latest thread snapshot using fresh refs (fixes stale closure overwrite)
+      if (stepsRef.current.length > 0) {
+        mirrorCache.saveThread({
+          conversationId: cid,
+          steps: stepsRef.current,
+          latestStepIndex: latestStepRef.current,
+          runState: runStateRef.current,
+          context: contextRef.current,
+          modifiedFiles: modifiedFilesRef.current,
+          updatedAt: Date.now(),
+        });
+      }
     };
   }, [conversation.id]);
 
-  // Persist draft edits smoothly
+  // Persist draft edits solely to lightweight localStorage (zero IndexedDB full-thread rewrites!)
   useEffect(() => {
+    if (!draftHydratedRef.current) return;
+    const cid = conversation.id;
     const timer = window.setTimeout(() => {
-      mirrorCache.saveThread({
-        conversationId: conversation.id,
-        steps: stepsRef.current,
-        latestStepIndex: latestStepRef.current,
-        runState,
-        context,
-        modifiedFiles,
-        draft,
-        scrollTop: scrollRef.current?.scrollTop || 0,
-        updatedAt: Date.now(),
-      });
-    }, 350);
+      if (draft) {
+        mirrorCache.setDraft(cid, draft);
+      } else {
+        mirrorCache.clearDraft(cid);
+      }
+    }, 180);
     return () => window.clearTimeout(timer);
   }, [draft, conversation.id]);
 
@@ -813,7 +1269,15 @@ export function ChatView({
     };
   }, [composerFocused, snapToBottom]);
 
-  const turns = useMemo(() => buildDisplayTurns(steps), [steps]);
+  const turns = useMemo(() => {
+    if (prevTurnsCidRef.current !== conversation.id) {
+      prevTurnsCidRef.current = conversation.id;
+      prevTurnsRef.current = [];
+    }
+    const next = buildDisplayTurns(steps, prevTurnsRef.current);
+    prevTurnsRef.current = next;
+    return next;
+  }, [steps, conversation.id]);
   const lastUserTurnId = useMemo(() => {
     for (let i = turns.length - 1; i >= 0; i -= 1) {
       if (turns[i].kind === "user") return turns[i].id;
@@ -935,10 +1399,20 @@ export function ChatView({
         )
       );
       setRunState("RUN_STATE_RUNNING");
+      runStateRef.current = "RUN_STATE_RUNNING";
       setRunResetKey((k) => k + 1);
       nearBottomRef.current = true;
-      window.setTimeout(() => syncIncremental(false), 450);
-      window.setTimeout(() => syncIncremental(false), 1500);
+      const cid = conversation.id;
+      if (postSendTimerRef.current !== null) {
+        window.clearTimeout(postSendTimerRef.current);
+      }
+      // Rely on kqueue-pushed SSE when connected; keep one safety fallback only when SSE is reconnecting
+      postSendTimerRef.current = window.setTimeout(() => {
+        postSendTimerRef.current = null;
+        if (activeCidRef.current === cid && streamStateRef.current === "reconnecting") {
+          void syncIncremental(false);
+        }
+      }, 1500);
     } catch (err: unknown) {
       const msg = err instanceof ApiError ? err.message : t("chat.send_failed_detail");
       setPendingMessages((prev) =>
@@ -968,7 +1442,9 @@ export function ChatView({
     };
     // Instant WeChat-grade optimistic bubble (<16ms visual response)
     setPendingMessages((prev) => [...prev, optimistic]);
+    draftRef.current = "";
     setDraft("");
+    mirrorCache.clearDraft(conversation.id);
     setAttachments([]);
     setPlusMenuOpen(false);
     setComposerFocused(false);
@@ -1184,6 +1660,138 @@ export function ChatView({
   const handleToggleTrace = useCallback((turnId: string) => {
     setExpandedTraces((prev) => ({ ...prev, [turnId]: !prev[turnId] }));
   }, []);
+
+  const handleLoadThinking = useCallback(
+    async (turn: MergedTurn) => {
+      const pendingAll = turn.thinkingStepIndices || EMPTY_NUMS;
+      if (pendingAll.length === 0) return;
+      const cid = conversation.id;
+      const turnId = turn.id;
+      const toFetch = pendingAll.filter(
+        (idx) =>
+          !hydratedThinkingRef.current.has(idx) && !loadingThinkingStepsRef.current.has(idx)
+      );
+      if (toFetch.length === 0) {
+        const allHydrated = pendingAll.every((idx) => hydratedThinkingRef.current.has(idx));
+        if (allHydrated) {
+          setThinkingErrorTurns((prev) => {
+            if (!prev[turnId]) return prev;
+            const next = { ...prev };
+            delete next[turnId];
+            return next;
+          });
+        }
+        return;
+      }
+
+      for (const idx of toFetch) {
+        loadingThinkingStepsRef.current.add(idx);
+      }
+      setLoadingThinkingTurns((prev) => (prev[turnId] ? prev : { ...prev, [turnId]: true }));
+      setThinkingErrorTurns((prev) => {
+        if (!prev[turnId]) return prev;
+        const next = { ...prev };
+        delete next[turnId];
+        return next;
+      });
+
+      // Cap concurrent /thinking fetches to 4 so long merged turns don't burst mobile HTTP/2 sockets
+      const results: PromiseSettledResult<{ step_index: number; thinking: string }>[] = new Array(
+        toFetch.length
+      );
+      let fetchCursor = 0;
+      const runWorker = async () => {
+        while (fetchCursor < toFetch.length) {
+          if (activeCidRef.current !== cid) return;
+          const slot = fetchCursor;
+          fetchCursor += 1;
+          try {
+            const val = await api.getStepThinking(cid, toFetch[slot]);
+            results[slot] = { status: "fulfilled", value: val };
+          } catch (reason) {
+            results[slot] = { status: "rejected", reason };
+          }
+        }
+      };
+      const workerCount = Math.min(4, toFetch.length);
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+      if (activeCidRef.current !== cid) {
+        return;
+      }
+      for (const idx of toFetch) {
+        loadingThinkingStepsRef.current.delete(idx);
+      }
+
+      const fetched = new Map<number, string>();
+      let hadFailure = false;
+      let had401 = false;
+      for (const res of results) {
+        if (!res) continue;
+        if (res.status === "fulfilled") {
+          const text = res.value.thinking || "";
+          fetched.set(res.value.step_index, text);
+          hydratedThinkingRef.current.set(res.value.step_index, text);
+        } else {
+          hadFailure = true;
+          if (res.reason instanceof ApiError && res.reason.status === 401) {
+            had401 = true;
+          }
+        }
+      }
+
+      if (fetched.size > 0) {
+        let updated = false;
+        const nextSteps = stepsRef.current.map((s) => {
+          const text = fetched.get(s.step_index);
+          if (text === undefined) return s;
+          updated = true;
+          return {
+            ...s,
+            thinking: text,
+            has_thinking: Boolean(text.trim()),
+          };
+        });
+        if (updated) {
+          stepsRef.current = nextSteps;
+          setSteps(nextSteps);
+          mirrorCache.saveThread({
+            conversationId: cid,
+            steps: nextSteps,
+            latestStepIndex: latestStepRef.current,
+            runState: runStateRef.current,
+            context: contextRef.current,
+            modifiedFiles: modifiedFilesRef.current,
+            updatedAt: Date.now(),
+          });
+        }
+      }
+
+      const stillLoadingThisTurn = pendingAll.some((idx) =>
+        loadingThinkingStepsRef.current.has(idx)
+      );
+      if (!stillLoadingThisTurn) {
+        setLoadingThinkingTurns((prev) => {
+          if (!prev[turnId]) return prev;
+          const next = { ...prev };
+          delete next[turnId];
+          return next;
+        });
+      }
+
+      if (had401) {
+        onAuthExpired();
+      } else if (hadFailure) {
+        setThinkingErrorTurns((prev) => ({ ...prev, [turnId]: true }));
+        onToast(
+          lang === "zh"
+            ? "思考过程加载失败，可点击重试"
+            : "Failed to load reasoning — tap Retry"
+        );
+      }
+    },
+    [conversation.id, lang, onAuthExpired, onToast]
+  );
 
   const handleOpenLightboxUrl = useCallback(
     (url: string) => {
@@ -1483,7 +2091,9 @@ export function ChatView({
     };
   }, []);
 
-  const usedPct = Math.round(Number(context?.context_used_percent || 0));
+  const usedPct = Math.round(
+    Number(context?.context_used_percent ?? conversation.context_used_percent ?? 0)
+  );
   const clampedPct = Math.max(0, Math.min(100, usedPct));
   const ringCircumference = 2 * Math.PI * 5.5;
   const ringDashOffset = ringCircumference * (1 - clampedPct / 100);
@@ -1502,6 +2112,7 @@ export function ChatView({
     for (const turn of turns) {
       const hay = [
         turn.content,
+        ...turn.progressNotes,
         ...turn.toolCalls.map((tc) => tc.summary),
         ...turn.attachments.map((a) => a.filename),
       ]
@@ -1530,12 +2141,21 @@ export function ChatView({
       openingSnapRef.current = false;
       nearBottomRef.current = false;
       const targetId = matchedTurnIds[wrapped];
+      const targetTurn = turns.find((item) => item.id === targetId);
+      if (
+        targetTurn &&
+        normalizedChatSearch &&
+        !targetTurn.content.toLowerCase().includes(normalizedChatSearch) &&
+        (targetTurn.progressNotes.length > 0 || targetTurn.toolCalls.length > 0)
+      ) {
+        setExpandedTraces((prev) => (prev[targetId] ? prev : { ...prev, [targetId]: true }));
+      }
       requestAnimationFrame(() => {
         const node = turnNodesRef.current.get(targetId);
         node?.scrollIntoView({ behavior: "smooth", block: "center" });
       });
     },
-    [matchedTurnIds]
+    [matchedTurnIds, turns, normalizedChatSearch]
   );
 
   useEffect(() => {
@@ -1551,11 +2171,19 @@ export function ChatView({
     openingSnapRef.current = false;
     nearBottomRef.current = false;
     const targetId = matchedTurnIds[matchedTurnIds.length - 1];
+    const targetTurn = turns.find((item) => item.id === targetId);
+    if (
+      targetTurn &&
+      !targetTurn.content.toLowerCase().includes(normalizedChatSearch) &&
+      (targetTurn.progressNotes.length > 0 || targetTurn.toolCalls.length > 0)
+    ) {
+      setExpandedTraces((prev) => (prev[targetId] ? prev : { ...prev, [targetId]: true }));
+    }
     requestAnimationFrame(() => {
       const node = turnNodesRef.current.get(targetId);
       node?.scrollIntoView({ behavior: "smooth", block: "center" });
     });
-  }, [normalizedChatSearch, matchedTurnIds]);
+  }, [normalizedChatSearch, matchedTurnIds, turns]);
   const activeModelId = context?.model || conversation.model || "";
   const effectiveModelId = selectedModelId || activeModelId;
   const matchedModelLabel = models.find((m) => m.id === effectiveModelId)?.label;
@@ -1854,7 +2482,7 @@ export function ChatView({
         onScroll={handleScroll}
         className="flex-1 min-w-0 w-full overflow-y-auto overflow-x-hidden touch-pan-y px-3.5 pt-2.5 pb-5 space-y-3.5"
       >
-        {turns.length > 0 && steps.length > 0 && steps[0].step_index > 0 && (
+        {turns.length > 0 && steps.length > 0 && hasMoreBefore && (
           <div className="flex justify-center pt-0.5">
             <button
               type="button"
@@ -1870,8 +2498,8 @@ export function ChatView({
               ) : (
                 <>
                   {t("chat.load_older")}
-                  {totalRawSteps > steps.length
-                    ? t("chat.load_older_count", { count: totalRawSteps - steps.length })
+                  {steps[0].step_index > 0
+                    ? t("chat.load_older_count", { count: steps[0].step_index })
                     : ""}
                 </>
               )}
@@ -1919,12 +2547,15 @@ export function ChatView({
                 conversationId={conversation.id}
                 projectId={conversation.project_id || undefined}
                 traceOpen={Boolean(expandedTraces[turn.id])}
+                thinkingLoading={Boolean(loadingThinkingTurns[turn.id])}
+                thinkingError={Boolean(thinkingErrorTurns[turn.id])}
                 isCopied={copiedId === turn.id}
                 virtualized={!normalizedChatSearch && idx < turns.length - 8}
                 searchState={searchState}
                 canStopAndReedit={isBusyTurn && turn.id === lastUserTurnId}
                 registerTurnNode={registerTurnNode}
                 onToggleTrace={handleToggleTrace}
+                onLoadThinking={handleLoadThinking}
                 onOpenPreview={openLocalPreview}
                 onOpenLightbox={handleOpenLightboxUrl}
                 onCopyDoc={handleCopyLocalDoc}
