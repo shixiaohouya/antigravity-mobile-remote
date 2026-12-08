@@ -34,6 +34,12 @@ import { ApprovalModal } from "./components/ApprovalModal";
 import { FaceIdLockScreen } from "./components/FaceIdLockScreen";
 import { DynamicIslandToast } from "./components/DynamicIslandToast";
 import { lazyWithChunkRetry, SheetErrorBoundary } from "./lib/lazyRetry";
+import { useBackHandler } from "./lib/backStack";
+import {
+  isAndroidDevice,
+  isLowEndAndroid,
+  type BeforeInstallPromptEvent,
+} from "./lib/platform";
 
 const LazyNewChatSheet = lazyWithChunkRetry(() =>
   import("./components/NewChatSheet").then((m) => ({ default: m.NewChatSheet }))
@@ -147,6 +153,7 @@ export default function App() {
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [connectionState, setConnectionState] = useState<ConnectionState>("connected");
   const [pushEnabled, setPushEnabled] = useState(false);
   const [pushBusy, setPushBusy] = useState(false);
@@ -274,17 +281,57 @@ export default function App() {
     return map;
   }, [notifications]);
 
-  // Sync root frame strictly to iOS visualViewport so tapping any input immediately lifts the
-  // composer above the software keyboard (instead of being pushed behind it), and cleanly
-  // restores scroll=0 only after keyboard dismissal.
+  // Tag low-end Android devices for lighter backdrop blur & capture Chromium PWA install prompt
+  useEffect(() => {
+    const html = document.documentElement;
+    if (isAndroidDevice()) {
+      html.classList.add("agy-android");
+    }
+    if (isLowEndAndroid()) {
+      html.classList.add("agy-android-lite");
+    }
+    const onBeforeInstall = (ev: Event) => {
+      ev.preventDefault();
+      setInstallPrompt(ev as BeforeInstallPromptEvent);
+    };
+    const onAppInstalled = () => {
+      setInstallPrompt(null);
+      showToast(tRef.current("home.installed_ok"));
+    };
+    window.addEventListener("beforeinstallprompt", onBeforeInstall);
+    window.addEventListener("appinstalled", onAppInstalled);
+    return () => {
+      window.removeEventListener("beforeinstallprompt", onBeforeInstall);
+      window.removeEventListener("appinstalled", onAppInstalled);
+    };
+  }, [showToast]);
+
+  const handleInstallApp = useCallback(async () => {
+    if (!installPrompt) return;
+    try {
+      await installPrompt.prompt();
+      const choice = await installPrompt.userChoice;
+      if (choice.outcome === "accepted") {
+        setInstallPrompt(null);
+      }
+    } catch {
+      // ignore dismissed or expired install prompt
+    }
+  }, [installPrompt]);
+
+  // Sync root frame strictly to iOS & Android visualViewport so tapping any input lifts the
+  // composer cleanly above the software keyboard and restores full height after dismissal.
   useEffect(() => {
     const vv = window.visualViewport;
     const rootStyle = document.documentElement.style;
 
     function syncVisualViewport() {
-      if (!vv) return;
-      rootStyle.setProperty("--vvh", `${Math.round(vv.height)}px`);
-      rootStyle.setProperty("--vv-top", `${Math.max(0, Math.round(vv.offsetTop))}px`);
+      const h = vv ? vv.height : window.innerHeight;
+      const top = vv ? vv.offsetTop : 0;
+      if (h > 0) {
+        rootStyle.setProperty("--vvh", `${Math.max(200, Math.round(h))}px`);
+      }
+      rootStyle.setProperty("--vv-top", `${Math.max(0, Math.round(top))}px`);
     }
 
     function handleFocusOut() {
@@ -300,7 +347,7 @@ export default function App() {
         }
         rootStyle.setProperty("--vv-top", "0px");
         if (vv) {
-          rootStyle.setProperty("--vvh", `${Math.round(vv.height)}px`);
+          rootStyle.setProperty("--vvh", `${Math.max(200, Math.round(vv.height))}px`);
         } else {
           rootStyle.removeProperty("--vvh");
         }
@@ -310,11 +357,13 @@ export default function App() {
     syncVisualViewport();
     vv?.addEventListener("resize", syncVisualViewport);
     vv?.addEventListener("scroll", syncVisualViewport);
+    window.addEventListener("resize", syncVisualViewport);
     window.addEventListener("orientationchange", syncVisualViewport);
     window.addEventListener("focusout", handleFocusOut);
     return () => {
       vv?.removeEventListener("resize", syncVisualViewport);
       vv?.removeEventListener("scroll", syncVisualViewport);
+      window.removeEventListener("resize", syncVisualViewport);
       window.removeEventListener("orientationchange", syncVisualViewport);
       window.removeEventListener("focusout", handleFocusOut);
     };
@@ -1141,6 +1190,16 @@ export default function App() {
     setNotificationsOpen((v) => !v);
   }, []);
 
+  const handleCloseActiveChat = useCallback(() => {
+    setActiveConversationId(null);
+    window.setTimeout(() => refreshHomeData(false), 220);
+  }, [refreshHomeData]);
+
+  // Register Android/browser Back-button navigation for top-level ChatView & drawers
+  useBackHandler(Boolean(activeConversationId) && paired, handleCloseActiveChat);
+  useBackHandler(newChatOpen && paired, () => setNewChatOpen(false));
+  useBackHandler(notificationsOpen && paired, () => setNotificationsOpen(false));
+
   const notificationBell = useMemo(
     () => (
       <NotificationBellButton
@@ -1208,6 +1267,8 @@ export default function App() {
           faceIdEnabled={faceIdEnabled}
           faceIdBusy={faceIdBusy}
           onToggleFaceId={handleToggleFaceId}
+          canInstallApp={Boolean(installPrompt)}
+          onInstallApp={handleInstallApp}
           onLogout={handleLogout}
         />
       </div>
@@ -1219,10 +1280,7 @@ export default function App() {
             key={activeConversation.id}
             conversation={activeConversation}
             connectionState={connectionState}
-            onBack={() => {
-              setActiveConversationId(null);
-              window.setTimeout(() => refreshHomeData(false), 220);
-            }}
+            onBack={handleCloseActiveChat}
             onHardReload={handleHardReload}
             updateAvailable={updateAvailable}
             notificationBell={notificationBell}

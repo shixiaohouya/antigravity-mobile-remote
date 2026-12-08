@@ -6,6 +6,8 @@ import {
   BellRing,
   ChevronDown,
   Clock,
+  Download,
+  Fingerprint,
   FolderOpen,
   Languages,
   Layers,
@@ -30,6 +32,8 @@ import type {
   SystemStatus,
 } from "../types";
 import { api, detectConnectionKind, type ConnectionState } from "../lib/api";
+import { useBackHandler } from "../lib/backStack";
+import { isAndroidDevice } from "../lib/platform";
 import { mirrorCache } from "../lib/cache";
 import { formatRelativeTime } from "../lib/format";
 import { localizeProjectName, translate, useI18n, type LangPref } from "../lib/i18n";
@@ -72,6 +76,8 @@ interface HomeViewProps {
   faceIdEnabled: boolean;
   faceIdBusy: boolean;
   onToggleFaceId: () => Promise<void>;
+  canInstallApp?: boolean;
+  onInstallApp?: () => Promise<void>;
   onLogout: () => void;
 }
 
@@ -120,6 +126,8 @@ function areHomePropsEqual(prev: HomeViewProps, next: HomeViewProps): boolean {
     prev.faceIdEnabled === next.faceIdEnabled &&
     prev.faceIdBusy === next.faceIdBusy &&
     prev.onToggleFaceId === next.onToggleFaceId &&
+    prev.canInstallApp === next.canInstallApp &&
+    prev.onInstallApp === next.onInstallApp &&
     prev.onLogout === next.onLogout
   );
 }
@@ -158,11 +166,16 @@ export const HomeView = memo(function HomeView({
   faceIdEnabled,
   faceIdBusy,
   onToggleFaceId,
+  canInstallApp = false,
+  onInstallApp,
   onLogout,
 }: HomeViewProps) {
+  const isAndroid = useMemo(() => isAndroidDevice(), []);
   const [infoOpen, setInfoOpen] = useState(false);
   const [loadingMoreKey, setLoadingMoreKey] = useState<string>("");
   const [actionConv, setActionConv] = useState<ConversationItem | null>(null);
+  useBackHandler(infoOpen && !isBackground, () => setInfoOpen(false));
+  useBackHandler(Boolean(actionConv) && !isBackground, () => setActionConv(null));
   const [renamingInSheet, setRenamingInSheet] = useState(false);
   const [renameValue, setRenameValue] = useState("");
   const [confirmArchive, setConfirmArchive] = useState(false);
@@ -527,15 +540,32 @@ export const HomeView = memo(function HomeView({
                     : t("conn.local_log_only")}
                 </span>
               </div>
-              {systemStatus?.bonjour_url && (
-                <div className="font-mono text-[11.5px] text-[#636366] truncate">
-                  {t("conn.bonjour_label")}{systemStatus.bonjour_url}
-                </div>
-              )}
-              {systemStatus?.lan_url && (
-                <div className="font-mono text-[11.5px] text-[#636366] truncate">
-                  {t("conn.lan_label")}{systemStatus.lan_url}
-                </div>
+              {isAndroid ? (
+                <>
+                  {systemStatus?.lan_url && (
+                    <div className="font-mono text-[11.5px] text-[#636366] truncate">
+                      {t("conn.lan_label")}{systemStatus.lan_url}
+                    </div>
+                  )}
+                  {systemStatus?.bonjour_url && (
+                    <div className="font-mono text-[11.5px] text-[#636366] truncate">
+                      {t("conn.bonjour_label")}{systemStatus.bonjour_url}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  {systemStatus?.bonjour_url && (
+                    <div className="font-mono text-[11.5px] text-[#636366] truncate">
+                      {t("conn.bonjour_label")}{systemStatus.bonjour_url}
+                    </div>
+                  )}
+                  {systemStatus?.lan_url && (
+                    <div className="font-mono text-[11.5px] text-[#636366] truncate">
+                      {t("conn.lan_label")}{systemStatus.lan_url}
+                    </div>
+                  )}
+                </>
               )}
 
               {/* Language, System Push Notifications & Face ID Biometric Lock controls */}
@@ -578,7 +608,7 @@ export const HomeView = memo(function HomeView({
                         {t("settings.push_title")}
                       </div>
                       <div className="text-[11px] text-[#636366] truncate">
-                        {t("settings.push_sub")}
+                        {isAndroid ? t("settings.push_sub_android") : t("settings.push_sub")}
                       </div>
                     </div>
                   </div>
@@ -614,13 +644,17 @@ export const HomeView = memo(function HomeView({
 
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0 flex items-center gap-2">
-                    <ScanFace className="w-4 h-4 text-[#0071E3] shrink-0" />
+                    {isAndroid ? (
+                      <Fingerprint className="w-4 h-4 text-[#0071E3] shrink-0" />
+                    ) : (
+                      <ScanFace className="w-4 h-4 text-[#0071E3] shrink-0" />
+                    )}
                     <div className="min-w-0">
                       <div className="text-[12.5px] font-semibold text-[#1D1D1F]">
-                        {t("settings.faceid_title")}
+                        {isAndroid ? t("settings.faceid_title_android") : t("settings.faceid_title")}
                       </div>
                       <div className="text-[11px] text-[#636366] truncate">
-                        {t("settings.faceid_sub")}
+                        {isAndroid ? t("settings.faceid_sub_android") : t("settings.faceid_sub")}
                       </div>
                     </div>
                   </div>
@@ -641,6 +675,29 @@ export const HomeView = memo(function HomeView({
                       : t("settings.status_enable")}
                   </button>
                 </div>
+
+                {canInstallApp && onInstallApp && (
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0 flex items-center gap-2">
+                      <Download className="w-4 h-4 text-[#0071E3] shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-[12.5px] font-semibold text-[#1D1D1F]">
+                          {t("home.install_title")}
+                        </div>
+                        <div className="text-[11px] text-[#636366] truncate">
+                          {t("home.install_sub")}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void onInstallApp()}
+                      className="shrink-0 h-8 px-3 rounded-full bg-[#0071E3] text-white text-[11.5px] font-semibold active:scale-[0.96] cursor-pointer touch-manipulation"
+                    >
+                      {t("home.install_btn")}
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div className="pt-2 flex items-center justify-between gap-2 border-t border-[#0F172A]/8">

@@ -5,13 +5,13 @@
 <div align="center">
   <img src="./web/public/icon-512.png" width="96" height="96" alt="Antigravity 手机端遥控台" />
   <h1>Antigravity 手机端遥控台</h1>
-  <p><b>用 iPhone 随时随地（Wi-Fi / 5G 免代理直连）原生级掌控你 Mac 上的 Google Antigravity 桌面端</b></p>
-  <p><i>苹果 iOS 27 液态玻璃 PWA · 锁屏系统推送 · 秒弹 Face ID 锁 · 电脑 Skill 随手调用 · .md 文档一键复制</i></p>
+  <p><b>用 iPhone / Android 随时随地（Wi-Fi / 5G 免代理直连）原生级掌控你 Mac 上的 Google Antigravity 桌面端</b></p>
+  <p><i>苹果 iOS 27 液态玻璃 PWA · iOS &amp; Android 双端适配 · 锁屏系统推送 · 生物识别应用锁 · 电脑 Skill 随手调用</i></p>
 
   <p>
-    <a href="https://github.com/shixiaohouya/antigravity-mobile-remote/releases/tag/v1.8.0"><img src="https://img.shields.io/badge/版本-v1.8.0-0071E3?style=flat-square" alt="版本 v1.8.0" /></a>
+    <a href="https://github.com/shixiaohouya/antigravity-mobile-remote/releases/tag/v1.9.0"><img src="https://img.shields.io/badge/版本-v1.9.0-0071E3?style=flat-square" alt="版本 v1.9.0" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/协议-MIT-1F9D45?style=flat-square" alt="MIT License" /></a>
-    <img src="https://img.shields.io/badge/平台-macOS%20%2B%20iOS-1D1D1F?style=flat-square&logo=apple&logoColor=white" alt="macOS + iOS" />
+    <img src="https://img.shields.io/badge/平台-macOS%20%2B%20iOS%20%2B%20Android-1D1D1F?style=flat-square&logo=apple&logoColor=white" alt="macOS + iOS + Android" />
     <img src="https://img.shields.io/badge/5G%20穿透-Cloudflare%20HTTP%2F2-F38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare HTTP/2" />
     <a href="#-赞赏与支持"><img src="https://img.shields.io/badge/赞赏-请作者喝咖啡-FF5E5B?style=flat-square&logo=wechat&logoColor=white" alt="赞赏支持" /></a>
   </p>
@@ -29,12 +29,12 @@
 
 | 核心能力 | 实打实的体验细节 |
 |---|---|
-| **iOS 27 液态玻璃原生 PWA** | React 19 + Tailwind v4 + Framer Motion 精雕，全量静态资源预压缩为 Brotli（12 份产物 `766.16 KB -> 190.76 KB`，主入口 `52.31 KB` br），配合 7 个二级抽屉按需懒加载、分片自愈边界与 SW `v12.26` 持久资源缓存：原创 **iOS 27 液态玻璃小鳐图标**、**一轮一卡回复合并与三层按需步骤折叠**、**`HomeView` 与 `ChatTurnItem` `React.memo` 渲染隔离加 `content-visibility` 虚拟化**、**首页按下精简预取**、**120fps 惯性右滑返回 / 两段左滑置顶归档 / 多图左右滑灯箱 / 独立居中中文审批窗**，以及一键引用、会话内极速检索、常用指令、双保险红色停止按钮与带原附件零流量重编。 |
+| **iOS + Android 液态玻璃原生 PWA** | React 19 + Tailwind v4 + Framer Motion 精雕，全量静态资源预压缩为 Brotli（12 份产物 `773.47 KB -> 192.38 KB`，主入口 `53.70 KB` br），配合 7 个二级抽屉按需懒加载、分片自愈边界与 SW `v12.27` 持久资源缓存：原创 **iOS 27 液态玻璃小鳐图标**、**Android 系统返回键/侧滑逐层历史栈 + Chrome 一键安装到主屏幕 + 低端 GPU 轻量模糊档**、**一轮一卡回复合并与三层按需步骤折叠**、**`React.memo` 渲染隔离加 `content-visibility` 虚拟化**、**120fps 惯性右滑返回 / 两段左滑置顶归档 / 多图左右滑灯箱 / 独立居中中文审批窗**，以及一键引用、会话内极速检索、常用指令、双保险红色停止按钮与带原附件零流量重编。 |
 | **零臃肿全模态预览 + 5G 视频秒播** | 懒加载液态玻璃预览抽屉（仅 `6.03 KB` gzip，零新增三方重库）：AI 回复底部自动去重展示 **4:3 图片/视频液态玻璃缩略图画廊**；支持 **Apple Silicon 硬件加速 540p 2 秒低码 HLS 边转边播**（354 MB 原片约 0.6s 出首段、总流量缩减 55×，支持原画/流畅切换与关闭秒断后台下载）、Mac 端按页渲染 **PDF**（支持左右滑翻页放大）、临时票据沙箱 **HTML 交互页**、HEIC 图片、`.docx`/`.xlsx`/`.zip` 原生下载卡片及 `.md`/代码块一键复制；完整兼容新版 `gitFolder` 项目目录与超长截断日志全量鉴权。 |
 | **对话内实时换模型 + 子代理实时看板** | 极简底栏将相册（图片+100MB视频）/文件/技能收拢进 **`+` 聚合菜单**，并列**对话内实时切模型胶囊**（单条消息即刻切换模型，无需开新会话）与圆形上下文占比环；顶栏与运行卡实时透出**活跃子代理数量与嵌套进度卡片**，同时彻底隔离 `run_workflow` 子代理不污染主列表。 |
 | **锁屏系统通知 + 0.5s 跨端已读同步 + Face ID** | 接入 iOS 16.4+ 原生 **Web Push（直走苹果 APNs，零三方中转）**，自动过滤子智能体幽灵通知；**电脑端点击查看未读会话（即使不发新消息）0.5 秒内通过只读监听 + SSE 自动消掉手机端红点与绿点**；内置 WebAuthn **Face ID 生物锁**（本机安全隔区 0ms 瞬时唤起 + 15 秒切出宽限 + Mac 6 位 PIN 兜底）。 |
 | **高密度三态项目列表 + 中英双语切换** | 与桌面端 1:1 同步归档的纯标题高密度列表（**蓝色转圈运行中 / 翠绿圆点运行完未读 / 任务完成自动排第一**）；**内置完整中英双语界面**（首次访问自动匹配手机系统语言，首页顶栏提供 `EN` / `中` 胶囊一键无刷切换，展开状态卡支持 `自动 / 中文 / EN`）；防 SSE 缓冲 GZip + 首屏 60 步极速加载 + 新建秒进 + IndexedDB `<0.3s` 切回秒开。 |
-| **全栈极速引擎与 `kqueue` 实时推送** | 后端内置 `os.pread` 增量日志续读引擎 + `orjson` 解析 + 持久化 SQLite WAL 连接池与差异写入；macOS 原生 `kqueue` 监听替代高频空扫，多端共享单路 SSE 广播，100 并发订阅分发延迟约 `2.11 ms`；首屏聚合 `/api/bootstrap` 搭配 ETag `304` 校验，思考过程按需懒加载，`Settings` 目录隔离护栏与 `PRAGMA data_version` 外部改库自愈，38 项后端回归测试全绿。 |
+| **全栈极速引擎与 `kqueue` 实时推送** | 后端内置 `os.pread` 增量日志续读引擎 + `orjson` 解析 + 持久化 SQLite WAL 连接池与差异写入；macOS 原生 `kqueue` 监听替代高频空扫，多端共享单路 SSE 广播，100 并发订阅分发延迟约 `2.11 ms`；首屏聚合 `/api/bootstrap` 搭配 ETag `304` 校验，思考过程按需懒加载，`Settings` 目录隔离护栏、瞬时 LS 超时防误扫护栏与 `PRAGMA data_version` 外部改库自愈，39 项后端回归测试全绿。 |
 | **Wi-Fi ↔ 5G 自愈与官方插件闭环** | 开箱即用免费 Cloudflare HTTP/2 5G 穿透与免划掉热更新，硬刷新保留不变哈希库包复用近 70% 首屏体积；标准 Antigravity Plugin 零 `always_on` 规则，内置 `.bridge_alive` / `.stop_active` 哨兵极速放行与原生 socket 回环回调。 |
 
 <p align="center">
@@ -79,11 +79,11 @@ flowchart LR
 - **macOS**（Apple Silicon M 系列 / Intel 均兼容）并已安装 **Google Antigravity 桌面端**
 - **Python 3.10+**（若缺失可执行 `brew install python`）
 - **cloudflared**（用于 5G 外网免代理穿透，`brew install cloudflared`；纯局域网使用可不装）
-- **iPhone**（Safari 打开配对后点「分享 → 添加到主屏幕」即可获全屏原生体验）
+- **iPhone / Android 手机**：iOS 用 Safari 点“分享 → 添加到主屏幕”，Android 用 Chrome / Edge 打开后点状态抽屉内“安装到主屏幕”或浏览器菜单“安装应用”即可全屏运行；Android 锁屏 Web Push 依赖 Google FCM 通道，国内免代理环境仍完整支持前台通知与顶栏未读铃铛。
 
 ### 方式一（最省心推荐）：下载预编译 Release 包 + 发一段话给 Antigravity 自动装
 
-1. 前往 [**Releases 最新版**](https://github.com/shixiaohouya/antigravity-mobile-remote/releases/latest) 下载 **`Antigravity-Mobile-Remote-v1.8.0.zip`**（已内置编译好的 `web/dist/`，**免装 Node.js / pnpm**）。
+1. 前往 [**Releases 最新版**](https://github.com/shixiaohouya/antigravity-mobile-remote/releases/latest) 下载 **`Antigravity-Mobile-Remote-v1.9.0.zip`**（已内置编译好的 `web/dist/`，**免装 Node.js / pnpm**）。
 2. 解压到你 Mac 上一个不会乱删的常驻目录（如 `~/Applications/Antigravity-Mobile-Remote`），**用 Antigravity 打开该文件夹**，直接把下面这段话发给它：
 
 ```text
@@ -142,6 +142,7 @@ antigravity-mobile-remote/
 - [x] **`v1.6.0` · 极致流畅架构、高频微效率、0.5s 跨端已读同步与全新小鳐图标**：抽离 `React.memo` 对话轮次与 `content-visibility` 长对话虚拟化（秒表跳动零全树重绘）、Vite 拆包主入口瘦身 3.2×（`198 KB / 56.2 KB gzip`）+ 7 个二级抽屉懒加载 + SW 持久化资源缓存、首页按下瞬时预取（`mark_read=false` 防滑动误消未读）、一键引用 AI 回复 / 对话内关键词极速跳转 / `+` 菜单可管理常用指令胶囊、桌面端点击查阅 0.5 秒自动同步消手机未读（纯只读监听 `annotations/*.pbtxt` + SSE 实时广播），以及全新原创 iOS 27 液态玻璃 Q 弹小鳐全套图标
 - [x] **`v1.7.0` · 双保险停止、带原附件重编、多图左右滑灯箱与 PDF/MD 根治修复**：重写 3 槽横向轮播多图灯箱（方向锁防误触 + 邻图预加载 + PDF 放大翻页）；新增手机端双保险红色停止按钮（底部发送键运行态自动切红 + 进度卡常驻停止胶囊 + `PreToolUse` 覆盖 6 类工具 `<2ms` 硬刹车）；新增已发消息“重新编辑 / 停止并重编”与待送达气泡“撤回重编”（`POST /api/attachments/reattach` 零流量复用原附件）；四层根治懒加载分片缓存投毒（缺失 `/assets/*` 返回 `404` + SW `v12.23 / assets-v2` 防缓存 HTML + `lazyWithChunkRetry` 自愈边界 + `.docx`/`.xlsx`/`.zip` 下载卡片）；彻底修复新版 `gitFolder` 项目与截断长日志导致的 PDF / `.md` 误报 403（含 macOS APFS NFC/NFD 归一化）
 - [x] **`v1.8.0` · 全栈性能引擎、一轮一卡极简步骤与热更新提速**：新增 `TranscriptTailEngine` 增量 `os.pread` 续读与 `orjson` 解析、macOS 原生 `kqueue` 文件监听与单生产者共享 SSE 广播、持久化 SQLite WAL 连接池加差异写入、`/api/bootstrap` 聚合首屏与弱 ETag `304` 校验、`ListConversations` `pageSize<=50` 避开延迟陡坡、哨兵快速放行与原生 socket 插件 Hook、构建期 Brotli/Gzip 预压缩将静态包从 `766.16 KB` 压至 `190.76 KB`；聊天页升级一轮一卡合并与三层按需步骤折叠，自动过滤内部状态噪音、按中文分类汇总工具、按需 4 路并发拉取思考过程并支持站内搜索自动展开；SW `v12.26` 精简安装预缓存且硬刷新保留不可变哈希库包，同时新增 `Settings` 路径隔离护栏与 `PRAGMA data_version` 外部改库自动自愈，后端回归测试扩至 38 项全通过
+- [x] **`v1.9.0` · Android PWA 完整适配与同步自愈加固**：新增 LIFO 系统返回键与全面屏侧滑历史栈 `useBackHandler` 逐层关闭弹窗与聊天页，安卓端自动避让左边缘 `0–23 px` 系统手势且 iOS `0–72 px` 零退化；补齐 `interactive-widget=resizes-visual` 与 `window.resize` 软键盘视口联动、视频 HLS 运行期失败自动回退 540p 流畅 MP4、按平台自动切换默认设备名与指纹生物识别文案、状态抽屉优先显示局域网 IP、Chrome `beforeinstallprompt` 一键安装到主屏幕、低端安卓 GPU 轻量模糊档及 SW `v12.27`，经 Android 16 ARM64 Chrome 133 实机验证；同步纳入 LS 瞬时超时防误扫子代理护栏与 `deep_sync` 指数退避重试，后端回归测试达 39 项全通过
 - [ ] **`v2.0.0` · 多引擎统一遥控（Multi-Agent）**：自动探测本机已安装工具，按需扩展支持 **Claude Code**（`--resume` 流式续聊 + 原生 Hooks 推送审批 + Claude Skills）与 **Codex CLI**（`codex exec resume` 流式输出），实现一台 iPhone 统管 Mac 多套 AI 编程助手
 
 ---

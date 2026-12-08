@@ -2,6 +2,28 @@
 
 All notable changes to **Antigravity Mobile Remote** are documented in this file.
 
+## [v1.9.0] - 2026-12-09
+
+### Full Android PWA Adaptation (Zero iOS Regression)
+- **System Back Button & Gesture Navigation Stack (`web/src/lib/backStack.ts`, `App.tsx`, `HomeView.tsx`, `ChatView.tsx`)**:
+  - Added a LIFO browser-history back stack (`useBackHandler`) so Android hardware/virtual Back and full-screen edge-back gestures dismiss the topmost layer one step at a time (Lightbox → Media Preview → Doc Viewer → Files / Model / Skill / New Chat sheets → Status Drawer / Notifications → ChatView → HomeView) instead of exiting the standalone PWA.
+  - On Android, shifted the custom 120fps rAF right-swipe zone to `24–96 px` to leave `0–23 px` clear for native OS edge-back gestures; iOS keeps the exact `0–72 px` zone untouched.
+- **Software Keyboard & `visualViewport` Parity (`web/index.html`, `App.tsx`)**:
+  - Added `interactive-widget=resizes-visual` and `<meta name="mobile-web-app-capable" content="yes" />` alongside a `window.resize` listener and safe minimum height clamp in `syncVisualViewport()`.
+- **Runtime Video HLS Fallback to 540p Smooth MP4 (`MediaPreviewSheet.tsx`)**:
+  - Added `hlsRuntimeFailed` automatic recovery so Android browsers that report `canPlayType("application/vnd.apple.mpegurl") === "maybe"` yet fail live `EVENT` `.m3u8` playback fall back seamlessly to the server-rendered 540p smooth MP4 stream without surfacing an error state.
+- **Platform-Aware Device Names, Icons, Copy & LAN Ordering (`web/src/lib/platform.ts`, `PairingView.tsx`, `FaceIdLockScreen.tsx`, `HomeView.tsx`, `i18n.tsx`)**:
+  - Auto-populates default device names by platform (`My Android` / `我的 Android`, `My iPad`, `My iPhone`), swaps to a `<Fingerprint />` icon and biometric copy on Android while preserving authentic Face ID copy on iOS, clarifies HTTPS + FCM requirements for Android Web Push, and displays direct Wi-Fi LAN IP URLs ahead of mDNS `.local` on Android.
+- **One-Tap Chromium PWA Install & Low-End GPU Blur Tier (`App.tsx`, `HomeView.tsx`, `index.css`, `sw.js`)**:
+  - Captures `beforeinstallprompt` / `appinstalled` to expose a native one-tap **Install App** row inside the Home status drawer (verified natively on Android 16 API 36 Chrome `133`).
+  - Added `Noto Sans SC` / `Roboto` font fallbacks and a lighter `backdrop-filter` blur tier (`html.agy-android-lite`) for budget Android devices (`<= 4 GB` RAM or `<= 4` CPU cores).
+  - Bumped Service Worker shell cache to `agy-mobile-shell-v12.27` (`192.38 KB` total Brotli across all 12 assets, only `+1.62 KB` over `v1.8.0`).
+
+### Sync Reliability Fix (Included from `f2e79b2`)
+- **Transient LS Timeout Guard & `deep_sync` Backoff Retry (`store.py`, `main.py`, `test_perf_engine.py`)**:
+  - Added `O(1)` `store.has_any_conversations()` and `_should_sync_only_existing()` so a transient Language Server timeout during plugin hot-reload never imports unindexed historical subagent directories from `brain/` when the local SQLite cache is already populated (offline cold start on empty DB remains intact).
+  - Raised `deep_sync` per-page timeout to `25 s`, added explicit `complete` status, and updated `_background_sync_loop()` to retry failed/incomplete online `deep_sync` calls with `60 s → 120 s → 240 s → 300 s` exponential backoff instead of waiting 6 hours (**39/39 backend tests passing**).
+
 ## [v1.8.0] - 2026-12-08
 
 ### First-Principles Full-Stack Performance Engine

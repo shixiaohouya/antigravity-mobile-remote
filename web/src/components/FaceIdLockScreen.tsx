@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { KeyRound, ScanFace, ShieldCheck } from "lucide-react";
+import { Fingerprint, KeyRound, ScanFace, ShieldCheck } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import { authenticateFaceIdLock } from "../lib/faceid";
 import { useI18n } from "../lib/i18n";
+import { isAndroidDevice } from "../lib/platform";
 
 interface FaceIdLockScreenProps {
   onUnlocked: () => void;
@@ -10,6 +11,7 @@ interface FaceIdLockScreenProps {
 
 export function FaceIdLockScreen({ onUnlocked }: FaceIdLockScreenProps) {
   const { lang, toggleLang, t } = useI18n();
+  const isAndroid = isAndroidDevice();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [pinMode, setPinMode] = useState(false);
@@ -82,13 +84,13 @@ export function FaceIdLockScreen({ onUnlocked }: FaceIdLockScreenProps) {
 
       <div className="w-full max-w-sm lg-dock rounded-[30px] p-6 text-center">
         <div className="w-16 h-16 mx-auto mb-4 rounded-[22px] bg-[#E8F2FD] text-[#0071E3] flex items-center justify-center shadow-[inset_0_1px_0_rgba(255,255,255,0.95),0_10px_24px_rgba(0,113,227,0.16)]">
-          <ScanFace className="w-8 h-8" />
+          {isAndroid ? <Fingerprint className="w-8 h-8" /> : <ScanFace className="w-8 h-8" />}
         </div>
         <h1 className="text-[19px] font-semibold tracking-tight text-[#1D1D1F]">
           {t("faceid.locked_title")}
         </h1>
         <p className="mt-1.5 text-[13px] text-[#515154] leading-relaxed">
-          {t("faceid.locked_sub")}
+          {isAndroid ? t("faceid.locked_sub_android") : t("faceid.locked_sub")}
         </p>
 
         {error && (
@@ -106,7 +108,13 @@ export function FaceIdLockScreen({ onUnlocked }: FaceIdLockScreenProps) {
               className="w-full h-12 rounded-full bg-[#0071E3] hover:bg-[#0058B3] disabled:opacity-50 text-white font-semibold text-[15px] shadow-[0_8px_20px_rgba(0,113,227,0.28)] flex items-center justify-center gap-2 active:scale-[0.98] transition-transform cursor-pointer touch-manipulation"
             >
               <ShieldCheck className="w-4.5 h-4.5" />
-              {busy ? t("faceid.unlock_busy") : t("faceid.unlock_btn")}
+              {busy
+                ? isAndroid
+                  ? t("faceid.unlock_busy_android")
+                  : t("faceid.unlock_busy")
+                : isAndroid
+                ? t("faceid.unlock_btn_android")
+                : t("faceid.unlock_btn")}
             </button>
             <button
               type="button"
@@ -147,7 +155,7 @@ export function FaceIdLockScreen({ onUnlocked }: FaceIdLockScreenProps) {
               }}
               className="w-full h-10 text-[13px] font-medium text-[#0071E3] cursor-pointer touch-manipulation"
             >
-              {t("faceid.back_to_faceid")}
+              {isAndroid ? t("faceid.back_to_faceid_android") : t("faceid.back_to_faceid")}
             </button>
           </form>
         )}

@@ -34,7 +34,7 @@ body {
   overflow: hidden;
   background-color: var(--bg-canvas);
   color: var(--ink-primary);
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Noto Sans SC", "Roboto", "Hiragino Sans GB", "Helvetica Neue", sans-serif;
   -webkit-font-smoothing: antialiased;
   -webkit-tap-highlight-color: transparent;
   overscroll-behavior: none;
@@ -90,6 +90,23 @@ body {
     0 2px 8px rgba(15, 23, 42, 0.045),
     inset 0 1px 0 rgba(255, 255, 255, 0.98),
     inset 0 -0.5px 0 rgba(15, 23, 42, 0.05);
+}
+
+/* Lighter blur tier for budget Android GPUs (<=4GB RAM or <=4 cores) to keep scrolling fluid */
+html.agy-android-lite .lg-pill {
+  background: rgba(255, 255, 255, 0.86);
+  -webkit-backdrop-filter: blur(12px) saturate(145%);
+  backdrop-filter: blur(12px) saturate(145%);
+}
+html.agy-android-lite .lg-dock {
+  background: rgba(255, 255, 255, 0.90);
+  -webkit-backdrop-filter: blur(14px) saturate(150%);
+  backdrop-filter: blur(14px) saturate(150%);
+}
+html.agy-android-lite .lg-sheet {
+  background: rgba(248, 250, 254, 0.95);
+  -webkit-backdrop-filter: blur(16px) saturate(150%);
+  backdrop-filter: blur(16px) saturate(150%);
 }
 
 /* Clean Luminous Content Cards (tiered glass: skip backdrop-filter in scroll lists for 120fps GPU scrolling) */

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Lock, Smartphone, ArrowRight } from "lucide-react";
 import { api, ApiError, detectConnectionKind } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { getDefaultDeviceName, isAndroidDevice, isDefaultDeviceName } from "../lib/platform";
 
 interface PairingViewProps {
   initialQrSecret?: string;
@@ -10,20 +11,21 @@ interface PairingViewProps {
 
 export function PairingView({ initialQrSecret, onPaired }: PairingViewProps) {
   const { lang, toggleLang, t } = useI18n();
+  const isAndroid = isAndroidDevice();
   const [pin, setPin] = useState("");
-  const [deviceName, setDeviceName] = useState(() => t("pair.default_device"));
+  const [deviceName, setDeviceName] = useState(() => getDefaultDeviceName(lang));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const conn = detectConnectionKind(lang);
 
   useEffect(() => {
     setDeviceName((prev) => {
-      if (prev === "我的 iPhone" || prev === "My iPhone") {
-        return t("pair.default_device");
+      if (isDefaultDeviceName(prev)) {
+        return getDefaultDeviceName(lang);
       }
       return prev;
     });
-  }, [lang, t]);
+  }, [lang]);
 
   useEffect(() => {
     if (!initialQrSecret) return;
@@ -59,7 +61,10 @@ export function PairingView({ initialQrSecret, onPaired }: PairingViewProps) {
     setBusy(true);
     setError("");
     try {
-      await api.pair({ pin: cleanPin, device_name: deviceName.trim() || "iPhone" });
+      await api.pair({
+        pin: cleanPin,
+        device_name: deviceName.trim() || getDefaultDeviceName(lang),
+      });
       onPaired();
     } catch (err: unknown) {
       setError(err instanceof ApiError ? err.message : t("pair.failed"));
@@ -158,7 +163,7 @@ export function PairingView({ initialQrSecret, onPaired }: PairingViewProps) {
         </form>
 
         <p className="mt-5 text-[12px] text-[#636366] leading-relaxed text-center">
-          {t("pair.footer")}
+          {isAndroid ? t("pair.footer_android") : t("pair.footer")}
         </p>
       </div>
     </main>

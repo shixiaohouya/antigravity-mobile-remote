@@ -344,6 +344,7 @@ export function MediaPreviewSheet({
   const [hlsUrl, setHlsUrl] = useState("");
   const [hlsStatus, setHlsStatus] = useState<"idle" | "preparing" | "transcoding" | "ready" | "error">("idle");
   const [hlsError, setHlsError] = useState("");
+  const [hlsRuntimeFailed, setHlsRuntimeFailed] = useState(false);
 
   const isCurrentPathLoaded = Boolean(open && path && !loading && loadedPath === path && info);
   const effectiveKind: FilePreviewKind = (isCurrentPathLoaded ? info?.kind : undefined) || guessedKind;
@@ -375,6 +376,7 @@ export function MediaPreviewSheet({
       setHlsUrl("");
       setHlsStatus("idle");
       setHlsError("");
+      setHlsRuntimeFailed(false);
       setVideoError(false);
       return;
     }
@@ -412,6 +414,7 @@ export function MediaPreviewSheet({
     setHlsUrl("");
     setHlsStatus("idle");
     setHlsError("");
+    setHlsRuntimeFailed(false);
     pendingSeekRef.current = null;
 
     if (guessedKind === "video") {
@@ -600,6 +603,7 @@ export function MediaPreviewSheet({
     }
     setVideoError(false);
     setHlsError("");
+    setHlsRuntimeFailed(false);
     setVideoQuality(next);
   }
 
@@ -993,9 +997,14 @@ export function MediaPreviewSheet({
               {/* Native Streaming Video Player (iOS Native HLS Live-Slicing + Desktop Smooth Fallback + 2MB Range) */}
               {isCurrentPathLoaded && !error && effectiveKind === "video" && (() => {
                 const usingSmoothHls =
-                  videoQuality === "smooth" && Boolean(info?.video_hls_available) && nativeHlsSupported;
+                  videoQuality === "smooth" &&
+                  Boolean(info?.video_hls_available) &&
+                  nativeHlsSupported &&
+                  !hlsRuntimeFailed;
                 const usingSmoothMp4 =
-                  videoQuality === "smooth" && Boolean(info?.video_hls_available) && !nativeHlsSupported;
+                  videoQuality === "smooth" &&
+                  Boolean(info?.video_hls_available) &&
+                  (!nativeHlsSupported || hlsRuntimeFailed);
                 const activeVideoSrc = usingSmoothHls
                   ? hlsUrl
                   : usingSmoothMp4
@@ -1051,7 +1060,16 @@ export function MediaPreviewSheet({
                       preload={usingSmoothHls ? "auto" : "metadata"}
                       videoRef={videoRef}
                       pendingSeekRef={pendingSeekRef}
-                      onError={() => setVideoError(true)}
+                      onError={() => {
+                        // Android Chrome can report canPlayType("application/vnd.apple.mpegurl") === "maybe"
+                        // yet fail live EVENT HLS playback; silently fall back to 540p smooth MP4 first.
+                        if (usingSmoothHls && smoothMp4Url) {
+                          setHlsRuntimeFailed(true);
+                          setVideoError(false);
+                          return;
+                        }
+                        setVideoError(true);
+                      }}
                     />
                   ) : (
                     <div className="bg-white/92 rounded-[24px] border border-white/95 p-6 text-center space-y-3">

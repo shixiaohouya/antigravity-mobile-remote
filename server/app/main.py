@@ -927,7 +927,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     app = FastAPI(
         title="Antigravity Mobile Bridge",
-        version="1.8.0",
+        version="1.9.0",
         lifespan=lifespan,
         default_response_class=FastJSONResponse,
     )
@@ -970,7 +970,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return {
             "ok": True,
             "service": "antigravity-mobile-bridge",
-            "version": "1.8.0",
+            "version": "1.9.0",
         }
 
     @app.post("/api/runtime/heartbeat")

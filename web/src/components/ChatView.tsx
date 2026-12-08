@@ -60,6 +60,8 @@ import {
   type MergedTurn,
 } from "./ChatTurnItem";
 import { isNoiseTool } from "../lib/stepTrace";
+import { useBackHandler } from "../lib/backStack";
+import { isAndroidDevice } from "../lib/platform";
 import type { LightboxImageItem } from "./ImageLightbox";
 import { ContextPopover } from "./ContextPopover";
 import { lazyWithChunkRetry, SheetErrorBoundary } from "../lib/lazyRetry";
@@ -1934,6 +1936,15 @@ export function ChatView({
   const onBackRef = useRef(onBack);
   onBackRef.current = onBack;
 
+  // Register Android/browser Back-button dismiss handlers for every sheet/lightbox layer
+  useBackHandler(contextOpen, () => setContextOpen(false));
+  useBackHandler(filesOpen, () => setFilesOpen(false));
+  useBackHandler(skillPickerOpen, () => setSkillPickerOpen(false));
+  useBackHandler(modelPickerOpen, () => setModelPickerOpen(false));
+  useBackHandler(Boolean(docPreview), () => setDocPreview(null));
+  useBackHandler(Boolean(mediaPreview), () => setMediaPreview(null));
+  useBackHandler(Boolean(lightboxState), () => setLightboxState(null));
+
   useEffect(() => {
     const el = chatRootRef.current;
     if (!el) return;
@@ -1958,7 +1969,12 @@ export function ChatView({
         return;
       }
       const t = e.touches[0];
-      if (t.clientX <= 72) {
+      // On Android full-screen gesture nav, leave 0–23px clear for native system edge-back
+      // (handled via backStack popstate) while keeping 24–96px for rAF inertia swipe-back.
+      // On iOS, preserve the exact 0–72px zone untouched.
+      const android = isAndroidDevice();
+      const inSwipeZone = android ? t.clientX >= 24 && t.clientX <= 96 : t.clientX <= 72;
+      if (inSwipeZone) {
         cancelGlide();
         const now = performance.now();
         swipeTrackRef.current = {

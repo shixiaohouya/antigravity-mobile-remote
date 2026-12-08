@@ -1,5 +1,5 @@
 /* Service Worker for Antigravity Mobile PWA: instant app-shell boot + native iOS Web Push */
-const CACHE_NAME = "agy-mobile-shell-v12.26";
+const CACHE_NAME = "agy-mobile-shell-v12.27";
 const ASSETS_CACHE_NAME = "agy-mobile-assets-v2";
 const MAX_CACHED_ASSETS = 48;
 const NAV_NETWORK_TIMEOUT_MS = 1200;
