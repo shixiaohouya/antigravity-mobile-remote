@@ -11,7 +11,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 import segno
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
@@ -66,6 +66,7 @@ class CreateConversationRequest(BaseModel):
     model: Optional[str] = None
     prompt: str = ""
     attachment_ids: list[str] = Field(default_factory=list)
+    client_id: Optional[str] = Field(default=None, max_length=160)
 
 
 class SendMessageRequest(BaseModel):
@@ -73,6 +74,7 @@ class SendMessageRequest(BaseModel):
     attachment_ids: list[str] = Field(default_factory=list)
     title: Optional[str] = None
     model: Optional[str] = None
+    client_id: Optional[str] = Field(default=None, max_length=160)
 
 
 class ReattachFilesRequest(BaseModel):
@@ -963,6 +965,66 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             asyncio.create_task(asyncio.to_thread(auth.save_if_dirty))
         return device
 
+    idempotency_ttl_sec = 120.0
+    idempotency_max_entries = 512
+    idempotency_completed: dict[str, tuple[float, dict[str, Any]]] = {}
+    idempotency_inflight: dict[str, asyncio.Future[tuple[str, Any]]] = {}
+
+    async def run_idempotent(
+        scope: str,
+        request: Request,
+        device: dict[str, Any],
+        body_client_id: Optional[str],
+        action: Callable[[], Awaitable[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        raw_key = (request.headers.get("Idempotency-Key") or body_client_id or "").strip()[:160]
+        if not raw_key:
+            return await action()
+
+        dev_id = str(device.get("device_id") or device.get("id") or "default")
+        full_key = f"{scope}:{dev_id}:{raw_key}"
+        now = time.monotonic()
+
+        expired = [k for k, (ts, _) in idempotency_completed.items() if now - ts > idempotency_ttl_sec]
+        for k in expired:
+            idempotency_completed.pop(k, None)
+
+        cached = idempotency_completed.get(full_key)
+        if cached is not None:
+            return {**cached[1], "deduplicated": True}
+
+        inflight = idempotency_inflight.get(full_key)
+        if inflight is not None:
+            status, payload = await asyncio.shield(inflight)
+            if status == "ok":
+                return {**payload, "deduplicated": True}
+            raise payload
+
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[tuple[str, Any]] = loop.create_future()
+        idempotency_inflight[full_key] = fut
+        try:
+            result = await action()
+        except Exception as exc:
+            if not fut.done():
+                fut.set_result(("err", exc))
+            raise
+        except BaseException:
+            if not fut.done():
+                fut.set_result(("err", RuntimeError("request cancelled")))
+            raise
+        else:
+            while len(idempotency_completed) >= idempotency_max_entries:
+                oldest_key = min(idempotency_completed, key=lambda k: idempotency_completed[k][0])
+                idempotency_completed.pop(oldest_key, None)
+            idempotency_completed[full_key] = (time.monotonic(), dict(result))
+            if not fut.done():
+                fut.set_result(("ok", result))
+            return result
+        finally:
+            if idempotency_inflight.get(full_key) is fut:
+                idempotency_inflight.pop(full_key, None)
+
     # ---------- Public & Localhost-Only System Endpoints ----------
 
     @app.get("/api/health")
@@ -1652,46 +1714,56 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @app.post("/api/conversations")
     async def create_conversation(
         body: CreateConversationRequest,
-        _device: dict[str, Any] = Depends(require_auth),
+        request: Request,
+        device: dict[str, Any] = Depends(require_auth),
     ) -> dict[str, Any]:
-        attachments: list[dict[str, Any]] = []
-        for aid in body.attachment_ids:
-            rec = await asyncio.to_thread(store.get_attachment_record, aid)
-            if rec:
-                attachments.append(rec)
+        async def _do_create() -> dict[str, Any]:
+            attachments: list[dict[str, Any]] = []
+            for aid in body.attachment_ids:
+                rec = await asyncio.to_thread(store.get_attachment_record, aid)
+                if rec:
+                    attachments.append(rec)
 
-        final_prompt = build_prompt_with_attachments(body.prompt, attachments)
-        try:
-            conv = await bridge.create_conversation(
-                prompt_text=final_prompt,
-                project_id=body.project_id,
-                title=body.title,
-                model=body.model,
-            )
-        except DesktopBridgeError as exc:
-            raise HTTPException(status_code=502, detail=str(exc))
-
-        await asyncio.to_thread(store.merge_live_conversations, [conv])
-        cid = str(conv.get("id") or "")
-        if cid:
-            if final_prompt:
-                await asyncio.to_thread(
-                    store.set_run_state, cid, "RUN_STATE_RUNNING", touch_updated=True
+            final_prompt = build_prompt_with_attachments(body.prompt, attachments)
+            try:
+                conv = await bridge.create_conversation(
+                    prompt_text=final_prompt,
+                    project_id=body.project_id,
+                    title=body.title,
+                    model=body.model,
                 )
-            await asyncio.to_thread(store.sync_transcripts, cid)
-        saved_conv = await asyncio.to_thread(store.get_conversation, cid) if cid else None
-        result_conv: dict[str, Any] = dict(saved_conv) if saved_conv else dict(conv)
-        if not result_conv.get("title") or result_conv.get("title") == "(未命名会话)":
-            fallback = (body.title or body.prompt or "").strip().splitlines()[0][:36] if (body.title or body.prompt) else ""
-            if fallback:
-                result_conv["title"] = fallback
-        if final_prompt and result_conv.get("run_state") != "RUN_STATE_RUNNING":
-            result_conv["run_state"] = "RUN_STATE_RUNNING"
-        return {
-            "conversation": result_conv,
-            "raw": conv,
-            "attached_count": len(attachments),
-        }
+            except DesktopBridgeError as exc:
+                raise HTTPException(status_code=502, detail=str(exc))
+
+            await asyncio.to_thread(store.merge_live_conversations, [conv])
+            cid = str(conv.get("id") or "")
+            if cid:
+                if final_prompt:
+                    await asyncio.to_thread(
+                        store.set_run_state, cid, "RUN_STATE_RUNNING", touch_updated=True
+                    )
+                await asyncio.to_thread(store.sync_transcripts, cid)
+            saved_conv = await asyncio.to_thread(store.get_conversation, cid) if cid else None
+            result_conv: dict[str, Any] = dict(saved_conv) if saved_conv else dict(conv)
+            if not result_conv.get("title") or result_conv.get("title") == "(未命名会话)":
+                fallback = (body.title or body.prompt or "").strip().splitlines()[0][:36] if (body.title or body.prompt) else ""
+                if fallback:
+                    result_conv["title"] = fallback
+            if final_prompt and result_conv.get("run_state") != "RUN_STATE_RUNNING":
+                result_conv["run_state"] = "RUN_STATE_RUNNING"
+            return {
+                "conversation": result_conv,
+                "raw": conv,
+                "attached_count": len(attachments),
+            }
+
+        return await run_idempotent(
+            "create_conv",
+            request,
+            device,
+            body.client_id,
+            _do_create,
+        )
 
     @app.get("/api/conversations/{conversation_id}")
     async def get_conversation(
@@ -1849,32 +1921,42 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     async def send_message(
         conversation_id: str,
         body: SendMessageRequest,
-        _device: dict[str, Any] = Depends(require_auth),
+        request: Request,
+        device: dict[str, Any] = Depends(require_auth),
     ) -> dict[str, Any]:
         """Send a follow-up message (with optional uploaded attachments) to a desktop conversation."""
-        events.clear_stop(conversation_id)
-        attachments: list[dict[str, Any]] = []
-        for aid in body.attachment_ids:
-            rec = await asyncio.to_thread(store.get_attachment_record, aid)
-            if rec:
-                attachments.append(rec)
+        async def _do_send() -> dict[str, Any]:
+            events.clear_stop(conversation_id)
+            attachments: list[dict[str, Any]] = []
+            for aid in body.attachment_ids:
+                rec = await asyncio.to_thread(store.get_attachment_record, aid)
+                if rec:
+                    attachments.append(rec)
 
-        final_prompt = build_prompt_with_attachments(body.content, attachments)
-        if not final_prompt:
-            raise HTTPException(status_code=400, detail="消息内容与附件不能同时为空")
+            final_prompt = build_prompt_with_attachments(body.content, attachments)
+            if not final_prompt:
+                raise HTTPException(status_code=400, detail="消息内容与附件不能同时为空")
 
-        try:
-            res = await bridge.send_message(
-                conversation_id, final_prompt, title=body.title, model=body.model
-            )
-        except DesktopBridgeError as exc:
-            raise HTTPException(status_code=502, detail=str(exc))
-        return {
-            "ok": True,
-            "conversation_id": conversation_id,
-            "attached_count": len(attachments),
-            "bridge_result": res,
-        }
+            try:
+                res = await bridge.send_message(
+                    conversation_id, final_prompt, title=body.title, model=body.model
+                )
+            except DesktopBridgeError as exc:
+                raise HTTPException(status_code=502, detail=str(exc))
+            return {
+                "ok": True,
+                "conversation_id": conversation_id,
+                "attached_count": len(attachments),
+                "bridge_result": res,
+            }
+
+        return await run_idempotent(
+            f"send_msg:{conversation_id}",
+            request,
+            device,
+            body.client_id,
+            _do_send,
+        )
 
     @app.post("/api/conversations/{conversation_id}/stop")
     async def stop_conversation(

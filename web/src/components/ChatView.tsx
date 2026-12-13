@@ -65,6 +65,7 @@ import { isAndroidDevice } from "../lib/platform";
 import type { LightboxImageItem } from "./ImageLightbox";
 import { ContextPopover } from "./ContextPopover";
 import { lazyWithChunkRetry, SheetErrorBoundary } from "../lib/lazyRetry";
+import { useDelayedVisible } from "../lib/useDelayedVisible";
 
 const LazyFilesSheet = lazyWithChunkRetry(() =>
   import("./FilesSheet").then((m) => ({ default: m.FilesSheet }))
@@ -451,6 +452,7 @@ export function ChatView({
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
   const [uploading, setUploading] = useState(false);
   const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
   const [stopping, setStopping] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [contextOpen, setContextOpen] = useState(false);
@@ -1280,6 +1282,10 @@ export function ChatView({
     prevTurnsRef.current = next;
     return next;
   }, [steps, conversation.id]);
+  const showColdSkeleton = useDelayedVisible(
+    turns.length === 0 && pendingMessages.length === 0 && syncing,
+    300
+  );
   const lastUserTurnId = useMemo(() => {
     for (let i = turns.length - 1; i >= 0; i -= 1) {
       if (turns[i].kind === "user") return turns[i].id;
@@ -1386,12 +1392,14 @@ export function ChatView({
   }
 
   async function dispatchOptimisticMessage(pm: OptimisticMessage) {
+    sendingRef.current = true;
     setSending(true);
     try {
       await api.sendMessage(conversation.id, {
         content: pm.content,
         attachment_ids: pm.attachments.map((a) => a.id),
         model: pm.model || undefined,
+        client_id: pm.clientId,
       });
       setPendingMessages((prev) =>
         prev.map((item) =>
@@ -1424,11 +1432,13 @@ export function ChatView({
       );
       onToast(msg);
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   }
 
   async function handleSend() {
+    if (sending || sendingRef.current) return;
     const text = draft.trim();
     if (!text && attachments.length === 0) return;
     const activeModelNow = context?.model || conversation.model || "";
@@ -1457,6 +1467,7 @@ export function ChatView({
   }
 
   async function handleRetryOptimistic(clientId: string) {
+    if (sending || sendingRef.current) return;
     const target = pendingMessages.find((m) => m.clientId === clientId);
     if (!target) return;
     const retried: OptimisticMessage = {
@@ -2524,28 +2535,49 @@ export function ChatView({
         )}
         {turns.length === 0 ? (
           pendingMessages.length > 0 ? null : syncing ? (
-            <div className="space-y-3.5 pt-2" aria-label={t("chat.loading_content_aria")}>
-              <div className="flex justify-end">
-                <div className="w-3/5 max-w-[240px] rounded-[22px] rounded-tr-[6px] bg-[#E8F2FD]/70 p-3.5 space-y-2">
+            showColdSkeleton ? (
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                transition={{ duration: 0.18 }}
+                className="space-y-3.5 pt-2"
+                aria-label={t("chat.loading_content_aria")}
+              >
+                <div className="flex justify-end">
+                  <div className="w-3/5 max-w-[240px] rounded-[22px] rounded-tr-[6px] bg-[#E8F2FD]/70 p-3.5 space-y-2">
+                    <div className="h-3.5 w-full rounded-full agy-skeleton" />
+                    <div className="h-3.5 w-2/3 rounded-full agy-skeleton" />
+                  </div>
+                </div>
+                <div className="lg-card rounded-[24px] p-4 space-y-2.5">
+                  <div className="h-5 w-28 rounded-full agy-skeleton" />
                   <div className="h-3.5 w-full rounded-full agy-skeleton" />
-                  <div className="h-3.5 w-2/3 rounded-full agy-skeleton" />
+                  <div className="h-3.5 w-11/12 rounded-full agy-skeleton" />
+                  <div className="h-3.5 w-3/4 rounded-full agy-skeleton" />
                 </div>
-              </div>
-              <div className="lg-card rounded-[24px] p-4 space-y-2.5">
-                <div className="h-5 w-28 rounded-full agy-skeleton" />
-                <div className="h-3.5 w-full rounded-full agy-skeleton" />
-                <div className="h-3.5 w-11/12 rounded-full agy-skeleton" />
-                <div className="h-3.5 w-3/4 rounded-full agy-skeleton" />
-              </div>
-              <div className="flex justify-end">
-                <div className="w-2/5 max-w-[180px] rounded-[22px] rounded-tr-[6px] bg-[#E8F2FD]/70 p-3.5">
-                  <div className="h-3.5 w-4/5 rounded-full agy-skeleton" />
+                <div className="flex justify-end">
+                  <div className="w-2/5 max-w-[180px] rounded-[22px] rounded-tr-[6px] bg-[#E8F2FD]/70 p-3.5">
+                    <div className="h-3.5 w-4/5 rounded-full agy-skeleton" />
+                  </div>
                 </div>
-              </div>
-            </div>
+              </motion.div>
+            ) : null
           ) : (
-            <div className="mt-16 text-center text-[13.5px] text-[#636366]">
-              {t("chat.empty")}
+            <div className="mt-16 text-center px-6">
+              <div className="w-12 h-12 mx-auto rounded-[16px] lg-pill flex items-center justify-center text-[#0071E3] mb-3">
+                <Sparkles className="w-5 h-5" />
+              </div>
+              <p className="text-[13.5px] text-[#636366]">
+                {t("chat.empty")}
+              </p>
+              <button
+                type="button"
+                onClick={focusComposerAtEnd}
+                className="mt-4 h-9 px-4 rounded-full bg-[#0071E3] text-white text-[13px] font-semibold shadow-[0_6px_16px_rgba(0,113,227,0.22)] inline-flex items-center gap-1.5 active:scale-[0.97] transition-[transform,opacity,background-color] duration-150 cursor-pointer touch-manipulation"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {t("chat.empty_cta")}
+              </button>
             </div>
           )
         ) : (
@@ -3254,7 +3286,12 @@ export function ChatView({
 
       {/* Lazy-Loaded Modified Files & Git Diff Sheet */}
       {filesEverOpened && (
-        <SheetErrorBoundary onError={() => setFilesOpen(false)}>
+        <SheetErrorBoundary
+          onError={() => {
+            setFilesOpen(false);
+            onToast(t("app.view_error_title"));
+          }}
+        >
           <Suspense fallback={null}>
             <LazyFilesSheet
               open={filesOpen}
@@ -3274,7 +3311,12 @@ export function ChatView({
 
       {/* Lazy-Loaded Local Markdown / Text Document Liquid Glass Reader & One-Tap Copy */}
       {docEverOpened && (
-        <SheetErrorBoundary onError={() => setDocPreview(null)}>
+        <SheetErrorBoundary
+          onError={() => {
+            setDocPreview(null);
+            onToast(t("app.view_error_title"));
+          }}
+        >
           <Suspense fallback={null}>
             <LazyDocViewerSheet
               open={Boolean(docPreview)}
@@ -3315,7 +3357,12 @@ export function ChatView({
 
       {/* Lazy-Loaded Desktop Antigravity Skill Picker */}
       {skillsEverOpened && (
-        <SheetErrorBoundary onError={() => setSkillPickerOpen(false)}>
+        <SheetErrorBoundary
+          onError={() => {
+            setSkillPickerOpen(false);
+            onToast(t("app.view_error_title"));
+          }}
+        >
           <Suspense fallback={null}>
             <LazySkillPickerSheet
               open={skillPickerOpen}
@@ -3331,7 +3378,12 @@ export function ChatView({
 
       {/* Lazy-Loaded In-Chat Model Picker Sheet */}
       {modelsEverOpened && (
-        <SheetErrorBoundary onError={() => setModelPickerOpen(false)}>
+        <SheetErrorBoundary
+          onError={() => {
+            setModelPickerOpen(false);
+            onToast(t("app.view_error_title"));
+          }}
+        >
           <Suspense fallback={null}>
             <LazyModelPickerSheet
               open={modelPickerOpen}
@@ -3354,7 +3406,12 @@ export function ChatView({
 
       {/* Lazy-Loaded Fullscreen Multi-Image Lightbox (Swipe Left/Right + Pinch-to-Zoom + Drag-to-Dismiss) */}
       {lightboxEverOpened && (
-        <SheetErrorBoundary onError={() => setLightboxState(null)}>
+        <SheetErrorBoundary
+          onError={() => {
+            setLightboxState(null);
+            onToast(t("app.view_error_title"));
+          }}
+        >
           <Suspense fallback={null}>
             <LazyImageLightbox
               open={Boolean(lightboxState)}

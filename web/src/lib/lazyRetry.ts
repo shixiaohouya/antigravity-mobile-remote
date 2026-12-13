@@ -33,6 +33,7 @@ export function lazyWithChunkRetry<T extends ComponentType<any>>(
 interface SheetErrorBoundaryProps {
   children: ReactNode;
   onError?: () => void;
+  fallback?: (reset: () => void) => ReactNode;
 }
 
 interface SheetErrorBoundaryState {
@@ -51,12 +52,20 @@ export class SheetErrorBoundary extends Component<
 
   componentDidCatch() {
     this.props.onError?.();
-    // Auto-reset after a tick so the user can retry cleanly without being locked out
-    window.setTimeout(() => this.setState({ hasError: false }), 1200);
+    if (!this.props.fallback) {
+      // Auto-reset after a tick so the user can retry cleanly without being locked out
+      window.setTimeout(() => this.setState({ hasError: false }), 1200);
+    }
   }
 
+  private reset = () => {
+    this.setState({ hasError: false });
+  };
+
   render() {
-    if (this.state.hasError) return null;
+    if (this.state.hasError) {
+      return this.props.fallback ? this.props.fallback(this.reset) : null;
+    }
     return this.props.children;
   }
 }

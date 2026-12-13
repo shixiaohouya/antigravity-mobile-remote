@@ -44,6 +44,8 @@ export function NewChatSheet({
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
   const [uploading, setUploading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const pendingClientIdRef = useRef<string | null>(null);
   const [skills, setSkills] = useState<SkillItem[]>([]);
   const [skillsLoading, setSkillsLoading] = useState(false);
   const [skillPickerOpen, setSkillPickerOpen] = useState(false);
@@ -149,15 +151,24 @@ export function NewChatSheet({
     }
   }
 
+  useEffect(() => {
+    pendingClientIdRef.current = null;
+  }, [open, prompt, title, projectId, model, attachments.length]);
+
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
+    if (submitting || submittingRef.current) return;
     if (!prompt.trim() && attachments.length === 0) {
       onToast(t("newchat.empty_toast"));
       return;
     }
+    submittingRef.current = true;
     setSubmitting(true);
     const submittedPrompt = prompt.trim();
     const submittedAttachments = [...attachments];
+    const clientId = (pendingClientIdRef.current ??= `new-${Date.now()}-${Math.random()
+      .toString(36)
+      .slice(2, 7)}`);
     try {
       const res = await api.createConversation({
         project_id: projectId || undefined,
@@ -165,7 +176,9 @@ export function NewChatSheet({
         model: model || undefined,
         prompt: submittedPrompt,
         attachment_ids: submittedAttachments.map((a) => a.id),
+        client_id: clientId,
       });
+      pendingClientIdRef.current = null;
       setPrompt("");
       setTitle("");
       setAttachments([]);
@@ -174,6 +187,7 @@ export function NewChatSheet({
     } catch (err: unknown) {
       onToast(err instanceof ApiError ? err.message : t("newchat.create_failed"));
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   }

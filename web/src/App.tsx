@@ -34,6 +34,7 @@ import { ApprovalModal } from "./components/ApprovalModal";
 import { FaceIdLockScreen } from "./components/FaceIdLockScreen";
 import { DynamicIslandToast } from "./components/DynamicIslandToast";
 import { lazyWithChunkRetry, SheetErrorBoundary } from "./lib/lazyRetry";
+import { ViewErrorBoundary } from "./components/ViewErrorBoundary";
 import { useBackHandler } from "./lib/backStack";
 import {
   isAndroidDevice,
@@ -1233,62 +1234,78 @@ export default function App() {
           activeConversation ? "pointer-events-none select-none" : ""
         }`}
       >
-        <HomeView
-          conversations={conversations}
-          projectGroups={projectGroups}
-          projects={projects}
-          viewMode={viewMode}
-          onChangeViewMode={handleChangeViewMode}
-          onOpenConversation={handleOpenConversation}
-          onOpenNewChat={handleOpenNewChat}
-          onRefresh={handleRefreshHome}
-          onHardReload={handleHardReload}
-          onToast={showToast}
-          updateAvailable={updateAvailable}
-          syncing={syncing}
-          connectionState={connectionState}
-          systemStatus={systemStatus}
-          notificationBell={notificationBell}
-          unreadMetaByConvId={unreadMetaByConvId}
-          searchText={homeSearchText}
-          onChangeSearchText={setHomeSearchText}
-          collapsedProjects={collapsedProjects}
-          onChangeCollapsedProjects={setCollapsedProjects}
-          expandedAllByProject={expandedAllByProject}
-          onChangeExpandedAllByProject={setExpandedAllByProject}
-          initialScrollTop={homeScrollTopRef.current}
-          onScrollPositionChange={handleHomeScrollChange}
-          isBackground={Boolean(activeConversation)}
-          onUpdateConversation={handleUpdateConversation}
-          pushEnabled={pushEnabled}
-          pushBusy={pushBusy}
-          onTogglePush={handleTogglePush}
-          onTestPush={handleTestPush}
-          faceIdEnabled={faceIdEnabled}
-          faceIdBusy={faceIdBusy}
-          onToggleFaceId={handleToggleFaceId}
-          canInstallApp={Boolean(installPrompt)}
-          onInstallApp={handleInstallApp}
-          onLogout={handleLogout}
-        />
+        <ViewErrorBoundary
+          title={t("app.view_error_title")}
+          description={t("app.view_error_desc")}
+          retryLabel={t("chat.retry")}
+          onRetry={() => void refreshHomeData(true)}
+        >
+          <HomeView
+            conversations={conversations}
+            projectGroups={projectGroups}
+            projects={projects}
+            viewMode={viewMode}
+            onChangeViewMode={handleChangeViewMode}
+            onOpenConversation={handleOpenConversation}
+            onOpenNewChat={handleOpenNewChat}
+            onRefresh={handleRefreshHome}
+            onHardReload={handleHardReload}
+            onToast={showToast}
+            updateAvailable={updateAvailable}
+            syncing={syncing}
+            connectionState={connectionState}
+            systemStatus={systemStatus}
+            notificationBell={notificationBell}
+            unreadMetaByConvId={unreadMetaByConvId}
+            searchText={homeSearchText}
+            onChangeSearchText={setHomeSearchText}
+            collapsedProjects={collapsedProjects}
+            onChangeCollapsedProjects={setCollapsedProjects}
+            expandedAllByProject={expandedAllByProject}
+            onChangeExpandedAllByProject={setExpandedAllByProject}
+            initialScrollTop={homeScrollTopRef.current}
+            onScrollPositionChange={handleHomeScrollChange}
+            isBackground={Boolean(activeConversation)}
+            onUpdateConversation={handleUpdateConversation}
+            pushEnabled={pushEnabled}
+            pushBusy={pushBusy}
+            onTogglePush={handleTogglePush}
+            onTestPush={handleTestPush}
+            faceIdEnabled={faceIdEnabled}
+            faceIdBusy={faceIdBusy}
+            onToggleFaceId={handleToggleFaceId}
+            canInstallApp={Boolean(installPrompt)}
+            onInstallApp={handleInstallApp}
+            onLogout={handleLogout}
+          />
+        </ViewErrorBoundary>
       </div>
 
       {/* Interactive ChatView Top Layer (isolated z-20 GPU layer above static z-0 HomeView) */}
       {activeConversation && (
         <div className="absolute inset-0 z-20 isolate">
-          <ChatView
-            key={activeConversation.id}
-            conversation={activeConversation}
-            connectionState={connectionState}
-            onBack={handleCloseActiveChat}
-            onHardReload={handleHardReload}
-            updateAvailable={updateAvailable}
-            notificationBell={notificationBell}
-            onUpdateConversation={handleUpdateConversation}
-            onToast={showToast}
-            onAuthExpired={handleAuthExpired}
-            onMetaUpdated={handleMetaUpdated}
-          />
+          <ViewErrorBoundary
+            resetKey={activeConversation.id}
+            title={t("app.view_error_title")}
+            description={t("app.view_error_desc")}
+            retryLabel={t("chat.retry")}
+            secondaryLabel={t("app.view_error_back")}
+            onSecondary={handleCloseActiveChat}
+          >
+            <ChatView
+              key={activeConversation.id}
+              conversation={activeConversation}
+              connectionState={connectionState}
+              onBack={handleCloseActiveChat}
+              onHardReload={handleHardReload}
+              updateAvailable={updateAvailable}
+              notificationBell={notificationBell}
+              onUpdateConversation={handleUpdateConversation}
+              onToast={showToast}
+              onAuthExpired={handleAuthExpired}
+              onMetaUpdated={handleMetaUpdated}
+            />
+          </ViewErrorBoundary>
         </div>
       )}
 
@@ -1318,7 +1335,12 @@ export default function App() {
       <ApprovalModal approvals={approvals} onDecide={handleDecideApproval} />
 
       {newChatEverOpened && (
-        <SheetErrorBoundary onError={() => setNewChatOpen(false)}>
+        <SheetErrorBoundary
+          onError={() => {
+            setNewChatOpen(false);
+            showToast(t("app.view_error_title"));
+          }}
+        >
           <Suspense fallback={null}>
             <LazyNewChatSheet
               open={newChatOpen}

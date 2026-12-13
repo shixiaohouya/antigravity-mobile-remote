@@ -846,20 +846,23 @@ export const api = {
     model?: string;
     prompt: string;
     attachment_ids?: string[];
+    client_id?: string;
   }) =>
     apiFetch<{ conversation: ConversationItem }>("/api/conversations", {
       method: "POST",
+      headers: payload.client_id ? { "Idempotency-Key": payload.client_id } : undefined,
       body: JSON.stringify(payload),
     }),
 
   sendMessage: (
     conversationId: string,
-    payload: { content: string; attachment_ids?: string[]; model?: string }
+    payload: { content: string; attachment_ids?: string[]; model?: string; client_id?: string }
   ) =>
     apiFetch<{ ok: boolean; conversation_id: string }>(
       `/api/conversations/${encodeURIComponent(conversationId)}/messages`,
       {
         method: "POST",
+        headers: payload.client_id ? { "Idempotency-Key": payload.client_id } : undefined,
         body: JSON.stringify(payload),
       }
     ),

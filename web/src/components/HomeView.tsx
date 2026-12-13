@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { AnimatePresence, motion, useDragControls } from "framer-motion";
 import {
   Archive,
@@ -32,6 +32,7 @@ import type {
   SystemStatus,
 } from "../types";
 import { api, detectConnectionKind, type ConnectionState } from "../lib/api";
+import { useDelayedVisible } from "../lib/useDelayedVisible";
 import { useBackHandler } from "../lib/backStack";
 import { isAndroidDevice } from "../lib/platform";
 import { mirrorCache } from "../lib/cache";
@@ -194,6 +195,17 @@ export const HomeView = memo(function HomeView({
   const { lang, pref, setPref, toggleLang, t } = useI18n();
   const actionDragControls = useDragControls();
   const conn = detectConnectionKind(lang);
+  const [debouncedSearch, setDebouncedSearch] = useState(searchText);
+  const showSkeleton = useDelayedVisible(!searchText && syncing, 300);
+
+  useEffect(() => {
+    if (!searchText) {
+      setDebouncedSearch("");
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedSearch(searchText), 300);
+    return () => window.clearTimeout(timer);
+  }, [searchText]);
 
   // Restore exact scroll position synchronously when returning to foreground
   useLayoutEffect(() => {
@@ -371,7 +383,7 @@ export const HomeView = memo(function HomeView({
   };
 
   const filteredGroups = useMemo(() => {
-    const q = searchText.trim().toLowerCase();
+    const q = debouncedSearch.trim().toLowerCase();
     const out: ProjectConversationGroup[] = [];
     for (const g of projectGroups) {
       const key = g.project_id || "__ungrouped__";
@@ -412,10 +424,10 @@ export const HomeView = memo(function HomeView({
       if (aReal !== bReal) return bReal - aReal;
       return (b.last_active_at || "").localeCompare(a.last_active_at || "");
     });
-  }, [projectGroups, searchText, expandedAllByProject, unreadMetaByConvId]);
+  }, [projectGroups, debouncedSearch, expandedAllByProject, unreadMetaByConvId]);
 
   const filteredFlat = useMemo(() => {
-    const q = searchText.trim().toLowerCase();
+    const q = debouncedSearch.trim().toLowerCase();
     const list = !q
       ? conversations
       : conversations.filter(
@@ -425,7 +437,7 @@ export const HomeView = memo(function HomeView({
             c.project_name.toLowerCase().includes(q)
         );
     return sortConversationsForDisplay(list);
-  }, [conversations, searchText, unreadMetaByConvId]);
+  }, [conversations, debouncedSearch, unreadMetaByConvId]);
 
   async function handleToggleExpandMore(group: ProjectConversationGroup) {
     const key = group.project_id || "__ungrouped__";
@@ -751,7 +763,10 @@ export const HomeView = memo(function HomeView({
             {searchText && (
               <button
                 type="button"
-                onClick={() => setSearchText("")}
+                onClick={() => {
+                  setSearchText("");
+                  setDebouncedSearch("");
+                }}
                 aria-label={t("home.search_clear_aria")}
                 className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-[#0F172A]/8 flex items-center justify-center text-[#515154] cursor-pointer touch-manipulation"
               >
@@ -844,7 +859,7 @@ export const HomeView = memo(function HomeView({
 
         <div className="space-y-2.5">
         {/* Priority Pinned & Starred Conversations Strip (1-tap jump to active focus threads) */}
-        {priorityConversations.length > 0 && !searchText.trim() && (
+        {priorityConversations.length > 0 && !debouncedSearch.trim() && (
           <section className="lg-card rounded-[20px] overflow-hidden">
             <div className="flex items-center justify-between px-3.5 py-2 bg-[#E8F2FD]/65 border-b border-[#0071E3]/10">
               <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#0058B3]">
@@ -928,39 +943,71 @@ export const HomeView = memo(function HomeView({
         {viewMode === "projects" ? (
           filteredGroups.length === 0 ? (
             !searchText && syncing ? (
-              <div className="space-y-3" aria-label={t("home.loading_projects_aria")}>
-                {[0, 1, 2].map((i) => (
-                  <div key={i} className="lg-card rounded-[22px] p-4 space-y-3">
-                    <div className="flex items-center gap-2">
-                      <div className="w-5 h-5 rounded-md agy-skeleton" />
-                      <div className="h-4 w-36 rounded-full agy-skeleton" />
+              showSkeleton ? (
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  transition={{ duration: 0.18 }}
+                  className="space-y-3"
+                  aria-label={t("home.loading_projects_aria")}
+                >
+                  {[0, 1, 2].map((i) => (
+                    <div key={i} className="lg-card rounded-[22px] p-4 space-y-3">
+                      <div className="flex items-center gap-2">
+                        <div className="w-5 h-5 rounded-md agy-skeleton" />
+                        <div className="h-4 w-36 rounded-full agy-skeleton" />
+                      </div>
+                      <div className="space-y-2.5 pt-1">
+                        <div className="h-3.5 w-3/4 rounded-full agy-skeleton" />
+                        <div className="h-3 w-1/2 rounded-full agy-skeleton" />
+                      </div>
                     </div>
-                    <div className="space-y-2.5 pt-1">
-                      <div className="h-3.5 w-3/4 rounded-full agy-skeleton" />
-                      <div className="h-3 w-1/2 rounded-full agy-skeleton" />
-                    </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </motion.div>
+              ) : null
             ) : (
             <div className="mt-14 text-center px-6">
               <div className="w-13 h-13 mx-auto rounded-[18px] lg-pill flex items-center justify-center text-[#0071E3] mb-3">
                 <FolderOpen className="w-5 h-5" />
               </div>
               <p className="text-[15px] font-semibold text-[#1D1D1F]">
-                {searchText ? t("home.empty_projects_search") : t("home.empty_projects_syncing")}
+                {debouncedSearch.trim() ? t("home.empty_projects_search") : t("home.empty_projects_syncing")}
               </p>
               <p className="text-[12.5px] text-[#636366] mt-1">
-                {searchText
+                {debouncedSearch.trim()
                   ? t("home.empty_projects_search_hint")
                   : t("home.empty_projects_new_hint")}
               </p>
+              <button
+                type="button"
+                onClick={() => {
+                  if (debouncedSearch.trim()) {
+                    setSearchText("");
+                    setDebouncedSearch("");
+                  } else {
+                    onOpenNewChat();
+                  }
+                }}
+                className="mt-4 h-9 px-4 rounded-full bg-[#0071E3] text-white text-[13px] font-semibold shadow-[0_6px_16px_rgba(0,113,227,0.22)] inline-flex items-center gap-1.5 active:scale-[0.97] transition-[transform,opacity,background-color] duration-150 cursor-pointer touch-manipulation"
+              >
+                {debouncedSearch.trim() ? (
+                  <>
+                    <X className="w-3.5 h-3.5" />
+                    {t("home.clear_search")}
+                  </>
+                ) : (
+                  <>
+                    <Plus className="w-3.5 h-3.5" />
+                    {t("home.new")}
+                  </>
+                )}
+              </button>
             </div>
             )
           ) : (
             filteredGroups.map((group) => {
               const key = group.project_id || "__ungrouped__";
-              const isCollapsed = Boolean(collapsedProjects[key]) && !searchText.trim();
+              const isCollapsed = Boolean(collapsedProjects[key]) && !debouncedSearch.trim();
               const expandedItems = expandedAllByProject[key];
               const displayItems = expandedItems
                 ? sortConversationsForDisplay(expandedItems)
@@ -1131,7 +1178,7 @@ export const HomeView = memo(function HomeView({
                       </div>
 
                       {/* Expand more / Collapse back to 3 */}
-                      {(group.has_more || isExpandedAll) && !searchText.trim() && (
+                      {(group.has_more || isExpandedAll) && !debouncedSearch.trim() && (
                         <button
                           type="button"
                           disabled={isLoadingMore}
@@ -1155,23 +1202,60 @@ export const HomeView = memo(function HomeView({
           )
         ) : filteredFlat.length === 0 ? (
           !searchText && syncing ? (
-            <div className="space-y-3" aria-label={t("home.loading_convs_aria")}>
-              {[0, 1, 2, 3].map((i) => (
-                <div key={i} className="lg-card rounded-[22px] p-4 space-y-2.5">
-                  <div className="h-3.5 w-24 rounded-full agy-skeleton" />
-                  <div className="h-4 w-4/5 rounded-full agy-skeleton" />
-                  <div className="h-3 w-3/5 rounded-full agy-skeleton" />
-                </div>
-              ))}
-            </div>
+            showSkeleton ? (
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                transition={{ duration: 0.18 }}
+                className="space-y-3"
+                aria-label={t("home.loading_convs_aria")}
+              >
+                {[0, 1, 2, 3].map((i) => (
+                  <div key={i} className="lg-card rounded-[22px] p-4 space-y-2.5">
+                    <div className="h-3.5 w-24 rounded-full agy-skeleton" />
+                    <div className="h-4 w-4/5 rounded-full agy-skeleton" />
+                    <div className="h-3 w-3/5 rounded-full agy-skeleton" />
+                  </div>
+                ))}
+              </motion.div>
+            ) : null
           ) : (
           <div className="mt-14 text-center px-6">
             <div className="w-13 h-13 mx-auto rounded-[18px] lg-pill flex items-center justify-center text-[#0071E3] mb-3">
               <FolderOpen className="w-5 h-5" />
             </div>
             <p className="text-[15px] font-semibold text-[#1D1D1F]">
-              {searchText ? t("home.empty_convs_search") : t("home.empty_convs_syncing")}
+              {debouncedSearch.trim() ? t("home.empty_convs_search") : t("home.empty_convs_syncing")}
             </p>
+            <p className="text-[12.5px] text-[#636366] mt-1">
+              {debouncedSearch.trim()
+                ? t("home.empty_projects_search_hint")
+                : t("home.empty_projects_new_hint")}
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                if (debouncedSearch.trim()) {
+                  setSearchText("");
+                  setDebouncedSearch("");
+                } else {
+                  onOpenNewChat();
+                }
+              }}
+              className="mt-4 h-9 px-4 rounded-full bg-[#0071E3] text-white text-[13px] font-semibold shadow-[0_6px_16px_rgba(0,113,227,0.22)] inline-flex items-center gap-1.5 active:scale-[0.97] transition-[transform,opacity,background-color] duration-150 cursor-pointer touch-manipulation"
+            >
+              {debouncedSearch.trim() ? (
+                <>
+                  <X className="w-3.5 h-3.5" />
+                  {t("home.clear_search")}
+                </>
+              ) : (
+                <>
+                  <Plus className="w-3.5 h-3.5" />
+                  {t("home.new")}
+                </>
+              )}
+            </button>
           </div>
           )
         ) : (
