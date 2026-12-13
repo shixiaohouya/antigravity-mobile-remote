@@ -9,7 +9,7 @@
   <p><i>苹果 iOS 27 液态玻璃 PWA · iOS &amp; Android 双端适配 · 锁屏系统推送 · 生物识别应用锁 · 电脑 Skill 随手调用</i></p>
 
   <p>
-    <a href="https://github.com/shixiaohouya/antigravity-mobile-remote/releases/tag/v1.9.0"><img src="https://img.shields.io/badge/版本-v1.9.0-0071E3?style=flat-square" alt="版本 v1.9.0" /></a>
+    <a href="https://github.com/shixiaohouya/antigravity-mobile-remote/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/版本-v2.0.0-0071E3?style=flat-square" alt="版本 v2.0.0" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/协议-MIT-1F9D45?style=flat-square" alt="MIT License" /></a>
     <img src="https://img.shields.io/badge/平台-macOS%20%2B%20iOS%20%2B%20Android-1D1D1F?style=flat-square&logo=apple&logoColor=white" alt="macOS + iOS + Android" />
     <img src="https://img.shields.io/badge/5G%20穿透-Cloudflare%20HTTP%2F2-F38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare HTTP/2" />
@@ -83,7 +83,7 @@ flowchart LR
 
 ### 方式一（最省心推荐）：下载预编译 Release 包 + 发一段话给 Antigravity 自动装
 
-1. 前往 [**Releases 最新版**](https://github.com/shixiaohouya/antigravity-mobile-remote/releases/latest) 下载 **`Antigravity-Mobile-Remote-v1.9.0.zip`**（已内置编译好的 `web/dist/`，**免装 Node.js / pnpm**）。
+1. 前往 [**Releases 最新版**](https://github.com/shixiaohouya/antigravity-mobile-remote/releases/latest) 下载 **`Antigravity-Mobile-Remote-v2.0.0.zip`**（已内置编译好的 `web/dist/`，**免装 Node.js / pnpm**）。
 2. 解压到你 Mac 上一个不会乱删的常驻目录（如 `~/Applications/Antigravity-Mobile-Remote`），**用 Antigravity 打开该文件夹**，直接把下面这段话发给它：
 
 ```text
@@ -143,7 +143,8 @@ antigravity-mobile-remote/
 - [x] **`v1.7.0` · 双保险停止、带原附件重编、多图左右滑灯箱与 PDF/MD 根治修复**：重写 3 槽横向轮播多图灯箱（方向锁防误触 + 邻图预加载 + PDF 放大翻页）；新增手机端双保险红色停止按钮（底部发送键运行态自动切红 + 进度卡常驻停止胶囊 + `PreToolUse` 覆盖 6 类工具 `<2ms` 硬刹车）；新增已发消息“重新编辑 / 停止并重编”与待送达气泡“撤回重编”（`POST /api/attachments/reattach` 零流量复用原附件）；四层根治懒加载分片缓存投毒（缺失 `/assets/*` 返回 `404` + SW `v12.23 / assets-v2` 防缓存 HTML + `lazyWithChunkRetry` 自愈边界 + `.docx`/`.xlsx`/`.zip` 下载卡片）；彻底修复新版 `gitFolder` 项目与截断长日志导致的 PDF / `.md` 误报 403（含 macOS APFS NFC/NFD 归一化）
 - [x] **`v1.8.0` · 全栈性能引擎、一轮一卡极简步骤与热更新提速**：新增 `TranscriptTailEngine` 增量 `os.pread` 续读与 `orjson` 解析、macOS 原生 `kqueue` 文件监听与单生产者共享 SSE 广播、持久化 SQLite WAL 连接池加差异写入、`/api/bootstrap` 聚合首屏与弱 ETag `304` 校验、`ListConversations` `pageSize<=50` 避开延迟陡坡、哨兵快速放行与原生 socket 插件 Hook、构建期 Brotli/Gzip 预压缩将静态包从 `766.16 KB` 压至 `190.76 KB`；聊天页升级一轮一卡合并与三层按需步骤折叠，自动过滤内部状态噪音、按中文分类汇总工具、按需 4 路并发拉取思考过程并支持站内搜索自动展开；SW `v12.26` 精简安装预缓存且硬刷新保留不可变哈希库包，同时新增 `Settings` 路径隔离护栏与 `PRAGMA data_version` 外部改库自动自愈，后端回归测试扩至 38 项全通过
 - [x] **`v1.9.0` · Android PWA 完整适配与同步自愈加固**：新增 LIFO 系统返回键与全面屏侧滑历史栈 `useBackHandler` 逐层关闭弹窗与聊天页，安卓端自动避让左边缘 `0–23 px` 系统手势且 iOS `0–72 px` 零退化；补齐 `interactive-widget=resizes-visual` 与 `window.resize` 软键盘视口联动、视频 HLS 运行期失败自动回退 540p 流畅 MP4、按平台自动切换默认设备名与指纹生物识别文案、状态抽屉优先显示局域网 IP、Chrome `beforeinstallprompt` 一键安装到主屏幕、低端安卓 GPU 轻量模糊档及 SW `v12.27`，经 Android 16 ARM64 Chrome 133 实机验证；同步纳入 LS 瞬时超时防误扫子代理护栏与 `deep_sync` 指数退避重试，后端回归测试达 39 项全通过
-- [ ] **`v2.0.0` · 多引擎统一遥控（Multi-Agent）**：自动探测本机已安装工具，按需扩展支持 **Claude Code**（`--resume` 流式续聊 + 原生 Hooks 推送审批 + Claude Skills）与 **Codex CLI**（`codex exec resume` 流式输出），实现一台 iPhone 统管 Mac 多套 AI 编程助手
+- [x] **`v2.0.0` · Codex 双工作台、交互式多选题弹窗与划词评论**：自动探测本机 **Codex CLI / Codex Desktop**，新增完全隔离的首页双工作台切换器（`Antigravity` / `Codex`，独立 IndexedDB 镜像与 ETag），只读 WAL 毫秒级同步全部 Codex 项目、会话、思考、命令、文件修改、子代理与精确上下文占比，通过官方 `codex app-server` JSON-RPC 支持新建/续聊/中途插话/打断/压缩/归档/原生图片发送、推理深度与审批策略切换；新增双引擎居中液态玻璃**交互式多选题弹窗**（Antigravity `ask_question` 零阻塞 Hook 与 Codex `requestUserInput`）以及对话流/文档预览**划词选中评论队列**，升级 SW `v12.30`，后端 46 项回归测试全绿
+- [ ] **`v2.1.0` · Claude Code 工作台扩展**：按需扩展支持 **Claude Code**（`--resume` 流式续聊 + 原生 Hooks 推送审批 + Claude Skills），实现一台手机统管 Mac 全家桶 AI 编程助手
 
 ---
 
