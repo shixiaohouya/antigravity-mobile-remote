@@ -26,6 +26,7 @@ import {
   X,
 } from "lucide-react";
 import type {
+  AgentEngine,
   ConversationItem,
   ProjectConversationGroup,
   ProjectItem,
@@ -41,6 +42,9 @@ import { localizeProjectName, translate, useI18n, type LangPref } from "../lib/i
 import { SwipeableRow } from "./SwipeableRow";
 
 interface HomeViewProps {
+  activeEngine: AgentEngine;
+  availableEngines: AgentEngine[];
+  onChangeEngine: (engine: AgentEngine) => void;
   conversations: ConversationItem[];
   projectGroups: ProjectConversationGroup[];
   projects: ProjectItem[];
@@ -95,6 +99,9 @@ function areHomePropsEqual(prev: HomeViewProps, next: HomeViewProps): boolean {
     return false;
   }
   return (
+    prev.activeEngine === next.activeEngine &&
+    prev.availableEngines === next.availableEngines &&
+    prev.onChangeEngine === next.onChangeEngine &&
     prev.conversations === next.conversations &&
     prev.projectGroups === next.projectGroups &&
     prev.projects === next.projects &&
@@ -134,6 +141,9 @@ function areHomePropsEqual(prev: HomeViewProps, next: HomeViewProps): boolean {
 }
 
 export const HomeView = memo(function HomeView({
+  activeEngine,
+  availableEngines,
+  onChangeEngine,
   conversations,
   projectGroups,
   projects,
@@ -461,7 +471,11 @@ export const HomeView = memo(function HomeView({
     }
     setLoadingMoreKey(key);
     try {
-      const res = await api.listConversations({ project_id: group.project_id, limit: 60 });
+      const res = await api.listConversations({
+        engine: activeEngine,
+        project_id: group.project_id,
+        limit: 60,
+      });
       setExpandedAllByProject((prev) => ({ ...prev, [key]: res.conversations }));
     } catch {
       // keep existing 3 items on transient error
@@ -477,7 +491,7 @@ export const HomeView = memo(function HomeView({
         <div className="flex items-center justify-between gap-1.5">
           <div className="flex items-center gap-1.5 min-w-0">
             <h1 className="text-[18px] font-semibold tracking-tight text-[#1D1D1F] shrink-0">
-              {t("app.brand_home")}
+              {activeEngine === "codex" ? t("engine.codex") : t("app.brand_home")}
             </h1>
             <button
               type="button"
@@ -490,6 +504,10 @@ export const HomeView = memo(function HomeView({
                 className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                   connectionState === "reconnecting"
                     ? "bg-[#D9822B] animate-pulse"
+                    : activeEngine === "codex"
+                    ? systemStatus?.codex_bridge?.available === false
+                      ? "bg-[#E0312B]"
+                      : "bg-[#1F9D45]"
                     : systemStatus?.desktop_bridge.ls_reachable === false
                     ? "bg-[#E0312B]"
                     : "bg-[#1F9D45]"
@@ -547,11 +565,21 @@ export const HomeView = memo(function HomeView({
                   {systemStatus?.hostname || t("conn.mac_default")}
                 </span>
                 <span className="text-[11.5px] font-medium text-[#167936]">
-                  {systemStatus?.desktop_bridge.ls_reachable
+                  {activeEngine === "codex"
+                    ? systemStatus?.codex_bridge?.available
+                      ? t("engine.codex_ready")
+                      : t("engine.codex_offline")
+                    : systemStatus?.desktop_bridge.ls_reachable
                     ? t("conn.desktop_connected")
                     : t("conn.local_log_only")}
                 </span>
               </div>
+              {systemStatus?.codex_bridge?.available && (
+                <div className="font-mono text-[11.5px] text-[#636366] truncate">
+                  {t("engine.codex_cli_label")}
+                  {systemStatus.codex_bridge.version || "Codex CLI"} · {systemStatus.codex_bridge.default_model}
+                </div>
+              )}
               {isAndroid ? (
                 <>
                   {systemStatus?.lan_url && (
@@ -747,6 +775,61 @@ export const HomeView = memo(function HomeView({
             <RotateCw className="w-3.5 h-3.5" />
             {t("home.update_banner")}
           </button>
+        )}
+
+        {/* Dual-Workbench Switcher (Antigravity <-> Codex, completely isolated lists) */}
+        {availableEngines.includes("codex") && (
+          <div
+            role="tablist"
+            aria-label={t("engine.switch_aria")}
+            className="mt-2.5 grid grid-cols-2 p-1 rounded-full lg-pill h-11"
+          >
+            {(["antigravity", "codex"] as AgentEngine[]).map((eng) => {
+              const selected = activeEngine === eng;
+              const codexCount = systemStatus?.codex_bridge?.counts?.conversations;
+              return (
+                <button
+                  key={eng}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  onClick={() => {
+                    if (!selected) onChangeEngine(eng);
+                  }}
+                  className={`relative h-9 rounded-full text-[13px] font-semibold transition-[color,transform] active:scale-[0.98] flex items-center justify-center gap-1.5 cursor-pointer touch-manipulation ${
+                    selected ? "text-[#1D1D1F]" : "text-[#636366]"
+                  }`}
+                >
+                  {selected && (
+                    <motion.span
+                      layoutId="agy-engine-tab-pill"
+                      transition={{ type: "spring", stiffness: 460, damping: 34 }}
+                      className="absolute inset-0 rounded-full bg-white shadow-[0_2px_8px_rgba(15,23,42,0.10)] border border-white"
+                    />
+                  )}
+                  <span className="relative z-10 flex items-center gap-1.5">
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        eng === "codex"
+                          ? selected
+                            ? "bg-[#1D1D1F]"
+                            : "bg-[#8E8E93]"
+                          : selected
+                          ? "bg-[#0071E3]"
+                          : "bg-[#8E8E93]"
+                      }`}
+                    />
+                    {eng === "codex" ? t("engine.codex") : t("engine.antigravity")}
+                    {eng === "codex" && typeof codexCount === "number" && codexCount > 0 && (
+                      <span className="text-[11px] tabular-nums text-[#636366] font-medium">
+                        {codexCount}
+                      </span>
+                    )}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         )}
 
         {/* Search Input + Liquid Glass Segmented Toggle */}

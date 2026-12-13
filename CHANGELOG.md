@@ -2,6 +2,29 @@
 
 All notable changes to **Antigravity Mobile Remote** are documented in this file.
 
+## [v2.0.0] - 2026-12-13
+
+### Codex Dual-Workbench Integration (Strict Engine Isolation)
+- **Read-Only Codex SQLite WAL Indexer (`server/app/indexer/codex_store.py`)**:
+  - Reads `~/.codex/state_5.sqlite` and `~/.codex/thread_history_1.sqlite` strictly in read-only mode (`mode=ro`, `PRAGMA query_only=ON`) so it never contends with Codex Desktop App / CLI writes.
+  - Maps all Codex projects, top-level threads, structured turns/items (`userMessage`, `agentMessage`, `reasoning`, `commandExecution`, `fileChange`, `mcpToolCall`, `webSearch`, `plan`, `imageView`, `imageGeneration`, `subAgentActivity`, `contextCompaction`), active subagents, and exact O(1) tail `last_token_usage` context window percentages from rollout JSONL logs.
+- **Official `codex app-server` JSON-RPC Bridge (`server/app/adapters/codex_bridge.py`, `server/app/main.py`, `server/app/watchers.py`, `server/app/config.py`)**:
+  - On-demand persistent `codex app-server --listen stdio://` bridge supporting `thread/start`, `thread/resume`, `turn/start`, mid-turn `turn/steer`, instant `turn/interrupt`, `thread/compact/start`, `thread/archive` / `unarchive`, `thread/name/set`, merged `model/list`, Codex skills discovery, and native `localImage` multimodal uploads.
+  - Real-time streaming delta overlay with 60ms coalescing through the shared `ConversationStreamHub` SSE pipeline, plus native mobile routing for Codex command/file/permission approvals (`ApprovalModal`) and completion Web Push notifications.
+- **Isolated Dual-Workbench PWA (`App.tsx`, `HomeView.tsx`, `NewChatSheet.tsx`, `ModelPickerSheet.tsx`, `ChatView.tsx`, `cache.ts`, `api.ts`)**:
+  - Adds a Liquid Glass segmented workbench switcher (`Antigravity` | `Codex`) on the Home header with isolated IndexedDB caches, ETag keys, projects, conversation lists, models, and skills.
+  - Supports Codex reasoning effort (`low` / `medium` / `high` / `xhigh` / etc.) and per-thread approval policy overrides (`Follow Mac config` / `On Request` / `Strict` / `Auto`) in both New Chat and in-chat Model Picker.
+
+### Interactive Mobile Question Modal (Antigravity & Codex)
+- **Dual-Engine Multi-Choice Prompt Routing (`server/app/events.py`, `server/app/main.py`, `plugin/hooks/remote_question.py`, `plugin/hooks.json.example`, `web/src/components/QuestionModal.tsx`)**:
+  - Routes Antigravity `ask_question` (via zero-overhead `.mobile_online`-guarded `PreToolUse` hook with instant desktop fallback when offline) and Codex `item/tool/requestUserInput` into a centered iOS Liquid Glass multi-choice modal with single/multi-select, recommended badges, custom "Other" 16px input, countdown timer, and one-tap handoff back to Mac.
+
+### Inline Text Selection Commenting (Desktop Parity)
+- **Thumb-Zone Selection Commenting & Multi-Comment Queue (`web/src/components/SelectionCommentBar.tsx`, `ChatView.tsx`, `DocViewerSheet.tsx`)**:
+  - Long-press text selection inside chat turns or the Markdown/code Document Viewer reveals a thumb-zone Liquid Glass action bar above the composer (avoiding iOS/Android native Copy menus) with **Comment** and **Quote** actions.
+  - Supports queuing multiple inline comments with edit/delete chips before compiling structured Markdown annotations into the outgoing message for both Antigravity and Codex.
+  - Bumped Service Worker shell cache to `agy-mobile-shell-v12.30` and verified **46/46 backend tests**, `pnpm build`, `impeccable detect`, and `agy plugin validate --strict`.
+
 ## [v1.9.0] - 2026-12-09
 
 ### Full Android PWA Adaptation (Zero iOS Regression)

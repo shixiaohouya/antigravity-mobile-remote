@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, useDragControls } from "framer-motion";
 import { Film, ImagePlus, Paperclip, Send, Sparkles, X } from "lucide-react";
 import type {
+  AgentEngine,
   ConversationItem,
   ModelItem,
   ProjectItem,
@@ -15,6 +16,7 @@ import { SkillPickerSheet } from "./SkillPickerSheet";
 
 interface NewChatSheetProps {
   open: boolean;
+  engine?: AgentEngine;
   onClose: () => void;
   projects: ProjectItem[];
   models: ModelItem[];
@@ -29,6 +31,7 @@ interface NewChatSheetProps {
 
 export function NewChatSheet({
   open,
+  engine = "antigravity",
   onClose,
   projects,
   models,
@@ -37,8 +40,11 @@ export function NewChatSheet({
   onToast,
 }: NewChatSheetProps) {
   const { lang, t } = useI18n();
+  const isCodex = engine === "codex";
   const [projectId, setProjectId] = useState(defaultProjectId || projects[0]?.id || "");
   const [model, setModel] = useState("");
+  const [reasoningEffort, setReasoningEffort] = useState("");
+  const [approvalPolicy, setApprovalPolicy] = useState("");
   const [title, setTitle] = useState("");
   const [prompt, setPrompt] = useState("");
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
@@ -58,16 +64,26 @@ export function NewChatSheet({
   useEffect(() => {
     if (open) {
       setProjectId(defaultProjectId || projects[0]?.id || "");
+      setModel("");
+      setReasoningEffort("");
+      setApprovalPolicy("");
+      setSkills([]);
     } else {
       setDetent("half");
     }
-  }, [open, defaultProjectId, projects]);
+  }, [open, engine, defaultProjectId, projects]);
+
+  const codexEffortOptions = useMemo(() => {
+    const target = models.find((m) => m.id === model) || models[0];
+    return target?.supported_efforts?.length ? target.supported_efforts : ["low", "medium", "high", "xhigh"];
+  }, [models, model]);
 
   const loadSkills = useCallback(
     async (refresh = false) => {
       setSkillsLoading(true);
       try {
         const res = await api.listSkills({
+          engine,
           project_id: projectId || undefined,
           refresh,
         });
@@ -78,11 +94,11 @@ export function NewChatSheet({
         setSkillsLoading(false);
       }
     },
-    [projectId]
+    [engine, projectId]
   );
 
   const slashQuery = useMemo(() => {
-    const m = prompt.match(/(?:^|\s)\/([a-zA-Z0-9_-]*)$/);
+    const m = prompt.match(/(?:^|\s)[/$]([a-zA-Z0-9_-]*)$/);
     return m ? m[1].toLowerCase() : null;
   }, [prompt]);
 
@@ -107,8 +123,8 @@ export function NewChatSheet({
   function insertSkillCommand(skill: SkillItem) {
     const cmd = `${skill.slash_command} `;
     setPrompt((prev) => {
-      if (/(?:^|\s)\/[a-zA-Z0-9_-]*$/.test(prev)) {
-        return prev.replace(/(^|\s)\/[a-zA-Z0-9_-]*$/, `$1${cmd}`);
+      if (/(?:^|\s)[/$][a-zA-Z0-9_-]*$/.test(prev)) {
+        return prev.replace(/(^|\s)[/$][a-zA-Z0-9_-]*$/, `$1${cmd}`);
       }
       if (!prev.trim()) return cmd;
       return prev.endsWith(" ") || prev.endsWith("\n") ? `${prev}${cmd}` : `${prev} ${cmd}`;
@@ -153,7 +169,7 @@ export function NewChatSheet({
 
   useEffect(() => {
     pendingClientIdRef.current = null;
-  }, [open, prompt, title, projectId, model, attachments.length]);
+  }, [open, engine, prompt, title, projectId, model, reasoningEffort, approvalPolicy, attachments.length]);
 
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
@@ -171,9 +187,12 @@ export function NewChatSheet({
       .slice(2, 7)}`);
     try {
       const res = await api.createConversation({
+        engine,
         project_id: projectId || undefined,
         title: title.trim() || undefined,
         model: model || undefined,
+        reasoning_effort: isCodex && reasoningEffort ? reasoningEffort : undefined,
+        approval_policy: isCodex && approvalPolicy ? approvalPolicy : undefined,
         prompt: submittedPrompt,
         attachment_ids: submittedAttachments.map((a) => a.id),
         client_id: clientId,
@@ -245,9 +264,16 @@ export function NewChatSheet({
               <span className="w-10 h-1 rounded-full bg-[#1D1D1F]/22" aria-hidden="true" />
             </button>
             <div className="flex items-center justify-between px-4 pb-2.5">
-              <h2 className="text-[16.5px] font-semibold tracking-tight text-[#1D1D1F]">
-                {t("newchat.title")}
-              </h2>
+              <div className="flex items-center gap-2 min-w-0">
+                <h2 className="text-[16.5px] font-semibold tracking-tight text-[#1D1D1F] truncate">
+                  {isCodex ? t("newchat.title_codex") : t("newchat.title")}
+                </h2>
+                {isCodex && (
+                  <span className="shrink-0 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#1D1D1F] text-white">
+                    Codex
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
                 onPointerDown={(e) => e.stopPropagation()}
@@ -298,6 +324,43 @@ export function NewChatSheet({
                 </select>
               </div>
             </div>
+
+            {isCodex && (
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[12.5px] font-medium text-[#515154] mb-1">
+                    {t("codex.effort_label")}
+                  </label>
+                  <select
+                    value={reasoningEffort}
+                    onChange={(e) => setReasoningEffort(e.target.value)}
+                    className="w-full h-11 px-3 rounded-2xl bg-white/88 border border-[#0F172A]/10 text-[15px] text-[#1D1D1F] focus:outline-none focus:border-[#0071E3] focus:ring-2 focus:ring-[#0071E3]/15"
+                  >
+                    <option value="">{t("codex.effort_default")}</option>
+                    {codexEffortOptions.map((eff) => (
+                      <option key={eff} value={eff}>
+                        {eff}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[12.5px] font-medium text-[#515154] mb-1">
+                    {t("codex.approval_label")}
+                  </label>
+                  <select
+                    value={approvalPolicy}
+                    onChange={(e) => setApprovalPolicy(e.target.value)}
+                    className="w-full h-11 px-3 rounded-2xl bg-white/88 border border-[#0F172A]/10 text-[15px] text-[#1D1D1F] focus:outline-none focus:border-[#0071E3] focus:ring-2 focus:ring-[#0071E3]/15"
+                  >
+                    <option value="">{t("codex.approval_default")}</option>
+                    <option value="on-request">{t("codex.approval_on_request")}</option>
+                    <option value="untrusted">{t("codex.approval_untrusted")}</option>
+                    <option value="never">{t("codex.approval_never")}</option>
+                  </select>
+                </div>
+              </div>
+            )}
 
             <div>
               <label className="block text-[12.5px] font-medium text-[#515154] mb-1">

@@ -14,6 +14,7 @@ import type {
   FilesDiffPayload,
   ModelItem,
   PendingApprovalItem,
+  PendingQuestionItem,
   PreviewTicketPayload,
   ProjectConversationGroup,
   ProjectItem,
@@ -512,15 +513,18 @@ export const api = {
   systemStatus: () => apiFetch<SystemStatus>("/api/system/status"),
 
   async bootstrap(params?: {
+    engine?: "antigravity" | "codex";
     limit?: number;
     per_project?: number;
     q?: string;
     refresh?: boolean;
   }): Promise<BootstrapResult> {
+    const engine = params?.engine ?? "antigravity";
     const limit = params?.limit ?? 100;
     const perProject = params?.per_project ?? 3;
     const q = params?.q ?? "";
     const sp = new URLSearchParams();
+    sp.set("engine", engine);
     sp.set("limit", String(limit));
     sp.set("per_project", String(perProject));
     if (q) sp.set("q", q);
@@ -528,7 +532,7 @@ export const api = {
 
     const reqToken = getStoredToken();
     const reqGen = bootstrapEtagGen;
-    const cacheKey = `${limit}:${perProject}:${q}`;
+    const cacheKey = `${engine}:${limit}:${perProject}:${q}`;
     const cachedEtag = bootstrapEtagCache.get(cacheKey);
     const headers: HeadersInit | undefined = cachedEtag
       ? { "If-None-Match": cachedEtag }
@@ -557,10 +561,17 @@ export const api = {
     return { notModified: false, data };
   },
 
-  listProjects: () => apiFetch<{ projects: ProjectItem[] }>("/api/projects"),
+  listProjects: (engine: "antigravity" | "codex" = "antigravity") =>
+    apiFetch<{ projects: ProjectItem[] }>(`/api/projects?engine=${engine}`),
 
-  listProjectsGrouped: (params?: { per_project?: number; q?: string; refresh?: boolean }) => {
+  listProjectsGrouped: (params?: {
+    engine?: "antigravity" | "codex";
+    per_project?: number;
+    q?: string;
+    refresh?: boolean;
+  }) => {
     const sp = new URLSearchParams();
+    if (params?.engine) sp.set("engine", params.engine);
     sp.set("per_project", String(params?.per_project ?? 3));
     if (params?.q) sp.set("q", params.q);
     if (params?.refresh) sp.set("refresh", "true");
@@ -569,10 +580,17 @@ export const api = {
     );
   },
 
-  listModels: () => apiFetch<{ models: ModelItem[] }>("/api/models"),
+  listModels: (engine: "antigravity" | "codex" = "antigravity") =>
+    apiFetch<{ models: ModelItem[]; engine?: "antigravity" | "codex" }>(`/api/models?engine=${engine}`),
 
-  listSkills: (params?: { project_id?: string; conversation_id?: string; refresh?: boolean }) => {
+  listSkills: (params?: {
+    engine?: "antigravity" | "codex";
+    project_id?: string;
+    conversation_id?: string;
+    refresh?: boolean;
+  }) => {
     const sp = new URLSearchParams();
+    if (params?.engine) sp.set("engine", params.engine);
     if (params?.project_id) sp.set("project_id", params.project_id);
     if (params?.conversation_id) sp.set("conversation_id", params.conversation_id);
     if (params?.refresh) sp.set("refresh", "true");
@@ -754,12 +772,14 @@ export const api = {
     }),
 
   listConversations: (params?: {
+    engine?: "antigravity" | "codex";
     project_id?: string;
     q?: string;
     refresh?: boolean;
     limit?: number;
   }) => {
     const sp = new URLSearchParams();
+    if (params?.engine) sp.set("engine", params.engine);
     if (params?.project_id) sp.set("project_id", params.project_id);
     if (params?.q) sp.set("q", params.q);
     if (params?.refresh) sp.set("refresh", "true");
@@ -774,7 +794,14 @@ export const api = {
 
   updateConversation: (
     conversationId: string,
-    patch: { title?: string; pinned?: boolean; starred?: boolean; archived?: boolean }
+    patch: {
+      title?: string;
+      pinned?: boolean;
+      starred?: boolean;
+      archived?: boolean;
+      approval_mode?: string;
+      reasoning_effort?: string;
+    }
   ) =>
     apiFetch<{ conversation: ConversationItem }>(
       `/api/conversations/${encodeURIComponent(conversationId)}`,
@@ -841,9 +868,13 @@ export const api = {
   },
 
   createConversation: (payload: {
+    engine?: "antigravity" | "codex";
     project_id?: string;
+    cwd?: string;
     title?: string;
     model?: string;
+    reasoning_effort?: string;
+    approval_policy?: string;
     prompt: string;
     attachment_ids?: string[];
     client_id?: string;
@@ -856,7 +887,14 @@ export const api = {
 
   sendMessage: (
     conversationId: string,
-    payload: { content: string; attachment_ids?: string[]; model?: string; client_id?: string }
+    payload: {
+      content: string;
+      attachment_ids?: string[];
+      model?: string;
+      reasoning_effort?: string;
+      approval_policy?: string;
+      client_id?: string;
+    }
   ) =>
     apiFetch<{ ok: boolean; conversation_id: string }>(
       `/api/conversations/${encodeURIComponent(conversationId)}/messages`,
@@ -961,6 +999,7 @@ export const api = {
       notifications: AgentNotification[];
       unread_count: number;
       approvals: PendingApprovalItem[];
+      questions?: PendingQuestionItem[];
       online_clients: number;
     }>("/api/events/pending"),
 
@@ -968,6 +1007,17 @@ export const api = {
     apiFetch<{ ok: boolean }>(`/api/approvals/${encodeURIComponent(approvalId)}/decide`, {
       method: "POST",
       body: JSON.stringify({ decision, reason }),
+    }),
+
+  answerQuestion: (
+    questionId: string,
+    answers: Record<string, string[]>,
+    cancelled = false,
+    reason?: string
+  ) =>
+    apiFetch<{ ok: boolean }>(`/api/questions/${encodeURIComponent(questionId)}/answer`, {
+      method: "POST",
+      body: JSON.stringify({ answers, cancelled, reason }),
     }),
 
   markNotificationRead: (notificationId: string) =>
@@ -990,12 +1040,15 @@ export const api = {
     onInit?: (data: {
       notifications: AgentNotification[];
       approvals: PendingApprovalItem[];
+      questions?: PendingQuestionItem[];
     }) => void;
     onNotification?: (item: AgentNotification) => void;
     onNotificationsRead?: (data: { ids: string[]; conversation_id: string }) => void;
     onConversationState?: (data: { conversation_id: string; run_state: string }) => void;
     onApprovalRequest?: (item: PendingApprovalItem) => void;
     onApprovalResolved?: (data: { id: string; decision: string }) => void;
+    onQuestionRequest?: (item: PendingQuestionItem) => void;
+    onQuestionResolved?: (data: { id: string; answered: boolean; mode: string }) => void;
     onCleared?: () => void;
     onStateChange?: (state: ConnectionState) => void;
     onReconnected?: (wasVisibleDisconnect: boolean) => void;
@@ -1047,6 +1100,22 @@ export const api = {
           markAlive();
           try {
             handlers.onApprovalResolved?.(JSON.parse((ev as MessageEvent).data));
+          } catch {
+            // ignore
+          }
+        });
+        nextEs.addEventListener("question_request", (ev) => {
+          markAlive();
+          try {
+            handlers.onQuestionRequest?.(JSON.parse((ev as MessageEvent).data));
+          } catch {
+            // ignore
+          }
+        });
+        nextEs.addEventListener("question_resolved", (ev) => {
+          markAlive();
+          try {
+            handlers.onQuestionResolved?.(JSON.parse((ev as MessageEvent).data));
           } catch {
             // ignore
           }

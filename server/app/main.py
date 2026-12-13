@@ -20,6 +20,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.adapters.codex_bridge import CodexBridge, CodexBridgeError
 from app.adapters.desktop_bridge import DesktopBridge, DesktopBridgeError
 from app.attachments import (
     build_prompt_with_attachments,
@@ -30,6 +31,7 @@ from app.auth import AuthManager, extract_token, is_localhost_request
 from app.config import PROJECT_ROOT, Settings, detect_lan_ipv4, load_settings
 from app.docs_reader import _is_within, read_safe_document, resolve_authorized_path
 from app.events import EventHub
+from app.indexer.codex_store import CodexStoreReader
 from app.indexer.store import ConversationIndexStore, extract_parent_conversation_id
 from app.json_fast import FastJSONResponse, dumps_bytes, dumps_str
 from app.media_preview import (
@@ -61,9 +63,13 @@ class PairRequest(BaseModel):
 
 
 class CreateConversationRequest(BaseModel):
+    engine: str = Field(default="antigravity", pattern="^(antigravity|codex)$")
     project_id: Optional[str] = None
+    cwd: Optional[str] = None
     title: Optional[str] = None
     model: Optional[str] = None
+    reasoning_effort: Optional[str] = None
+    approval_policy: Optional[str] = None
     prompt: str = ""
     attachment_ids: list[str] = Field(default_factory=list)
     client_id: Optional[str] = Field(default=None, max_length=160)
@@ -74,6 +80,8 @@ class SendMessageRequest(BaseModel):
     attachment_ids: list[str] = Field(default_factory=list)
     title: Optional[str] = None
     model: Optional[str] = None
+    reasoning_effort: Optional[str] = None
+    approval_policy: Optional[str] = None
     client_id: Optional[str] = Field(default=None, max_length=160)
 
 
@@ -88,6 +96,8 @@ class UpdateConversationRequest(BaseModel):
     pinned: Optional[bool] = None
     starred: Optional[bool] = None
     archived: Optional[bool] = None
+    approval_mode: Optional[str] = None
+    reasoning_effort: Optional[str] = None
 
 
 class RuntimeHeartbeatRequest(BaseModel):
@@ -125,6 +135,20 @@ class HookActivityRequest(BaseModel):
 
 class ApprovalDecisionRequest(BaseModel):
     decision: str = Field(pattern="^(allow|deny)$")
+    reason: Optional[str] = None
+
+
+class HookAskQuestionRequest(BaseModel):
+    conversation_id: str = ""
+    workspace_name: str = ""
+    questions: list[dict[str, Any]] = Field(default_factory=list)
+    timeout_seconds: int = Field(default=110, ge=10, le=180)
+    require_mobile_online: bool = True
+
+
+class QuestionAnswerRequest(BaseModel):
+    answers: dict[str, list[str]] = Field(default_factory=dict)
+    cancelled: bool = False
     reason: Optional[str] = None
 
 
@@ -359,6 +383,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     auth = AuthManager(cfg.auth_path)
     store = ConversationIndexStore(cfg)
     bridge = DesktopBridge(cfg)
+    codex_store = CodexStoreReader(cfg)
+    codex_bridge = CodexBridge(cfg, codex_store)
     events = EventHub(cfg.data_dir / "notifications.json")
     skills_registry = SkillRegistry(cfg)
     push_mgr = WebPushManager(cfg.data_dir / "webpush.json")
@@ -850,7 +876,44 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
         return await asyncio.to_thread(subagent_tracker.list_for_parent, parent_id)
 
+    def _normalize_engine(raw: Optional[str]) -> str:
+        val = (raw or "antigravity").strip().lower()
+        return "codex" if val == "codex" else "antigravity"
+
+    def _is_codex_conversation_sync(cid: str) -> bool:
+        if not cid:
+            return False
+        if store.get_conversation(cid) is not None:
+            return False
+        return codex_store.has_conversation(cid)
+
+    async def _resolve_conversation_engine(cid: str) -> str:
+        if not cid:
+            return "antigravity"
+        return "codex" if await asyncio.to_thread(_is_codex_conversation_sync, cid) else "antigravity"
+
+    def _resolve_watch_path(cid: str) -> Path:
+        if _is_codex_conversation_sync(cid):
+            wal = Path(f"{codex_store.history_db_path}-wal")
+            return wal if wal.exists() else codex_store.history_db_path
+        return cfg.brain_dir / cid / ".system_generated" / "logs" / "transcript.jsonl"
+
+    def _read_steps_delta_any(cid: str, cur: int, slim: bool, inc_th: bool) -> dict[str, Any]:
+        if _is_codex_conversation_sync(cid):
+            return codex_store.get_steps(
+                cid, after_step=cur, limit=100, slim=slim, include_thinking=inc_th
+            )
+        return store.get_steps(
+            cid, after_step=cur, limit=100, slim=slim, include_thinking=inc_th
+        )
+
     async def _fetch_live_run_state(cid: str, current_state: str) -> str:
+        if await _resolve_conversation_engine(cid) == "codex":
+            live_snap = codex_bridge.get_live_state_snapshot(cid)
+            if live_snap and live_snap.get("run_state"):
+                return str(live_snap["run_state"])
+            conv = await asyncio.to_thread(codex_store.get_conversation, cid)
+            return str((conv or {}).get("run_state") or "RUN_STATE_IDLE")
         run_state = current_state or "RUN_STATE_IDLE"
         try:
             live = await bridge.get_conversation_live(cid, timeout=1.5)
@@ -864,6 +927,15 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             return live_state
         except Exception:
             return run_state
+
+    async def _collect_active_subagents_any(
+        parent_id: str, *, discover_from_transcript: bool = False
+    ) -> list[dict[str, Any]]:
+        if await _resolve_conversation_engine(parent_id) == "codex":
+            return await asyncio.to_thread(codex_store.get_active_subagents, parent_id)
+        return await _collect_active_subagents(
+            parent_id, discover_from_transcript=discover_from_transcript
+        )
 
     def _apply_stop_override(cid: str, state: str) -> str:
         if state == "RUN_STATE_RUNNING" and events.is_stop_requested(cid):
@@ -881,13 +953,104 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     stream_hub = ConversationStreamHub(
         brain_dir=cfg.brain_dir,
         watcher=watcher,
-        read_steps_delta=lambda cid, cur, slim, inc_th: store.get_steps(
-            cid, after_step=cur, limit=100, slim=slim, include_thinking=inc_th
-        ),
+        read_steps_delta=_read_steps_delta_any,
         fetch_run_state=_fetch_live_run_state,
         apply_stop_override=_apply_stop_override,
-        collect_subagents=_collect_active_subagents,
+        collect_subagents=_collect_active_subagents_any,
         on_new_steps=_on_stream_new_steps,
+        resolve_watch_path=_resolve_watch_path,
+    )
+
+    async def _on_codex_turn_completed(thread_id: str, status: str, snippet: str) -> None:
+        conv = await asyncio.to_thread(codex_store.get_conversation, thread_id)
+        title = str((conv or {}).get("title") or "Codex 会话")
+        proj = str((conv or {}).get("project_name") or "")
+        is_err = status in ("failed", "error")
+        term = "ERROR" if is_err else ("INTERRUPTED" if status == "interrupted" else "COMPLETED")
+        msg_snippet = snippet or ("执行已中止" if status == "interrupted" else "Codex 任务已完成")
+        events.push_notification(
+            conversation_id=thread_id,
+            title=title,
+            project_name=proj,
+            snippet=msg_snippet,
+            termination_reason=term,
+            kind="task_error" if is_err else "task_done",
+            engine="codex",
+        )
+        if push_mgr.subscription_count() > 0:
+            push_title = f"[Codex] {'执行异常' if is_err else '任务完成'} · {title[:26]}"
+            await asyncio.to_thread(
+                push_mgr.send_push,
+                title=push_title,
+                body=msg_snippet[:140],
+                url=f"/?c={thread_id}",
+                tag=f"codex-done-{thread_id[:12]}",
+                kind="task_error" if is_err else "task_done",
+            )
+
+    async def _on_codex_approval_request(req: dict[str, Any]) -> dict[str, Any]:
+        cid = str(req.get("conversation_id") or "")
+        conv = await asyncio.to_thread(codex_store.get_conversation, cid) if cid else None
+        title = str((conv or {}).get("title") or "Codex 会话")
+        proj = str((conv or {}).get("project_name") or "")
+        tool_name = str(req.get("tool_name") or "Codex 操作")
+        preview = str(req.get("command_preview") or "")
+        reason = str(req.get("risk_reason") or "需要手机端确认")
+        if push_mgr.subscription_count() > 0:
+            await asyncio.to_thread(
+                push_mgr.send_push,
+                title=f"[Codex审批] {tool_name}",
+                body=(preview or reason)[:140],
+                url=f"/?c={cid}" if cid else "/",
+                tag=f"codex-ap-{cid[:12]}",
+                kind="approval",
+            )
+        res = await events.request_approval(
+            conversation_id=cid,
+            conversation_title=title,
+            project_name=proj,
+            tool_name=tool_name,
+            command_preview=preview,
+            risk_reason=reason,
+            timeout_seconds=int(req.get("timeout_seconds") or 120),
+            require_mobile_online=False,
+            engine="codex",
+        )
+        return {"approved": res.get("decision") == "allow", "raw": res}
+
+    async def _on_codex_question_request(req: dict[str, Any]) -> dict[str, Any]:
+        cid = str(req.get("conversation_id") or "")
+        conv = await asyncio.to_thread(codex_store.get_conversation, cid) if cid else None
+        title = str((conv or {}).get("title") or "Codex 会话")
+        proj = str((conv or {}).get("project_name") or "")
+        qs = req.get("questions") or []
+        first_q = str(qs[0].get("question") or "需要您确认选项") if qs else "需要您确认选项"
+        if push_mgr.subscription_count() > 0:
+            await asyncio.to_thread(
+                push_mgr.send_push,
+                title=f"[Codex提问] {proj or title[:24]}",
+                body=first_q[:140],
+                url=f"/?cid={cid}" if cid else "/",
+                tag=f"codex-q-{cid[:12]}",
+                conversation_id=cid,
+                kind="approval",
+            )
+        return await events.request_question(
+            conversation_id=cid,
+            conversation_title=title,
+            project_name=proj,
+            questions=qs,
+            timeout_seconds=int(req.get("timeout_seconds") or 180),
+            require_mobile_online=False,
+            engine="codex",
+        )
+
+    codex_bridge.bind_callbacks(
+        on_transcript_hint=stream_hub.notify_transcript_hint,
+        on_conversation_state=events.broadcast_conversation_state,
+        on_turn_completed=_on_codex_turn_completed,
+        on_approval_request=_on_codex_approval_request,
+        on_question_request=_on_codex_question_request,
     )
 
     @asynccontextmanager
@@ -921,6 +1084,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             await stream_hub.shutdown()
             watcher.close()
             video_mgr.shutdown()
+            await codex_bridge.aclose()
             await bridge.aclose()
             events.flush()
             events.cleanup_sentinels()
@@ -929,7 +1093,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     app = FastAPI(
         title="Antigravity Mobile Bridge",
-        version="1.9.0",
+        version="2.0.0",
         lifespan=lifespan,
         default_response_class=FastJSONResponse,
     )
@@ -937,6 +1101,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.state.auth = auth
     app.state.store = store
     app.state.bridge = bridge
+    app.state.codex_store = codex_store
+    app.state.codex_bridge = codex_bridge
     app.state.events = events
     app.state.skills = skills_registry
     app.state.push = push_mgr
@@ -1032,7 +1198,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return {
             "ok": True,
             "service": "antigravity-mobile-bridge",
-            "version": "1.9.0",
+            "version": "2.0.0",
         }
 
     @app.post("/api/runtime/heartbeat")
@@ -1226,6 +1392,108 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             require_mobile_online=body.require_mobile_online,
         )
 
+    @app.post("/api/hooks/ask-question")
+    async def hook_ask_question(
+        body: HookAskQuestionRequest, request: Request
+    ) -> dict[str, Any]:
+        """Localhost-only PreToolUse hook endpoint for interactive mobile `ask_question` prompts."""
+        if not is_localhost_request(request):
+            raise HTTPException(status_code=403, detail="仅允许本机 Hook 调用")
+
+        cid = body.conversation_id.strip()
+        if cid and events.is_stop_requested(cid):
+            return {
+                "answered": False,
+                "mode": "mobile_stopped",
+                "decision": "deny",
+                "reason": "用户已从手机端点击停止，请立即中止当前任务。",
+            }
+
+        norm_qs: list[dict[str, Any]] = []
+        for idx, raw_q in enumerate(body.questions or []):
+            if not isinstance(raw_q, dict):
+                continue
+            q_text = str(raw_q.get("question") or "").strip()
+            if not q_text:
+                continue
+            opts: list[dict[str, str]] = []
+            for raw_opt in (raw_q.get("options") or []):
+                if isinstance(raw_opt, str) and raw_opt.strip():
+                    opts.append({"label": raw_opt.strip(), "description": ""})
+                elif isinstance(raw_opt, dict) and raw_opt.get("label"):
+                    opts.append(
+                        {
+                            "label": str(raw_opt["label"]).strip(),
+                            "description": str(raw_opt.get("description") or "").strip(),
+                        }
+                    )
+            norm_qs.append(
+                {
+                    "id": str(raw_q.get("id") or f"q{idx + 1}"),
+                    "header": str(raw_q.get("header") or "").strip(),
+                    "question": q_text,
+                    "options": opts,
+                    "is_multi_select": bool(raw_q.get("is_multi_select")),
+                    "allow_other": True,
+                }
+            )
+        if not norm_qs:
+            return {"answered": False, "mode": "empty", "decision": "allow"}
+
+        title = "Antigravity 会话"
+        project_name = ""
+        if cid:
+            _, conv, _ = await _is_subagent_conversation(cid)
+            if conv:
+                title = conv.get("title") or title
+                project_name = conv.get("project_name") or ""
+        if not project_name and body.workspace_name.strip():
+            project_name = body.workspace_name.strip()
+
+        if events.active_subscriber_count > 0 and push_mgr.subscription_count() > 0:
+            asyncio.create_task(
+                asyncio.to_thread(
+                    push_mgr.send_push,
+                    title=f"❓ 需要您选择 · {project_name or title}",
+                    body=norm_qs[0]["question"][:120],
+                    url=f"/?cid={cid}" if cid else "/",
+                    tag=f"agy-q-{cid or 'global'}",
+                    conversation_id=cid,
+                    kind="approval",
+                )
+            )
+
+        res = await events.request_question(
+            conversation_id=cid,
+            conversation_title=title,
+            project_name=project_name,
+            questions=norm_qs,
+            timeout_seconds=body.timeout_seconds,
+            require_mobile_online=body.require_mobile_online,
+            engine="antigravity",
+        )
+        if not res.get("answered"):
+            return {"answered": False, "mode": res.get("mode", "timeout"), "decision": "allow"}
+
+        ans_map = res.get("answers") or {}
+        lines: list[str] = []
+        for idx, q in enumerate(norm_qs, start=1):
+            vals = ans_map.get(q["id"]) or []
+            joined = "；".join(str(v).strip() for v in vals if str(v).strip())
+            if joined:
+                lines.append(f"A{idx}（{q['question']}）: {joined}")
+        formatted = "\n".join(lines) if lines else "用户已确认默认推荐选项"
+        return {
+            "answered": True,
+            "mode": "mobile_answered",
+            "decision": "deny",
+            "reason": (
+                "用户已在手机端完成选择，请直接按以下用户的最终决定继续执行，无需再次调用 ask_question：\n"
+                + formatted
+            ),
+            "formatted_answer": formatted,
+        }
+
     # ---------- Global Events, Floating Bubble Notifications & Remote Approvals ----------
 
     @app.get("/api/events/pending")
@@ -1236,6 +1504,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "notifications": unread,
             "unread_count": len(unread),
             "approvals": events.list_pending_approvals(),
+            "questions": events.list_pending_questions(),
             "online_clients": events.active_subscriber_count,
         }
 
@@ -1244,7 +1513,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         request: Request,
         _device: dict[str, Any] = Depends(require_auth),
     ) -> StreamingResponse:
-        """Global SSE channel for unread notifications & real-time remote approval cards."""
+        """Global SSE channel for unread notifications & real-time remote approval/question cards."""
         await _reconcile_desktop_read_notifications()
         q = events.subscribe()
 
@@ -1253,6 +1522,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 init_payload = {
                     "notifications": events.list_notifications(only_unread=True)[:20],
                     "approvals": events.list_pending_approvals(),
+                    "questions": events.list_pending_questions(),
                 }
                 yield f"event: init\ndata: {dumps_str(init_payload)}\n\n"
                 while True:
@@ -1288,6 +1558,22 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         if not ok:
             raise HTTPException(status_code=404, detail="该审批单已超时或已被处理")
         return {"ok": True, "approval_id": approval_id, "decision": body.decision}
+
+    @app.post("/api/questions/{question_id}/answer")
+    async def answer_question(
+        question_id: str,
+        body: QuestionAnswerRequest,
+        _device: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        ok = events.resolve_question(
+            question_id,
+            body.answers,
+            cancelled=body.cancelled,
+            reason=body.reason,
+        )
+        if not ok:
+            raise HTTPException(status_code=404, detail="该选择弹窗已超时或已被处理")
+        return {"ok": True, "question_id": question_id, "cancelled": body.cancelled}
 
     @app.post("/api/notifications/{notification_id}/read")
     async def mark_notification_read(
@@ -1371,23 +1657,31 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @app.get("/api/system/status")
     async def system_status(_device: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
-        ls_status, lan_ip, counts = await asyncio.gather(
+        ls_status, codex_status, lan_ip, counts, codex_counts = await asyncio.gather(
             bridge.check_ls_status(),
+            codex_bridge.check_status(),
             asyncio.to_thread(detect_lan_ipv4),
             asyncio.to_thread(store.get_counts),
+            asyncio.to_thread(codex_store.get_counts),
         )
+        available_engines = ["antigravity"]
+        if codex_status.get("available"):
+            available_engines.append("codex")
         return {
             "hostname": cfg.local_hostname,
             "bonjour_url": f"http://{cfg.bonjour_host}:{cfg.port}",
             "lan_ip": lan_ip or "",
             "lan_url": f"http://{lan_ip}:{cfg.port}" if lan_ip else "",
             "desktop_bridge": ls_status,
+            "codex_bridge": {**codex_status, "counts": codex_counts},
+            "available_engines": available_engines,
             "counts": counts,
         }
 
     @app.get("/api/bootstrap")
     async def get_home_bootstrap(
         request: Request,
+        engine: str = Query(default="antigravity"),
         limit: int = Query(default=100, ge=1, le=200),
         per_project: int = Query(default=3, ge=1, le=20),
         q: Optional[str] = Query(default=None),
@@ -1395,41 +1689,100 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         _device: dict[str, Any] = Depends(require_auth),
     ) -> Response:
         """Unified slim HomeView bootstrap (~9.3x smaller cold, 0 B on ETag 304 hit)."""
+        eng = _normalize_engine(engine)
         if refresh:
-            await quick_sync(force=True)
-            await _reconcile_desktop_read_notifications()
-        ls_status, lan_ip = await asyncio.gather(
+            if eng == "codex":
+                codex_store.bump_revision()
+            else:
+                await quick_sync(force=True)
+                await _reconcile_desktop_read_notifications()
+        ls_status, codex_status, lan_ip, codex_counts = await asyncio.gather(
             bridge.check_ls_status(),
+            codex_bridge.check_status(),
             asyncio.to_thread(detect_lan_ipv4),
+            asyncio.to_thread(codex_store.get_counts),
         )
+        available_engines = ["antigravity"]
+        if codex_status.get("available"):
+            available_engines.append("codex")
+        codex_block = {**codex_status, "counts": codex_counts}
         status_sig = (
+            eng,
             bool(ls_status.get("ls_configured")),
             str(ls_status.get("ls_address") or ""),
             bool(ls_status.get("ls_reachable")),
             bool(ls_status.get("agentapi_available")),
             str(ls_status.get("error") or ""),
+            bool(codex_status.get("available")),
+            bool(codex_status.get("app_server_running")),
+            str(codex_status.get("default_model") or ""),
             str(lan_ip or ""),
         )
+        if eng == "codex":
+            rev = codex_store.revision
+            if q:
+                data = await asyncio.to_thread(
+                    codex_store.get_bootstrap_data, limit=limit, per_project=per_project, query=q
+                )
+                data["system_status"] = {
+                    "hostname": cfg.local_hostname,
+                    "bonjour_url": f"http://{cfg.bonjour_host}:{cfg.port}",
+                    "lan_ip": lan_ip or "",
+                    "lan_url": f"http://{lan_ip}:{cfg.port}" if lan_ip else "",
+                    "desktop_bridge": ls_status,
+                    "codex_bridge": codex_block,
+                    "available_engines": available_engines,
+                    "counts": data["counts"],
+                }
+                return FastJSONResponse(content=data)
+            return await asyncio.to_thread(
+                snapshot_cache.get_or_build,
+                ("bootstrap", "codex", limit, per_project, status_sig),
+                rev,
+                request,
+                lambda: {
+                    **(
+                        boot := codex_store.get_bootstrap_data(
+                            limit=limit, per_project=per_project, query=None
+                        )
+                    ),
+                    "system_status": {
+                        "hostname": cfg.local_hostname,
+                        "bonjour_url": f"http://{cfg.bonjour_host}:{cfg.port}",
+                        "lan_ip": lan_ip or "",
+                        "lan_url": f"http://{lan_ip}:{cfg.port}" if lan_ip else "",
+                        "desktop_bridge": ls_status,
+                        "codex_bridge": codex_block,
+                        "available_engines": available_engines,
+                        "counts": boot["counts"],
+                    },
+                },
+            )
+
         rev = store.revision
         if q:
             data = await asyncio.to_thread(
                 store.get_bootstrap_data, limit=limit, per_project=per_project, query=q
             )
+            data["engine"] = "antigravity"
             data["system_status"] = {
                 "hostname": cfg.local_hostname,
                 "bonjour_url": f"http://{cfg.bonjour_host}:{cfg.port}",
                 "lan_ip": lan_ip or "",
                 "lan_url": f"http://{lan_ip}:{cfg.port}" if lan_ip else "",
                 "desktop_bridge": ls_status,
+                "codex_bridge": codex_block,
+                "available_engines": available_engines,
                 "counts": data["counts"],
             }
             return FastJSONResponse(content=data)
         return await asyncio.to_thread(
             snapshot_cache.get_or_build,
-            ("bootstrap", limit, per_project, status_sig),
+            ("bootstrap", "antigravity", limit, per_project, status_sig),
             rev,
             request,
             lambda: {
+                "engine": "antigravity",
                 **(
                     boot := store.get_bootstrap_data(
                         limit=limit, per_project=per_project, query=None
@@ -1441,6 +1794,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     "lan_ip": lan_ip or "",
                     "lan_url": f"http://{lan_ip}:{cfg.port}" if lan_ip else "",
                     "desktop_bridge": ls_status,
+                    "codex_bridge": codex_block,
+                    "available_engines": available_engines,
                     "counts": boot["counts"],
                 },
             },
@@ -1448,9 +1803,14 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @app.post("/api/system/sync")
     async def trigger_sync(
+        engine: str = Query(default="antigravity"),
         deep: bool = Query(default=False),
         _device: dict[str, Any] = Depends(require_auth),
     ) -> dict[str, Any]:
+        if _normalize_engine(engine) == "codex":
+            codex_store.bump_revision()
+            counts = await asyncio.to_thread(codex_store.get_counts)
+            return {"ok": True, "engine": "codex", "counts": counts}
         if deep:
             return await deep_sync(max_pages=20)
         return await quick_sync(force=True)
@@ -1458,11 +1818,21 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @app.get("/api/projects")
     async def list_projects(
         request: Request,
+        engine: str = Query(default="antigravity"),
         _device: dict[str, Any] = Depends(require_auth),
     ) -> Response:
+        eng = _normalize_engine(engine)
+        if eng == "codex":
+            return await asyncio.to_thread(
+                snapshot_cache.get_or_build,
+                ("projects", "codex"),
+                codex_store.revision,
+                request,
+                lambda: {"projects": codex_store.list_projects()},
+            )
         return await asyncio.to_thread(
             snapshot_cache.get_or_build,
-            ("projects",),
+            ("projects", "antigravity"),
             store.revision,
             request,
             lambda: {"projects": store.list_projects()},
@@ -1471,13 +1841,35 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @app.get("/api/projects/grouped")
     async def list_projects_grouped(
         request: Request,
+        engine: str = Query(default="antigravity"),
         per_project: int = Query(default=3, ge=1, le=20),
         q: Optional[str] = Query(default=None),
         refresh: bool = Query(default=False),
         slim: bool = Query(default=False),
         _device: dict[str, Any] = Depends(require_auth),
     ) -> Response:
-        """Return Antigravity-style vertical project groups with latest N conversations each."""
+        """Return vertical project groups with latest N conversations each."""
+        eng = _normalize_engine(engine)
+        if eng == "codex":
+            if refresh:
+                codex_store.bump_revision()
+            if q:
+                groups = await asyncio.to_thread(
+                    codex_store.list_grouped_by_project,
+                    per_project=per_project,
+                    query=q,
+                    slim=slim,
+                )
+                return FastJSONResponse(content={"groups": groups, "project_count": len(groups)})
+            return await asyncio.to_thread(
+                snapshot_cache.get_or_build,
+                ("grouped", "codex", per_project, slim),
+                codex_store.revision,
+                request,
+                lambda: (
+                    lambda gs: {"groups": gs, "project_count": len(gs)}
+                )(codex_store.list_grouped_by_project(per_project=per_project, slim=slim)),
+            )
         if refresh:
             await quick_sync(force=True)
             await _reconcile_desktop_read_notifications()
@@ -1491,7 +1883,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             return FastJSONResponse(content={"groups": groups, "project_count": len(groups)})
         return await asyncio.to_thread(
             snapshot_cache.get_or_build,
-            ("grouped", per_project, slim),
+            ("grouped", "antigravity", per_project, slim),
             store.revision,
             request,
             lambda: (
@@ -1501,26 +1893,53 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @app.get("/api/models")
     async def list_models(
+        engine: str = Query(default="antigravity"),
         refresh: bool = Query(default=False),
         _device: dict[str, Any] = Depends(require_auth),
     ) -> dict[str, Any]:
+        eng = _normalize_engine(engine)
+        if eng == "codex":
+            models = await codex_bridge.list_models(force_refresh=refresh)
+            return {"models": models, "engine": "codex"}
         models = await bridge.list_models(force_refresh=refresh)
-        return {"models": models}
+        return {"models": models, "engine": "antigravity"}
 
     @app.get("/api/skills")
     async def list_skills(
+        engine: str = Query(default="antigravity"),
         project_id: Optional[str] = Query(default=None),
         conversation_id: Optional[str] = Query(default=None),
         refresh: bool = Query(default=False),
         _device: dict[str, Any] = Depends(require_auth),
     ) -> dict[str, Any]:
-        """List desktop Antigravity skills (project workspace + user global + plugins + builtin)."""
+        """List desktop Antigravity or Codex skills (project workspace + user global + plugins)."""
+        eng = _normalize_engine(engine)
+        if conversation_id and engine == "antigravity":
+            eng = await _resolve_conversation_engine(conversation_id)
         target_pid = (project_id or "").strip()
+        project_folder = ""
+        if eng == "codex":
+            if conversation_id:
+                conv = await asyncio.to_thread(codex_store.get_conversation, conversation_id)
+                if conv:
+                    project_folder = str(conv.get("cwd") or "")
+                    if not target_pid:
+                        target_pid = str(conv.get("project_id") or "")
+            if not project_folder and target_pid:
+                proj = await asyncio.to_thread(codex_store.get_project, target_pid)
+                if proj:
+                    project_folder = str(proj.get("primary_folder") or "")
+            items = await asyncio.to_thread(
+                codex_store.list_skills,
+                project_folder=project_folder,
+                force_refresh=refresh,
+            )
+            return {"skills": items, "count": len(items), "project_folder": project_folder, "engine": "codex"}
+
         if not target_pid and conversation_id:
             conv = await asyncio.to_thread(store.get_conversation, conversation_id)
             if conv:
                 target_pid = str(conv.get("project_id") or "")
-        project_folder = ""
         if target_pid:
             proj = await asyncio.to_thread(store.get_project, target_pid)
             if proj:
@@ -1530,7 +1949,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             project_folder=project_folder,
             force_refresh=refresh,
         )
-        return {"skills": items, "count": len(items), "project_folder": project_folder}
+        return {"skills": items, "count": len(items), "project_folder": project_folder, "engine": "antigravity"}
 
     # ---------- Native iOS Web Push (APNs via VAPID) ----------
 
@@ -1667,6 +2086,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @app.get("/api/conversations")
     async def list_conversations(
         request: Request,
+        engine: str = Query(default="antigravity"),
         project_id: Optional[str] = Query(default=None),
         q: Optional[str] = Query(default=None),
         run_state: Optional[str] = Query(default=None),
@@ -1677,6 +2097,40 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         offset: int = Query(default=0, ge=0),
         _device: dict[str, Any] = Depends(require_auth),
     ) -> Response:
+        eng = _normalize_engine(engine)
+        if eng == "codex":
+            if refresh:
+                codex_store.bump_revision()
+            if q:
+                items = await asyncio.to_thread(
+                    codex_store.list_conversations,
+                    project_id=project_id,
+                    query=q,
+                    run_state=run_state,
+                    include_archived=include_archived,
+                    slim=slim,
+                    limit=limit,
+                    offset=offset,
+                )
+                return FastJSONResponse(content={"conversations": items, "count": len(items)})
+            return await asyncio.to_thread(
+                snapshot_cache.get_or_build,
+                ("convs", "codex", project_id or "", run_state or "", include_archived, slim, limit, offset),
+                codex_store.revision,
+                request,
+                lambda: (
+                    lambda its: {"conversations": its, "count": len(its)}
+                )(
+                    codex_store.list_conversations(
+                        project_id=project_id,
+                        run_state=run_state,
+                        include_archived=include_archived,
+                        slim=slim,
+                        limit=limit,
+                        offset=offset,
+                    )
+                ),
+            )
         if refresh:
             await quick_sync(force=True)
             await _reconcile_desktop_read_notifications()
@@ -1694,7 +2148,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             return FastJSONResponse(content={"conversations": items, "count": len(items)})
         return await asyncio.to_thread(
             snapshot_cache.get_or_build,
-            ("convs", project_id or "", run_state or "", include_archived, slim, limit, offset),
+            ("convs", "antigravity", project_id or "", run_state or "", include_archived, slim, limit, offset),
             store.revision,
             request,
             lambda: (
@@ -1717,12 +2171,38 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         request: Request,
         device: dict[str, Any] = Depends(require_auth),
     ) -> dict[str, Any]:
+        eng = _normalize_engine(body.engine)
+
         async def _do_create() -> dict[str, Any]:
             attachments: list[dict[str, Any]] = []
             for aid in body.attachment_ids:
                 rec = await asyncio.to_thread(store.get_attachment_record, aid)
                 if rec:
                     attachments.append(rec)
+
+            if eng == "codex":
+                target_cwd = (body.cwd or "").strip()
+                if not target_cwd and body.project_id:
+                    proj = await asyncio.to_thread(codex_store.get_project, body.project_id)
+                    if proj and proj.get("primary_folder"):
+                        target_cwd = str(proj["primary_folder"])
+                try:
+                    conv_obj = await codex_bridge.create_conversation(
+                        prompt_text=body.prompt,
+                        cwd=target_cwd or None,
+                        title=body.title,
+                        model=body.model,
+                        reasoning_effort=body.reasoning_effort,
+                        approval_policy=body.approval_policy,
+                        attachments=attachments,
+                    )
+                except CodexBridgeError as exc:
+                    raise HTTPException(status_code=502, detail=str(exc))
+                return {
+                    "conversation": conv_obj,
+                    "raw": conv_obj,
+                    "attached_count": len(attachments),
+                }
 
             final_prompt = build_prompt_with_attachments(body.prompt, attachments)
             try:
@@ -1758,7 +2238,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             }
 
         return await run_idempotent(
-            "create_conv",
+            f"create_conv:{eng}",
             request,
             device,
             body.client_id,
@@ -1770,6 +2250,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         conversation_id: str,
         _device: dict[str, Any] = Depends(require_auth),
     ) -> dict[str, Any]:
+        if await _resolve_conversation_engine(conversation_id) == "codex":
+            conv = await asyncio.to_thread(codex_store.get_conversation, conversation_id)
+            if not conv:
+                raise HTTPException(status_code=404, detail="未找到该会话")
+            return {"conversation": conv}
         # Refresh live state + transcript for this single conversation (fast, <20ms)
         try:
             live = await bridge.get_conversation_live(conversation_id)
@@ -1792,6 +2277,14 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         annotations = body.model_dump(exclude_none=True)
         if not annotations:
             raise HTTPException(status_code=400, detail="没有需要更新的字段")
+        if await _resolve_conversation_engine(conversation_id) == "codex":
+            try:
+                updated = await codex_bridge.update_conversation(conversation_id, annotations)
+            except CodexBridgeError as exc:
+                raise HTTPException(status_code=502, detail=str(exc))
+            if annotations.get("archived"):
+                events.mark_conversation_read(conversation_id)
+            return {"conversation": updated}
         try:
             updated = await bridge.update_conversation(conversation_id, annotations)
         except DesktopBridgeError as exc:
@@ -1816,9 +2309,25 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         mark_read: bool = Query(default=True),
         _device: dict[str, Any] = Depends(require_auth),
     ) -> dict[str, Any]:
-        """O(delta) incremental step sync powered by TranscriptTailEngine + sparse pread hydration."""
+        """O(delta) incremental step sync powered by TranscriptTailEngine or CodexStoreReader."""
         if mark_read:
             events.mark_conversation_read(conversation_id)
+        if await _resolve_conversation_engine(conversation_id) == "codex":
+            payload = await asyncio.to_thread(
+                codex_store.get_steps,
+                conversation_id,
+                after_step=after_step,
+                before_step=before_step,
+                limit=limit,
+                include_full=include_full,
+                slim=slim,
+                include_thinking=include_thinking,
+            )
+            payload["active_subagents"] = await asyncio.to_thread(
+                codex_store.get_active_subagents, conversation_id
+            )
+            return payload
+
         payload = await asyncio.to_thread(
             store.get_steps,
             conversation_id,
@@ -1861,7 +2370,14 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         _device: dict[str, Any] = Depends(require_auth),
     ) -> dict[str, Any]:
         """On-demand O(1) thinking text fetch for slim-mode lazy trace disclosure."""
-        thinking = await asyncio.to_thread(store.get_step_thinking, conversation_id, step_index)
+        if await _resolve_conversation_engine(conversation_id) == "codex":
+            thinking = await asyncio.to_thread(
+                codex_store.get_step_thinking, conversation_id, step_index
+            )
+        else:
+            thinking = await asyncio.to_thread(
+                store.get_step_thinking, conversation_id, step_index
+            )
         if thinking is None:
             raise HTTPException(status_code=404, detail="未找到指定步骤")
         return {
@@ -1933,6 +2449,27 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 if rec:
                     attachments.append(rec)
 
+            if await _resolve_conversation_engine(conversation_id) == "codex":
+                if not (body.content or "").strip() and not attachments:
+                    raise HTTPException(status_code=400, detail="消息内容与附件不能同时为空")
+                try:
+                    res = await codex_bridge.send_message(
+                        conversation_id,
+                        prompt_text=body.content,
+                        attachments=attachments,
+                        model=body.model,
+                        reasoning_effort=body.reasoning_effort,
+                        approval_policy=body.approval_policy,
+                    )
+                except CodexBridgeError as exc:
+                    raise HTTPException(status_code=502, detail=str(exc))
+                return {
+                    "ok": True,
+                    "conversation_id": conversation_id,
+                    "attached_count": len(attachments),
+                    "bridge_result": res,
+                }
+
             final_prompt = build_prompt_with_attachments(body.content, attachments)
             if not final_prompt:
                 raise HTTPException(status_code=400, detail="消息内容与附件不能同时为空")
@@ -1963,8 +2500,18 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         conversation_id: str,
         _device: dict[str, Any] = Depends(require_auth),
     ) -> dict[str, Any]:
-        """Dual-brake mobile Stop: arms PreToolUse hard-brake AND sends high-priority stop directive."""
+        """Stop an active conversation (Antigravity dual-brake or Codex turn/interrupt)."""
         events.request_stop(conversation_id)
+        if await _resolve_conversation_engine(conversation_id) == "codex":
+            events.broadcast_conversation_state(conversation_id, "RUN_STATE_CANCELLING")
+            res = await codex_bridge.send_stop_signal(conversation_id)
+            return {
+                "ok": bool(res.get("ok", True)),
+                "conversation_id": conversation_id,
+                "stop_requested": True,
+                "signal_sent": bool(res.get("interrupted", False)),
+                "signal_error": str(res.get("error") or ""),
+            }
         await asyncio.to_thread(
             store.set_run_state, conversation_id, "RUN_STATE_CANCELLING", touch_updated=False
         )
@@ -1990,6 +2537,12 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         _device: dict[str, Any] = Depends(require_auth),
     ) -> dict[str, Any]:
         """Request context compaction inside an active desktop conversation."""
+        if await _resolve_conversation_engine(conversation_id) == "codex":
+            try:
+                res = await codex_bridge.compact_conversation(conversation_id)
+            except CodexBridgeError as exc:
+                raise HTTPException(status_code=502, detail=str(exc))
+            return {"ok": True, "conversation_id": conversation_id, "bridge_result": res}
         try:
             res = await bridge.send_message(conversation_id, "/compact")
         except DesktopBridgeError as exc:
@@ -2001,9 +2554,27 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         conversation_id: str,
         _device: dict[str, Any] = Depends(require_auth),
     ) -> dict[str, Any]:
+        if await _resolve_conversation_engine(conversation_id) == "codex":
+            steps_data = await asyncio.to_thread(
+                codex_store.get_steps, conversation_id, after_step=-1, limit=1
+            )
+            conv = await asyncio.to_thread(codex_store.get_conversation, conversation_id)
+            git_info: dict[str, Any] = {"is_git": False, "status": [], "diff": ""}
+            folder = str((conv or {}).get("cwd") or "")
+            if not folder and conv and conv.get("project_id"):
+                proj = await asyncio.to_thread(codex_store.get_project, conv["project_id"])
+                if proj and proj.get("primary_folder"):
+                    folder = str(proj["primary_folder"])
+            if folder:
+                git_info = await bridge.get_git_diff_summary(folder)
+            return {
+                "conversation_id": conversation_id,
+                "modified_files": steps_data.get("modified_files") or [],
+                "git": git_info,
+            }
         steps_data = await asyncio.to_thread(store.get_steps, conversation_id, after_step=-1, limit=1)
         conv = await asyncio.to_thread(store.get_conversation, conversation_id)
-        git_info: dict[str, Any] = {"is_git": False, "status": [], "diff": ""}
+        git_info = {"is_git": False, "status": [], "diff": ""}
         if conv and conv.get("project_id"):
             proj = await asyncio.to_thread(store.get_project, conv["project_id"])
             if proj and proj.get("primary_folder"):
@@ -2026,31 +2597,53 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
         target_pid = (project_id or "").strip()
         cid = (conversation_id or "").strip()
+        is_codex = bool(cid and await _resolve_conversation_engine(cid) == "codex")
         if cid:
-            conv = await asyncio.to_thread(store.get_conversation, cid)
-            if conv:
-                if not target_pid:
-                    target_pid = str(conv.get("project_id") or "")
-                for mf in conv.get("modified_files") or []:
-                    if isinstance(mf, dict) and mf.get("path"):
-                        exact_paths.append(str(mf["path"]))
-            if include_transcript_refs:
-                try:
-                    # O(1) incremental cached references across compact & full logs
-                    exact_paths.extend(
-                        await asyncio.to_thread(store.get_referenced_paths, cid)
-                    )
-                except Exception:
-                    pass
+            if is_codex:
+                conv = await asyncio.to_thread(codex_store.get_conversation, cid)
+                if conv:
+                    if not target_pid:
+                        target_pid = str(conv.get("project_id") or "")
+                    if conv.get("cwd"):
+                        folders.append(str(conv["cwd"]))
+                if include_transcript_refs:
+                    try:
+                        exact_paths.extend(
+                            await asyncio.to_thread(codex_store.get_referenced_paths, cid)
+                        )
+                    except Exception:
+                        pass
+            else:
+                conv = await asyncio.to_thread(store.get_conversation, cid)
+                if conv:
+                    if not target_pid:
+                        target_pid = str(conv.get("project_id") or "")
+                    for mf in conv.get("modified_files") or []:
+                        if isinstance(mf, dict) and mf.get("path"):
+                            exact_paths.append(str(mf["path"]))
+                if include_transcript_refs:
+                    try:
+                        # O(1) incremental cached references across compact & full logs
+                        exact_paths.extend(
+                            await asyncio.to_thread(store.get_referenced_paths, cid)
+                        )
+                    except Exception:
+                        pass
 
         if target_pid:
-            proj = await asyncio.to_thread(store.get_project, target_pid)
-            if not proj or (not proj.get("primary_folder") and not (proj.get("folders") or [])):
+            proj = (
+                await asyncio.to_thread(codex_store.get_project, target_pid)
+                if is_codex
+                else await asyncio.to_thread(store.get_project, target_pid)
+            )
+            if not proj and not is_codex:
                 try:
                     await asyncio.to_thread(store.sync_projects)
                     proj = await asyncio.to_thread(store.get_project, target_pid)
                 except Exception:
                     pass
+            if not proj:
+                proj = await asyncio.to_thread(codex_store.get_project, target_pid)
             if proj:
                 if proj.get("primary_folder"):
                     folders.append(str(proj["primary_folder"]))
@@ -2442,14 +3035,23 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         _device: dict[str, Any] = Depends(require_auth),
     ) -> dict[str, Any]:
         target_project_id = project_id
-        if not target_project_id and conversation_id:
-            conv = await asyncio.to_thread(store.get_conversation, conversation_id)
-            if conv:
-                target_project_id = conv.get("project_id", "")
-
         project_folder = ""
-        if target_project_id:
+        if conversation_id:
+            if await _resolve_conversation_engine(conversation_id) == "codex":
+                conv = await asyncio.to_thread(codex_store.get_conversation, conversation_id)
+                if conv:
+                    project_folder = str(conv.get("cwd") or "")
+                    if not target_project_id:
+                        target_project_id = str(conv.get("project_id") or "")
+            elif not target_project_id:
+                conv = await asyncio.to_thread(store.get_conversation, conversation_id)
+                if conv:
+                    target_project_id = conv.get("project_id", "")
+
+        if not project_folder and target_project_id:
             proj = await asyncio.to_thread(store.get_project, target_project_id)
+            if not proj:
+                proj = await asyncio.to_thread(codex_store.get_project, target_project_id)
             if proj:
                 project_folder = proj.get("primary_folder", "")
 

@@ -24,16 +24,44 @@ class PendingApproval:
     created_at: float
     expires_at: float
     future: asyncio.Future[dict[str, Any]] = field(repr=False)
+    engine: str = "antigravity"
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
+            "engine": self.engine,
             "conversation_id": self.conversation_id,
             "conversation_title": self.conversation_title,
             "project_name": self.project_name,
             "tool_name": self.tool_name,
             "command_preview": self.command_preview,
             "risk_reason": self.risk_reason,
+            "created_at": int(self.created_at),
+            "expires_at": int(self.expires_at),
+            "remaining_seconds": max(0, int(self.expires_at - time.time())),
+        }
+
+
+@dataclass
+class PendingQuestion:
+    id: str
+    conversation_id: str
+    conversation_title: str
+    project_name: str
+    questions: list[dict[str, Any]]
+    created_at: float
+    expires_at: float
+    future: asyncio.Future[dict[str, Any]] = field(repr=False)
+    engine: str = "antigravity"
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "engine": self.engine,
+            "conversation_id": self.conversation_id,
+            "conversation_title": self.conversation_title,
+            "project_name": self.project_name,
+            "questions": self.questions,
             "created_at": int(self.created_at),
             "expires_at": int(self.expires_at),
             "remaining_seconds": max(0, int(self.expires_at - time.time())),
@@ -51,6 +79,7 @@ class EventHub:
         self._subscribers: set[asyncio.Queue[Optional[dict[str, Any]]]] = set()
         self._notifications: list[dict[str, Any]] = self._load_notifications()
         self._approvals: dict[str, PendingApproval] = {}
+        self._questions: dict[str, PendingQuestion] = {}
         self._stop_requests: dict[str, tuple[float, float]] = {}
         self._stop_timer_handle: Optional[asyncio.TimerHandle] = None
         self._stop_timer_exp: float = 0.0
@@ -295,14 +324,17 @@ class EventHub:
         termination_reason: str = "NO_TOOL_CALL",
         kind: str = "task_done",
         created_at_ts: Optional[float] = None,
+        engine: str = "antigravity",
     ) -> dict[str, Any]:
         ts = float(created_at_ts) if created_at_ts is not None else time.time()
         now = int(ts)
+        default_title = "Codex 会话" if engine == "codex" else "Antigravity 会话"
         item = {
             "id": uuid.uuid4().hex[:14],
+            "engine": engine,
             "kind": kind,
             "conversation_id": conversation_id,
-            "title": title or "Antigravity 会话",
+            "title": title or default_title,
             "project_name": project_name or "",
             "snippet": (snippet or "任务已处理完成").strip()[:180],
             "termination_reason": termination_reason,
@@ -404,10 +436,13 @@ class EventHub:
         now = time.time()
         self._stop_requests[cid] = (now, now + max(5.0, float(ttl_seconds)))
         self._sync_stop_sentinel()
-        # Immediately cancel any pending mobile approval for this conversation so hooks unblock cleanly
+        # Immediately cancel any pending mobile approval or question for this conversation so hooks unblock cleanly
         for ap_id, ap in list(self._approvals.items()):
             if ap.conversation_id == cid and not ap.future.done():
                 self.resolve_approval(ap_id, "deny", "用户已从手机端点击停止")
+        for q_id, pq in list(self._questions.items()):
+            if pq.conversation_id == cid and not pq.future.done():
+                self.resolve_question(q_id, {}, cancelled=True, reason="用户已从手机端点击停止")
 
     def is_stop_requested(self, conversation_id: str) -> bool:
         if self._stop_sentinel_on:
@@ -481,6 +516,7 @@ class EventHub:
         risk_reason: str,
         timeout_seconds: int = 55,
         require_mobile_online: bool = True,
+        engine: str = "antigravity",
     ) -> dict[str, Any]:
         """Suspend PreToolUse hook waiting for mobile Allow/Deny, failing safely to desktop `ask`."""
         if require_mobile_online and self.active_subscriber_count == 0:
@@ -494,10 +530,11 @@ class EventHub:
         now = time.time()
         ap_id = uuid.uuid4().hex[:14]
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        default_title = "Codex 会话" if engine == "codex" else "Antigravity 会话"
         approval = PendingApproval(
             id=ap_id,
             conversation_id=conversation_id,
-            conversation_title=conversation_title or "Antigravity 会话",
+            conversation_title=conversation_title or default_title,
             project_name=project_name or "",
             tool_name=tool_name,
             command_preview=command_preview[:400],
@@ -505,6 +542,7 @@ class EventHub:
             created_at=now,
             expires_at=now + timeout_seconds,
             future=fut,
+            engine=engine,
         )
         self._approvals[ap_id] = approval
         self._broadcast("approval_request", approval.to_public_dict())
@@ -542,5 +580,96 @@ class EventHub:
         self._broadcast(
             "approval_resolved",
             {"id": approval_id, "decision": normalized, "reason": final_reason},
+        )
+        return True
+
+    def list_pending_questions(self) -> list[dict[str, Any]]:
+        now = time.time()
+        out = []
+        for pq in list(self._questions.values()):
+            if pq.expires_at > now and not pq.future.done():
+                out.append(pq.to_public_dict())
+        out.sort(key=lambda x: x["created_at"], reverse=True)
+        return out
+
+    async def request_question(
+        self,
+        *,
+        conversation_id: str,
+        conversation_title: str,
+        project_name: str,
+        questions: list[dict[str, Any]],
+        timeout_seconds: int = 110,
+        require_mobile_online: bool = True,
+        engine: str = "antigravity",
+    ) -> dict[str, Any]:
+        """Suspend ask_question / requestUserInput waiting for mobile choice submission."""
+        if require_mobile_online and self.active_subscriber_count == 0:
+            return {
+                "answered": False,
+                "mode": "no_mobile_connected",
+                "answers": {},
+            }
+
+        loop = asyncio.get_running_loop()
+        now = time.time()
+        qid = uuid.uuid4().hex[:14]
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        default_title = "Codex 会话" if engine == "codex" else "Antigravity 会话"
+        pq = PendingQuestion(
+            id=qid,
+            conversation_id=conversation_id,
+            conversation_title=conversation_title or default_title,
+            project_name=project_name or "",
+            questions=questions,
+            created_at=now,
+            expires_at=now + timeout_seconds,
+            future=fut,
+            engine=engine,
+        )
+        self._questions[qid] = pq
+        self._broadcast("question_request", pq.to_public_dict())
+
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout_seconds)
+        except asyncio.TimeoutError:
+            self._broadcast("question_resolved", {"id": qid, "answered": False, "mode": "timeout"})
+            return {"answered": False, "mode": "timeout", "answers": {}}
+        finally:
+            self._questions.pop(qid, None)
+
+    def resolve_question(
+        self,
+        question_id: str,
+        answers: dict[str, list[str]],
+        *,
+        cancelled: bool = False,
+        reason: Optional[str] = None,
+    ) -> bool:
+        pq = self._questions.get(question_id)
+        if not pq or pq.future.done():
+            return False
+        payload = {
+            "answered": not cancelled,
+            "mode": "cancelled" if cancelled else "mobile_answered",
+            "answers": {} if cancelled else answers,
+            "reason": reason or "",
+        }
+        fut_loop = pq.future.get_loop()
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is fut_loop:
+            pq.future.set_result(payload)
+        else:
+            fut_loop.call_soon_threadsafe(pq.future.set_result, payload)
+        self._broadcast(
+            "question_resolved",
+            {
+                "id": question_id,
+                "answered": not cancelled,
+                "mode": payload["mode"],
+            },
         )
         return True

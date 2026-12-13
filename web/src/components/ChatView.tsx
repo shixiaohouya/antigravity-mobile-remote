@@ -64,6 +64,14 @@ import { useBackHandler } from "../lib/backStack";
 import { isAndroidDevice } from "../lib/platform";
 import type { LightboxImageItem } from "./ImageLightbox";
 import { ContextPopover } from "./ContextPopover";
+import {
+  CommentComposerModal,
+  compileMessageWithComments,
+  PendingCommentsTray,
+  SelectionActionPill,
+  useTextSelectionInContainer,
+  type DraftSelectionComment,
+} from "./SelectionCommentBar";
 import { lazyWithChunkRetry, SheetErrorBoundary } from "../lib/lazyRetry";
 import { useDelayedVisible } from "../lib/useDelayedVisible";
 
@@ -479,7 +487,14 @@ export function ChatView({
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [selectedModelId, setSelectedModelId] = useState<string>("");
+  const [selectedEffort, setSelectedEffort] = useState<string>(
+    () => conversation.reasoning_effort || ""
+  );
+  const [selectedApprovalPolicy, setSelectedApprovalPolicy] = useState<string>(
+    () => conversation.approval_mode || ""
+  );
   const modelsLoadedRef = useRef(false);
+  const convEngine = conversation.engine === "codex" ? "codex" : "antigravity";
   const [activeSubagents, setActiveSubagents] = useState<ActiveSubagentItem[]>([]);
   const [hasMoreBefore, setHasMoreBefore] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -505,6 +520,14 @@ export function ChatView({
   // Quick phrases stored inside `+` popover (localStorage persisted, zero main-screen clutter)
   const [editingPhrases, setEditingPhrases] = useState(false);
   const [newPhraseDraft, setNewPhraseDraft] = useState("");
+  // Inline text selection -> comment queue (Antigravity / Codex desktop parity)
+  const [pendingComments, setPendingComments] = useState<DraftSelectionComment[]>([]);
+  const [commentDraftTarget, setCommentDraftTarget] = useState<{
+    id?: string;
+    quote: string;
+    initialComment?: string;
+    sourceLabel?: string;
+  } | null>(null);
 
   const openLightboxForUrl = useCallback(
     (
@@ -560,6 +583,11 @@ export function ChatView({
 
   const chatRootRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const { selectedText: chatSelectedText, clearSelection: clearChatSelection } =
+    useTextSelectionInContainer(
+      scrollRef,
+      !docPreview && !mediaPreview && !commentDraftTarget
+    );
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const photoInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -688,13 +716,20 @@ export function ChatView({
     loadingThinkingStepsRef.current.clear();
     hydratedThinkingRef.current.clear();
     lastAutoJumpedQueryRef.current = "";
-  }, [conversation.id]);
+    modelsLoadedRef.current = false;
+    skillsLoadedRef.current = false;
+    setSelectedModelId("");
+    setSelectedEffort(conversation.reasoning_effort || "");
+    setSelectedApprovalPolicy(conversation.approval_mode || "");
+    setPendingComments([]);
+    setCommentDraftTarget(null);
+  }, [conversation.id, conversation.reasoning_effort, conversation.approval_mode]);
 
   const loadModels = useCallback(async (force = false) => {
     if (!force && modelsLoadedRef.current) return;
     setModelsLoading(true);
     try {
-      const res = await api.listModels();
+      const res = await api.listModels(convEngine);
       setModels(res.models || []);
       modelsLoadedRef.current = true;
     } catch {
@@ -702,7 +737,7 @@ export function ChatView({
     } finally {
       setModelsLoading(false);
     }
-  }, []);
+  }, [convEngine]);
 
   useEffect(() => {
     if (modelPickerOpen) {
@@ -716,6 +751,7 @@ export function ChatView({
       setSkillsLoading(true);
       try {
         const res = await api.listSkills({
+          engine: convEngine,
           project_id: conversation.project_id || undefined,
           conversation_id: conversation.id,
           refresh,
@@ -728,7 +764,7 @@ export function ChatView({
         setSkillsLoading(false);
       }
     },
-    [conversation.id, conversation.project_id]
+    [convEngine, conversation.id, conversation.project_id]
   );
 
   const scrollToBottom = useCallback((smooth = false) => {
@@ -1399,6 +1435,9 @@ export function ChatView({
         content: pm.content,
         attachment_ids: pm.attachments.map((a) => a.id),
         model: pm.model || undefined,
+        reasoning_effort: convEngine === "codex" && selectedEffort ? selectedEffort : undefined,
+        approval_policy:
+          convEngine === "codex" && selectedApprovalPolicy ? selectedApprovalPolicy : undefined,
         client_id: pm.clientId,
       });
       setPendingMessages((prev) =>
@@ -1439,14 +1478,15 @@ export function ChatView({
 
   async function handleSend() {
     if (sending || sendingRef.current) return;
-    const text = draft.trim();
-    if (!text && attachments.length === 0) return;
+    const rawDraft = draft.trim();
+    const compiledText = compileMessageWithComments(rawDraft, pendingComments, lang);
+    if (!compiledText && attachments.length === 0) return;
     const activeModelNow = context?.model || conversation.model || "";
     const chosenModel =
       selectedModelId && selectedModelId !== activeModelNow ? selectedModelId : undefined;
     const optimistic: OptimisticMessage = {
       clientId: `opt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      content: text,
+      content: compiledText,
       attachments: [...attachments],
       model: chosenModel,
       status: "sending",
@@ -1457,6 +1497,7 @@ export function ChatView({
     draftRef.current = "";
     setDraft("");
     mirrorCache.clearDraft(conversation.id);
+    setPendingComments([]);
     setAttachments([]);
     setPlusMenuOpen(false);
     setComposerFocused(false);
@@ -1895,9 +1936,9 @@ export function ChatView({
     [conversation.id, conversation.project_id, onToast, t]
   );
 
-  // Detect trailing `/query` token for inline desktop skill autocomplete
+  // Detect trailing `/query` or `$query` token for inline desktop skill autocomplete
   const slashQuery = useMemo(() => {
-    const m = draft.match(/(?:^|\s)\/([a-zA-Z0-9_-]*)$/);
+    const m = draft.match(/(?:^|\s)[/$]([a-zA-Z0-9_-]*)$/);
     return m ? m[1].toLowerCase() : null;
   }, [draft]);
 
@@ -1922,8 +1963,8 @@ export function ChatView({
   function insertSkillCommand(skill: SkillItem) {
     const cmd = `${skill.slash_command} `;
     setDraft((prev) => {
-      if (/(?:^|\s)\/[a-zA-Z0-9_-]*$/.test(prev)) {
-        return prev.replace(/(^|\s)\/[a-zA-Z0-9_-]*$/, `$1${cmd}`);
+      if (/(?:^|\s)[/$][a-zA-Z0-9_-]*$/.test(prev)) {
+        return prev.replace(/(^|\s)[/$][a-zA-Z0-9_-]*$/, `$1${cmd}`);
       }
       if (!prev.trim()) return cmd;
       return prev.endsWith(" ") || prev.endsWith("\n") ? `${prev}${cmd}` : `${prev} ${cmd}`;
@@ -1943,6 +1984,7 @@ export function ChatView({
     modelPickerOpen ||
     Boolean(docPreview) ||
     Boolean(mediaPreview) ||
+    Boolean(commentDraftTarget) ||
     Boolean(lightboxState);
   const onBackRef = useRef(onBack);
   onBackRef.current = onBack;
@@ -1954,6 +1996,7 @@ export function ChatView({
   useBackHandler(modelPickerOpen, () => setModelPickerOpen(false));
   useBackHandler(Boolean(docPreview), () => setDocPreview(null));
   useBackHandler(Boolean(mediaPreview), () => setMediaPreview(null));
+  useBackHandler(Boolean(commentDraftTarget), () => setCommentDraftTarget(null));
   useBackHandler(Boolean(lightboxState), () => setLightboxState(null));
 
   useEffect(() => {
@@ -2127,7 +2170,8 @@ export function ChatView({
   const isCancelling = runState === "RUN_STATE_CANCELLING";
   const isRunning = runState === "RUN_STATE_RUNNING" || isCancelling;
   const isBusyTurn = isRunning || activeSubagents.length > 0;
-  const hasComposerContent = Boolean(draft.trim()) || attachments.length > 0;
+  const hasComposerContent =
+    Boolean(draft.trim()) || attachments.length > 0 || pendingComments.length > 0;
   const showStopCta = isBusyTurn && !hasComposerContent;
   const isReconnecting = connectionState === "reconnecting" || streamState === "reconnecting";
 
@@ -2242,6 +2286,11 @@ export function ChatView({
 
           <div className="min-w-0 flex-1 px-0.5">
             <div className="flex items-center gap-1 text-[11.5px] font-medium text-[#636366] min-w-0">
+              {convEngine === "codex" && (
+                <span className="shrink-0 text-[10px] font-semibold px-1.5 py-[1px] rounded-full bg-[#1D1D1F] text-white leading-tight">
+                  Codex
+                </span>
+              )}
               <span className="truncate">
                 {localizeProjectName(conversation.project_name, conversation.project_id, lang)}
               </span>
@@ -2849,6 +2898,38 @@ export function ChatView({
             </div>
           )}
 
+          {/* Inline Selection Action Pill (Thumb-Zone above composer, never overlaps native Copy menu) */}
+          <SelectionActionPill
+            selectedText={chatSelectedText}
+            onComment={() => {
+              const picked = chatSelectedText;
+              clearChatSelection();
+              setCommentDraftTarget({ quote: picked });
+            }}
+            onQuote={() => {
+              const picked = chatSelectedText;
+              clearChatSelection();
+              handleQuoteReply(picked);
+            }}
+            onDismiss={clearChatSelection}
+          />
+
+          {/* Queued Inline Selection Comments Tray */}
+          <PendingCommentsTray
+            comments={pendingComments}
+            onEdit={(item) =>
+              setCommentDraftTarget({
+                id: item.id,
+                quote: item.quote,
+                initialComment: item.comment,
+                sourceLabel: item.sourceLabel,
+              })
+            }
+            onRemove={(id) =>
+              setPendingComments((prev) => prev.filter((c) => c.id !== id))
+            }
+          />
+
           {/* Inline `/` Desktop Skill Autocomplete Strip (scrollable on iPhone touch) */}
           {slashQuery !== null && (slashSuggestions.length > 0 || skillsLoading) && (
             <div className="mb-2 rounded-[18px] bg-white/96 border border-[#0F172A]/8 shadow-[0_8px_24px_rgba(15,23,42,0.10)] overflow-hidden">
@@ -3325,6 +3406,13 @@ export function ChatView({
               conversationId={conversation.id}
               projectId={conversation.project_id || undefined}
               onClose={() => setDocPreview(null)}
+              onCommentSelection={(quote, sourceLabel) => {
+                setCommentDraftTarget({ quote, sourceLabel });
+              }}
+              onQuoteSelection={(quote, sourceLabel) => {
+                const prefixed = sourceLabel ? `[${sourceLabel}]\n${quote}` : quote;
+                handleQuoteReply(prefixed);
+              }}
               onToast={onToast}
             />
           </Suspense>
@@ -3387,10 +3475,29 @@ export function ChatView({
           <Suspense fallback={null}>
             <LazyModelPickerSheet
               open={modelPickerOpen}
+              engine={convEngine}
               models={models}
               loading={modelsLoading}
               activeModelId={activeModelId}
               pendingModelId={selectedModelId}
+              activeEffort={selectedEffort}
+              activeApprovalPolicy={selectedApprovalPolicy}
+              onSelectEffort={(eff) => {
+                setSelectedEffort(eff);
+                if (convEngine === "codex") {
+                  void api.updateConversation(conversation.id, { reasoning_effort: eff }).catch(() => {});
+                  onToast(t("codex.policy_updated_toast"));
+                }
+              }}
+              onSelectApprovalPolicy={(pol) => {
+                setSelectedApprovalPolicy(pol);
+                if (convEngine === "codex") {
+                  void api
+                    .updateConversation(conversation.id, { approval_mode: pol || "default" })
+                    .catch(() => {});
+                  onToast(t("codex.policy_updated_toast"));
+                }
+              }}
               onClose={() => setModelPickerOpen(false)}
               onSelect={(m) => {
                 setSelectedModelId(m.id === activeModelId ? "" : m.id);
@@ -3403,6 +3510,34 @@ export function ChatView({
           </Suspense>
         </SheetErrorBoundary>
       )}
+
+      {/* Inline Selection Comment Composer Modal */}
+      <CommentComposerModal
+        target={commentDraftTarget}
+        onClose={() => setCommentDraftTarget(null)}
+        onConfirm={(commentText) => {
+          if (!commentDraftTarget) return;
+          if (commentDraftTarget.id) {
+            const editId = commentDraftTarget.id;
+            setPendingComments((prev) =>
+              prev.map((item) =>
+                item.id === editId ? { ...item, comment: commentText } : item
+              )
+            );
+            onToast(t("sel.updated_toast"));
+          } else {
+            const newItem: DraftSelectionComment = {
+              id: `cmt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              quote: commentDraftTarget.quote,
+              comment: commentText,
+              sourceLabel: commentDraftTarget.sourceLabel,
+            };
+            setPendingComments((prev) => [...prev, newItem]);
+            onToast(t("sel.added_toast"));
+          }
+          setCommentDraftTarget(null);
+        }}
+      />
 
       {/* Lazy-Loaded Fullscreen Multi-Image Lightbox (Swipe Left/Right + Pinch-to-Zoom + Drag-to-Dismiss) */}
       {lightboxEverOpened && (

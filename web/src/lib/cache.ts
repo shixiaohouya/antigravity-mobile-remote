@@ -4,6 +4,7 @@
  */
 
 import type {
+  AgentEngine,
   CachedThread,
   ConversationItem,
   ModelItem,
@@ -202,29 +203,63 @@ async function kvSet<T>(key: string, value: T): Promise<void> {
   }
 }
 
+const ACTIVE_ENGINE_KEY = "agy_active_engine_v1";
+
+function engineKey(base: string, engine: AgentEngine = "antigravity"): string {
+  return engine === "codex" ? `codex:${base}` : base;
+}
+
+export function getStoredEngine(): AgentEngine {
+  if (typeof localStorage === "undefined") return "antigravity";
+  try {
+    return localStorage.getItem(ACTIVE_ENGINE_KEY) === "codex" ? "codex" : "antigravity";
+  } catch {
+    return "antigravity";
+  }
+}
+
+export function setStoredEngine(engine: AgentEngine): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(ACTIVE_ENGINE_KEY, engine);
+  } catch {
+    // Ignore storage failures
+  }
+}
+
 export const mirrorCache = {
-  getConversations: () => kvGet<ConversationItem[]>("conversations"),
-  setConversations: (items: ConversationItem[]) => kvSet("conversations", items),
+  getConversations: (engine: AgentEngine = "antigravity") =>
+    kvGet<ConversationItem[]>(engineKey("conversations", engine)),
+  setConversations: (items: ConversationItem[], engine: AgentEngine = "antigravity") =>
+    kvSet(engineKey("conversations", engine), items),
 
-  getProjects: () => kvGet<ProjectItem[]>("projects"),
-  setProjects: (items: ProjectItem[]) => kvSet("projects", items),
+  getProjects: (engine: AgentEngine = "antigravity") =>
+    kvGet<ProjectItem[]>(engineKey("projects", engine)),
+  setProjects: (items: ProjectItem[], engine: AgentEngine = "antigravity") =>
+    kvSet(engineKey("projects", engine), items),
 
-  getProjectGroups: () => kvGet<ProjectConversationGroup[]>("project_groups"),
-  setProjectGroups: (items: ProjectConversationGroup[]) => kvSet("project_groups", items),
+  getProjectGroups: (engine: AgentEngine = "antigravity") =>
+    kvGet<ProjectConversationGroup[]>(engineKey("project_groups", engine)),
+  setProjectGroups: (items: ProjectConversationGroup[], engine: AgentEngine = "antigravity") =>
+    kvSet(engineKey("project_groups", engine), items),
 
-  getModels: () => kvGet<ModelItem[]>("models"),
-  setModels: (items: ModelItem[]) => kvSet("models", items),
+  getModels: (engine: AgentEngine = "antigravity") =>
+    kvGet<ModelItem[]>(engineKey("models", engine)),
+  setModels: (items: ModelItem[], engine: AgentEngine = "antigravity") =>
+    kvSet(engineKey("models", engine), items),
 
   getLastViewState: () =>
     kvGet<{
       activeConversationId: string | null;
       selectedProjectId: string;
       viewMode?: "projects" | "recent";
+      activeEngine?: AgentEngine;
     }>("view_state"),
   setLastViewState: (state: {
     activeConversationId: string | null;
     selectedProjectId: string;
     viewMode?: "projects" | "recent";
+    activeEngine?: AgentEngine;
   }) => kvSet("view_state", state),
 
   getDraft,

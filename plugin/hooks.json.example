@@ -38,6 +38,16 @@
             "timeout": 65
           }
         ]
+      },
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "D=\"${AGY_MOBILE_DATA_DIR:-../server/data}\"; [ ! -f \"$D/.bridge_alive\" ] || [ ! -f \"$D/.mobile_online\" ] && printf '{\"decision\":\"allow\"}\\n' && exit 0; exec /usr/bin/env python3 ./hooks/remote_question.py",
+            "timeout": 120
+          }
+        ]
       }
     ]
   }

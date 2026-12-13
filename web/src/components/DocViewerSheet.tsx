@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, useDragControls } from "framer-motion";
 import { Check, Code2, Copy, FileText, X } from "lucide-react";
 import type { DocumentContentPayload } from "../types";
@@ -7,6 +7,10 @@ import { copyTextReliable } from "../lib/clipboard";
 import { formatBytes } from "../lib/format";
 import { renderSafeMarkdown } from "../lib/markdown";
 import { useI18n } from "../lib/i18n";
+import {
+  SelectionActionPill,
+  useTextSelectionInContainer,
+} from "./SelectionCommentBar";
 
 interface DocViewerSheetProps {
   open: boolean;
@@ -15,6 +19,8 @@ interface DocViewerSheetProps {
   conversationId?: string;
   projectId?: string;
   onClose: () => void;
+  onCommentSelection?: (quote: string, sourceLabel: string) => void;
+  onQuoteSelection?: (quote: string, sourceLabel: string) => void;
   onToast: (msg: string) => void;
 }
 
@@ -25,6 +31,8 @@ export function DocViewerSheet({
   conversationId,
   projectId,
   onClose,
+  onCommentSelection,
+  onQuoteSelection,
   onToast,
 }: DocViewerSheetProps) {
   const { lang, t } = useI18n();
@@ -34,7 +42,12 @@ export function DocViewerSheet({
   const [rawMode, setRawMode] = useState(false);
   const [copied, setCopied] = useState(false);
   const [detent, setDetent] = useState<"half" | "full">("half");
+  const contentRef = useRef<HTMLDivElement>(null);
   const dragControls = useDragControls();
+  const { selectedText, clearSelection } = useTextSelectionInContainer(
+    contentRef,
+    open && Boolean(doc) && !loading && !error && Boolean(onCommentSelection || onQuoteSelection)
+  );
 
   useEffect(() => {
     if (!open) setDetent("half");
@@ -194,7 +207,7 @@ export function DocViewerSheet({
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto px-4 py-3.5 select-text">
+          <div ref={contentRef} className="flex-1 overflow-y-auto px-4 py-3.5 select-text">
             {loading && (
               <div className="py-12 text-center text-[13.5px] text-[#636366]">
                 {t("doc.loading")}
@@ -220,6 +233,26 @@ export function DocViewerSheet({
               </div>
             )}
           </div>
+
+          {(onCommentSelection || onQuoteSelection) && selectedText && (
+            <div className="shrink-0 px-3.5 pt-2 pb-1 border-t border-[#0F172A]/8 bg-white/75 backdrop-blur-md">
+              <SelectionActionPill
+                selectedText={selectedText}
+                onComment={() => {
+                  const picked = selectedText;
+                  clearSelection();
+                  onCommentSelection?.(picked, displayName);
+                }}
+                onQuote={() => {
+                  const picked = selectedText;
+                  clearSelection();
+                  onQuoteSelection?.(picked, displayName);
+                  onClose();
+                }}
+                onDismiss={clearSelection}
+              />
+            </div>
+          )}
         </motion.div>
       )}
     </AnimatePresence>

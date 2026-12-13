@@ -1,3 +1,5 @@
+export type AgentEngine = "antigravity" | "codex";
+
 export interface ContextMetrics {
   model: string | null;
   context_used_tokens: number;
@@ -24,12 +26,16 @@ export interface ModifiedFile {
 
 export interface ConversationItem {
   id: string;
+  engine?: AgentEngine;
   project_id: string;
   project_name: string;
   title: string;
   summary: string;
   run_state: "RUN_STATE_IDLE" | "RUN_STATE_RUNNING" | "RUN_STATE_CANCELLING" | string;
   model: string;
+  reasoning_effort?: string;
+  approval_mode?: string;
+  cwd?: string;
   created_at: string;
   updated_at: string;
   step_count: number;
@@ -45,6 +51,7 @@ export interface ConversationItem {
 
 export interface ProjectItem {
   id: string;
+  engine?: AgentEngine;
   name: string;
   primary_folder: string;
   folders: string[];
@@ -75,6 +82,7 @@ export interface BootstrapGroup {
 }
 
 export interface BootstrapPayload {
+  engine?: AgentEngine;
   revision: number;
   projects: ProjectItem[];
   conversations: ConversationItem[];
@@ -94,6 +102,11 @@ export type BootstrapResult =
 export interface ModelItem {
   id: string;
   label: string;
+  engine?: AgentEngine;
+  default_effort?: string;
+  supported_efforts?: string[];
+  context_window?: number;
+  description?: string;
 }
 
 export interface ToolCallItem {
@@ -192,6 +205,23 @@ export interface UploadedAttachment {
   localPreviewUrl?: string;
 }
 
+export interface CodexBridgeStatus {
+  available: boolean;
+  cli_available: boolean;
+  codex_bin: string;
+  version: string;
+  db_available: boolean;
+  app_server_running: boolean;
+  default_model: string;
+  default_effort: string;
+  default_approval_policy: string;
+  default_sandbox_mode: string;
+  counts?: {
+    conversations: number;
+    projects: number;
+  };
+}
+
 export interface SystemStatus {
   hostname: string;
   bonjour_url: string;
@@ -205,6 +235,8 @@ export interface SystemStatus {
     agentapi_available: boolean;
     error: string;
   };
+  codex_bridge?: CodexBridgeStatus;
+  available_engines?: AgentEngine[];
   counts: {
     conversations: number;
     projects: number;
@@ -237,6 +269,7 @@ export interface CachedThread {
 
 export interface AgentNotification {
   id: string;
+  engine?: AgentEngine;
   kind: "task_done" | "task_error" | string;
   conversation_id: string;
   title: string;
@@ -249,12 +282,39 @@ export interface AgentNotification {
 
 export interface PendingApprovalItem {
   id: string;
+  engine?: AgentEngine;
   conversation_id: string;
   conversation_title: string;
   project_name: string;
   tool_name: string;
   command_preview: string;
   risk_reason: string;
+  created_at: number;
+  expires_at: number;
+  remaining_seconds: number;
+}
+
+export interface QuestionOptionItem {
+  label: string;
+  description?: string;
+}
+
+export interface QuestionFieldItem {
+  id: string;
+  header?: string;
+  question: string;
+  options: QuestionOptionItem[];
+  is_multi_select?: boolean;
+  allow_other?: boolean;
+}
+
+export interface PendingQuestionItem {
+  id: string;
+  engine?: AgentEngine;
+  conversation_id: string;
+  conversation_title: string;
+  project_name: string;
+  questions: QuestionFieldItem[];
   created_at: number;
   expires_at: number;
   remaining_seconds: number;
@@ -268,6 +328,8 @@ export interface SkillItem {
   plugin_name?: string;
   slash_command: string;
   manual_only?: boolean;
+  engine?: AgentEngine;
+  path?: string;
 }
 
 export interface DocumentContentPayload {

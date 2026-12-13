@@ -11,10 +11,10 @@ interface ApprovalModalProps {
 
 function mapToolPermissionLabel(toolName: string, lang: Lang): string {
   const key = (toolName || "").trim().toLowerCase();
-  if (key === "run_command" || key === "bash" || key === "shell") {
+  if (key === "run_command" || key === "bash" || key === "shell" || key.includes("命令执行")) {
     return translate("approval.type_shell", undefined, lang);
   }
-  if (key === "write_file" || key === "edit_file") {
+  if (key === "write_file" || key === "edit_file" || key.includes("文件修改")) {
     return translate("approval.type_write", undefined, lang);
   }
   if (key === "delete_file") {
@@ -99,6 +99,11 @@ export function ApprovalModal({ approvals, onDecide }: ApprovalModalProps) {
               <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-[#C42520]">
                 <ShieldAlert className="w-4 h-4 shrink-0" />
                 {t("approval.title")}
+                {current.engine === "codex" && (
+                  <span className="text-[10.5px] font-semibold px-1.5 py-0.5 rounded-full bg-[#1D1D1F] text-white">
+                    Codex
+                  </span>
+                )}
               </span>
               <div className="flex items-center gap-1.5 shrink-0">
                 {approvals.length > 1 && (

@@ -266,13 +266,7 @@ class _ConversationChannel:
     ) -> None:
         self.hub = hub
         self.cid = conversation_id
-        self.t_path = (
-            hub.brain_dir
-            / conversation_id
-            / ".system_generated"
-            / "logs"
-            / "transcript.jsonl"
-        )
+        self.t_path = hub.resolve_watch_path(conversation_id)
         self.subscribers: set[_StreamSubscriber] = set()
         self.wake_event = asyncio.Event()
         self.loop = asyncio.get_running_loop()
@@ -284,6 +278,8 @@ class _ConversationChannel:
 
         # Shared state across all subscribers
         self.last_file_sig: tuple[int, int] = (-1, -1)
+        self.hint_gen: int = 0
+        self.last_hint_gen: int = 0
         self.run_state: str = ""
         self.state_gen: int = 0
         self.last_ls_check_mono: float = 0.0
@@ -292,7 +288,11 @@ class _ConversationChannel:
         self.last_sub_check_mono: float = 0.0
         self._force_ls_check: bool = True
 
-    def signal_wake(self, *, new_run_state: Optional[str] = None) -> None:
+    def signal_wake(
+        self, *, new_run_state: Optional[str] = None, transcript_hint: bool = False
+    ) -> None:
+        if transcript_hint:
+            self.hint_gen += 1
         if new_run_state:
             def _apply_state(st_val: str = new_run_state) -> None:
                 self.run_state = st_val
@@ -402,8 +402,11 @@ class _ConversationChannel:
                         self._unwatch_file = lambda: None
                         self._watching_file = False
 
-                transcript_changed = file_sig != self.last_file_sig
-                if transcript_changed:
+                hint_changed = self.hint_gen != self.last_hint_gen
+                if hint_changed:
+                    self.last_hint_gen = self.hint_gen
+                transcript_changed = (file_sig != self.last_file_sig) or hint_changed
+                if file_sig != self.last_file_sig:
                     self.last_file_sig = file_sig
 
                 # 2. Shared LS runState verification (hook-driven + adaptive fallback interval)
@@ -503,7 +506,19 @@ class _ConversationChannel:
                         mod_rev = int(data.get("mod_files_rev", 0))
                         act_rev = int(data.get("act_rev", 0))
 
+                    # Advance cursor only past finalized steps so live streaming steps re-emit deltas
                     next_cursor = max(sub.cursor, latest_idx)
+                    if steps:
+                        first_running = next(
+                            (
+                                int(s["step_index"])
+                                for s in steps
+                                if s.get("status") == "STEP_STATUS_RUNNING"
+                            ),
+                            None,
+                        )
+                        if first_running is not None:
+                            next_cursor = max(sub.cursor, first_running - 1)
                     # Keep modified_files present for legacy non-slim clients (ChatView saves incoming.modified_files || [])
                     include_mod = (not sub.slim) or mod_rev != sub.last_mod_rev or sub.last_mod_rev == -1
                     fkey = (key, include_mod)
@@ -575,6 +590,7 @@ class ConversationStreamHub:
         apply_stop_override: Callable[[str, str], str],
         collect_subagents: Callable[..., Awaitable[list[dict[str, Any]]]],
         on_new_steps: Callable[[str, list[dict[str, Any]]], None],
+        resolve_watch_path: Optional[Callable[[str], Path]] = None,
     ) -> None:
         self.brain_dir = brain_dir
         self.watcher = watcher
@@ -583,7 +599,19 @@ class ConversationStreamHub:
         self.apply_stop_override = apply_stop_override
         self.collect_subagents = collect_subagents
         self.on_new_steps = on_new_steps
+        self._resolve_watch_path = resolve_watch_path
         self._channels: dict[str, _ConversationChannel] = {}
+
+    def resolve_watch_path(self, conversation_id: str) -> Path:
+        if self._resolve_watch_path is not None:
+            return self._resolve_watch_path(conversation_id)
+        return (
+            self.brain_dir
+            / conversation_id
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
 
     @property
     def active_channel_count(self) -> int:
@@ -628,7 +656,7 @@ class ConversationStreamHub:
     def notify_transcript_hint(self, conversation_id: str) -> None:
         ch = self._channels.get(conversation_id)
         if ch is not None:
-            ch.signal_wake()
+            ch.signal_wake(transcript_hint=True)
 
     def _drop_channel_if_empty(self, cid: str, ch: _ConversationChannel) -> None:
         if self._channels.get(cid) is ch and not ch.subscribers:

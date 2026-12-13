@@ -1,11 +1,13 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  AgentEngine,
   AgentNotification,
   ContextMetrics,
   ConversationItem,
   ModelItem,
   ModifiedFile,
   PendingApprovalItem,
+  PendingQuestionItem,
   ProjectConversationGroup,
   ProjectItem,
   SystemStatus,
@@ -13,7 +15,7 @@ import type {
 } from "./types";
 import { api, ApiError, clearStoredToken, getStoredToken, type ConnectionState } from "./lib/api";
 import { useI18n } from "./lib/i18n";
-import { mirrorCache } from "./lib/cache";
+import { getStoredEngine, mirrorCache, setStoredEngine } from "./lib/cache";
 import {
   disableFaceIdLock,
   getLocalFaceIdPref,
@@ -31,6 +33,7 @@ import { HomeView } from "./components/HomeView";
 import { ChatView } from "./components/ChatView";
 import { FloatingBubble, NotificationBellButton } from "./components/FloatingBubble";
 import { ApprovalModal } from "./components/ApprovalModal";
+import { QuestionModal } from "./components/QuestionModal";
 import { FaceIdLockScreen } from "./components/FaceIdLockScreen";
 import { DynamicIslandToast } from "./components/DynamicIslandToast";
 import { lazyWithChunkRetry, SheetErrorBoundary } from "./lib/lazyRetry";
@@ -129,6 +132,7 @@ export default function App() {
   }, []);
 
   const [paired, setPaired] = useState<boolean>(() => Boolean(getStoredToken()));
+  const [activeEngine, setActiveEngine] = useState<AgentEngine>(() => getStoredEngine());
   const [conversations, setConversations] = useState<ConversationItem[]>([]);
   const [projectGroups, setProjectGroups] = useState<ProjectConversationGroup[]>([]);
   const [projects, setProjects] = useState<ProjectItem[]>([]);
@@ -151,6 +155,7 @@ export default function App() {
   const [newChatEverOpened, setNewChatEverOpened] = useState(false);
   const [notifications, setNotifications] = useState<AgentNotification[]>([]);
   const [approvals, setApprovals] = useState<PendingApprovalItem[]>([]);
+  const [questions, setQuestions] = useState<PendingQuestionItem[]>([]);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -177,24 +182,37 @@ export default function App() {
   const lastSavedGroupsRef = useRef<ProjectConversationGroup[]>(projectGroups);
   const lastSwUpdateCheckRef = useRef<number>(0);
   const metaCacheTimerRef = useRef<number | null>(null);
+  const activeEngineRef = useRef<AgentEngine>(activeEngine);
+  const engineSwitchGenRef = useRef<number>(0);
 
+  activeEngineRef.current = activeEngine;
   conversationsRef.current = conversations;
   projectGroupsRef.current = projectGroups;
   notificationsRef.current = notifications;
   modelsCountRef.current = models.length;
+
+  const availableEngines = useMemo<AgentEngine[]>(() => {
+    const raw = systemStatus?.available_engines;
+    if (raw && raw.length > 0) return raw;
+    if (systemStatus?.codex_bridge?.available || activeEngine === "codex") {
+      return ["antigravity", "codex"];
+    }
+    return ["antigravity"];
+  }, [systemStatus, activeEngine]);
 
   const flushMetaCacheNow = useCallback(() => {
     if (metaCacheTimerRef.current !== null) {
       window.clearTimeout(metaCacheTimerRef.current);
       metaCacheTimerRef.current = null;
     }
+    const eng = activeEngineRef.current;
     if (conversationsRef.current !== lastSavedConvsRef.current) {
       lastSavedConvsRef.current = conversationsRef.current;
-      mirrorCache.setConversations(conversationsRef.current);
+      mirrorCache.setConversations(conversationsRef.current, eng);
     }
     if (projectGroupsRef.current !== lastSavedGroupsRef.current) {
       lastSavedGroupsRef.current = projectGroupsRef.current;
-      mirrorCache.setProjectGroups(projectGroupsRef.current);
+      mirrorCache.setProjectGroups(projectGroupsRef.current, eng);
     }
   }, []);
 
@@ -206,15 +224,17 @@ export default function App() {
     if (metaCacheTimerRef.current !== null) {
       window.clearTimeout(metaCacheTimerRef.current);
     }
+    const engAtSchedule = activeEngineRef.current;
     metaCacheTimerRef.current = window.setTimeout(() => {
       metaCacheTimerRef.current = null;
+      if (activeEngineRef.current !== engAtSchedule) return;
       if (conversationsRef.current !== lastSavedConvsRef.current) {
         lastSavedConvsRef.current = conversationsRef.current;
-        mirrorCache.setConversations(conversationsRef.current);
+        mirrorCache.setConversations(conversationsRef.current, engAtSchedule);
       }
       if (projectGroupsRef.current !== lastSavedGroupsRef.current) {
         lastSavedGroupsRef.current = projectGroupsRef.current;
-        mirrorCache.setProjectGroups(projectGroupsRef.current);
+        mirrorCache.setProjectGroups(projectGroupsRef.current, engAtSchedule);
       }
     }, 1000);
   }, [conversations, projectGroups]);
@@ -589,8 +609,10 @@ export default function App() {
   }, [showToast]);
 
   const refreshHomeData = useCallback(
-    async (forceServerSync = false) => {
+    async (forceServerSync = false, explicitEngine?: AgentEngine) => {
       if (!getStoredToken()) return;
+      const targetEngine = explicitEngine ?? activeEngineRef.current;
+      const reqGen = engineSwitchGenRef.current;
       const showSpinner =
         forceServerSync ||
         (conversationsRef.current.length === 0 && projectGroupsRef.current.length === 0);
@@ -600,10 +622,14 @@ export default function App() {
       }
       try {
         const res = await api.bootstrap({
+          engine: targetEngine,
           limit: 100,
           per_project: 3,
           refresh: forceServerSync,
         });
+        if (engineSwitchGenRef.current !== reqGen || activeEngineRef.current !== targetEngine) {
+          return;
+        }
         if (res.notModified) {
           return;
         }
@@ -646,9 +672,9 @@ export default function App() {
         setProjectGroups(nextGroups);
         setProjects(boot.projects);
         setSystemStatus(boot.system_status);
-        mirrorCache.setConversations(nextConvs);
-        mirrorCache.setProjectGroups(nextGroups);
-        mirrorCache.setProjects(boot.projects);
+        mirrorCache.setConversations(nextConvs, targetEngine);
+        mirrorCache.setProjectGroups(nextGroups, targetEngine);
+        mirrorCache.setProjects(boot.projects, targetEngine);
       } catch (err: unknown) {
         if (err instanceof ApiError && err.status === 401) {
           handleAuthExpired();
@@ -671,11 +697,12 @@ export default function App() {
     let cancelled = false;
 
     async function hydrateFromMirror() {
+      const bootEngine = activeEngineRef.current;
       const [cachedConvs, cachedGroups, cachedProjs, cachedModels, viewState] = await Promise.all([
-        mirrorCache.getConversations(),
-        mirrorCache.getProjectGroups(),
-        mirrorCache.getProjects(),
-        mirrorCache.getModels(),
+        mirrorCache.getConversations(bootEngine),
+        mirrorCache.getProjectGroups(bootEngine),
+        mirrorCache.getProjects(bootEngine),
+        mirrorCache.getModels(bootEngine),
         mirrorCache.getLastViewState(),
       ]);
       if (cancelled) return;
@@ -700,13 +727,13 @@ export default function App() {
         }
       }
       // Background network sync (never blanks existing list)
-      refreshHomeData(false);
+      refreshHomeData(false, bootEngine);
       api
-        .listModels()
+        .listModels(bootEngine)
         .then((r) => {
-          if (!cancelled && r.models.length > 0) {
+          if (!cancelled && activeEngineRef.current === bootEngine && r.models.length > 0) {
             setModels(r.models);
-            mirrorCache.setModels(r.models);
+            mirrorCache.setModels(r.models, bootEngine);
           }
         })
         .catch(() => {});
@@ -733,6 +760,7 @@ export default function App() {
             setNotifications(incomingUnread);
           }
           setApprovals(data.approvals || []);
+          setQuestions(data.questions || []);
         },
         onNotification: (item) => {
           if (cancelled) return;
@@ -812,6 +840,14 @@ export default function App() {
         onApprovalResolved: ({ id }) => {
           if (cancelled) return;
           setApprovals((prev) => prev.filter((a) => a.id !== id));
+        },
+        onQuestionRequest: (q) => {
+          if (cancelled) return;
+          setQuestions((prev) => [q, ...prev.filter((x) => x.id !== q.id)]);
+        },
+        onQuestionResolved: ({ id }) => {
+          if (cancelled) return;
+          setQuestions((prev) => prev.filter((x) => x.id !== id));
         },
         onCleared: () => {
           if (!cancelled) setNotifications([]);
@@ -1129,6 +1165,19 @@ export default function App() {
     [showToast, t]
   );
 
+  const handleAnswerQuestion = useCallback(
+    async (id: string, answers: Record<string, string[]>, cancelled = false) => {
+      try {
+        await api.answerQuestion(id, answers, cancelled);
+        setQuestions((prev) => prev.filter((q) => q.id !== id));
+        showToast(cancelled ? t("question.deferred_toast") : t("question.submitted_toast"));
+      } catch (err: unknown) {
+        showToast(err instanceof ApiError ? err.message : t("question.submit_failed"));
+      }
+    },
+    [showToast, t]
+  );
+
   const handleChangeViewMode = useCallback((m: "projects" | "recent") => {
     homeScrollTopRef.current = 0;
     setViewMode(m);
@@ -1143,17 +1192,64 @@ export default function App() {
     [markConversationReadNow]
   );
 
+  const handleChangeEngine = useCallback(
+    async (nextEngine: AgentEngine) => {
+      if (nextEngine === activeEngineRef.current) return;
+      flushMetaCacheNow();
+      engineSwitchGenRef.current += 1;
+      const gen = engineSwitchGenRef.current;
+      activeEngineRef.current = nextEngine;
+      setStoredEngine(nextEngine);
+      setActiveEngine(nextEngine);
+      setHomeSearchText("");
+      setExpandedAllByProject({});
+      homeScrollTopRef.current = 0;
+
+      const [cachedConvs, cachedGroups, cachedProjs, cachedModels] = await Promise.all([
+        mirrorCache.getConversations(nextEngine),
+        mirrorCache.getProjectGroups(nextEngine),
+        mirrorCache.getProjects(nextEngine),
+        mirrorCache.getModels(nextEngine),
+      ]);
+      if (engineSwitchGenRef.current !== gen) return;
+
+      const nextConvs = cachedConvs || [];
+      const nextGroups = cachedGroups || [];
+      conversationsRef.current = nextConvs;
+      projectGroupsRef.current = nextGroups;
+      lastSavedConvsRef.current = nextConvs;
+      lastSavedGroupsRef.current = nextGroups;
+      setConversations(nextConvs);
+      setProjectGroups(nextGroups);
+      setProjects(cachedProjs || []);
+      setModels(cachedModels || []);
+
+      void refreshHomeData(false, nextEngine);
+      api
+        .listModels(nextEngine)
+        .then((r) => {
+          if (engineSwitchGenRef.current === gen && r.models.length > 0) {
+            setModels(r.models);
+            mirrorCache.setModels(r.models, nextEngine);
+          }
+        })
+        .catch(() => {});
+    },
+    [flushMetaCacheNow, refreshHomeData]
+  );
+
   const handleOpenNewChat = useCallback((presetPid?: string) => {
     setNewChatPresetProjectId(presetPid || "");
     setNewChatEverOpened(true);
     setNewChatOpen(true);
+    const eng = activeEngineRef.current;
     if (modelsCountRef.current === 0) {
       api
-        .listModels()
+        .listModels(eng)
         .then((r) => {
-          if (r.models.length > 0) {
+          if (activeEngineRef.current === eng && r.models.length > 0) {
             setModels(r.models);
-            mirrorCache.setModels(r.models);
+            mirrorCache.setModels(r.models, eng);
           }
         })
         .catch(() => {});
@@ -1241,6 +1337,9 @@ export default function App() {
           onRetry={() => void refreshHomeData(true)}
         >
           <HomeView
+            activeEngine={activeEngine}
+            availableEngines={availableEngines}
+            onChangeEngine={handleChangeEngine}
             conversations={conversations}
             projectGroups={projectGroups}
             projects={projects}
@@ -1314,6 +1413,12 @@ export default function App() {
         onClose={() => setNotificationsOpen(false)}
         notifications={notifications}
         onOpenConversation={(cid, noteId) => {
+          const matchedNote = notifications.find(
+            (n) => (noteId && n.id === noteId) || (cid && n.conversation_id === cid)
+          );
+          if (matchedNote?.engine && matchedNote.engine !== activeEngineRef.current) {
+            void handleChangeEngine(matchedNote.engine);
+          }
           if (cid) {
             markConversationReadNow(cid);
           } else if (noteId) {
@@ -1334,6 +1439,9 @@ export default function App() {
       {/* Centered Standalone Chinese Permission Approval Modal (decoupled from bell drawer) */}
       <ApprovalModal approvals={approvals} onDecide={handleDecideApproval} />
 
+      {/* Centered Interactive Multi-Choice Question Modal (Antigravity ask_question & Codex requestUserInput) */}
+      <QuestionModal questions={questions} onSubmit={handleAnswerQuestion} />
+
       {newChatEverOpened && (
         <SheetErrorBoundary
           onError={() => {
@@ -1344,6 +1452,7 @@ export default function App() {
           <Suspense fallback={null}>
             <LazyNewChatSheet
               open={newChatOpen}
+              engine={activeEngine}
               onClose={() => setNewChatOpen(false)}
               projects={projects}
               models={models}

@@ -154,8 +154,13 @@ export function FloatingBubble({
                             item.kind === "task_error" ? "bg-[#E0312B]" : "bg-[#1F9D45]"
                           }`}
                         />
+                        {item.engine === "codex" && (
+                          <span className="shrink-0 text-[10px] font-semibold px-1.5 py-[1px] rounded-full bg-[#1D1D1F] text-white leading-tight">
+                            Codex
+                          </span>
+                        )}
                         <span className="text-[13.5px] font-semibold text-[#1D1D1F] truncate">
-                          {item.project_name || "Antigravity"} · {item.title}
+                          {item.project_name || (item.engine === "codex" ? "Codex" : "Antigravity")} · {item.title}
                         </span>
                       </div>
                       <span className="text-[11.5px] tabular-nums text-[#636366] shrink-0">

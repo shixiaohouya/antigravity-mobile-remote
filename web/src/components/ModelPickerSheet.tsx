@@ -7,20 +7,30 @@ import { useI18n } from "../lib/i18n";
 
 interface ModelPickerSheetProps {
   open: boolean;
+  engine?: "antigravity" | "codex";
   models: ModelItem[];
   loading: boolean;
   activeModelId: string;
   pendingModelId: string;
+  activeEffort?: string;
+  activeApprovalPolicy?: string;
+  onSelectEffort?: (effort: string) => void;
+  onSelectApprovalPolicy?: (policy: string) => void;
   onClose: () => void;
   onSelect: (model: ModelItem) => void;
 }
 
 export function ModelPickerSheet({
   open,
+  engine = "antigravity",
   models,
   loading,
   activeModelId,
   pendingModelId,
+  activeEffort = "",
+  activeApprovalPolicy = "",
+  onSelectEffort,
+  onSelectApprovalPolicy,
   onClose,
   onSelect,
 }: ModelPickerSheetProps) {
@@ -33,6 +43,17 @@ export function ModelPickerSheet({
   }, [open]);
 
   const effectiveSelected = pendingModelId || activeModelId;
+  const isCodex = engine === "codex";
+  const selectedModelObj = models.find((m) => m.id === effectiveSelected) || models[0];
+  const effortOptions = selectedModelObj?.supported_efforts?.length
+    ? selectedModelObj.supported_efforts
+    : ["low", "medium", "high", "xhigh"];
+  const approvalOptions: { value: string; label: string }[] = [
+    { value: "", label: t("codex.approval_default") },
+    { value: "on-request", label: t("codex.approval_on_request") },
+    { value: "untrusted", label: t("codex.approval_untrusted") },
+    { value: "never", label: t("codex.approval_never") },
+  ];
 
   return (
     <AnimatePresence>
@@ -109,7 +130,63 @@ export function ModelPickerSheet({
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto px-4 py-3 space-y-2">
+          <div className="flex-1 overflow-y-auto px-4 py-3 space-y-3">
+            {isCodex && (onSelectEffort || onSelectApprovalPolicy) && (
+              <div className="bg-white/90 rounded-[22px] border border-white/95 shadow-[0_2px_12px_rgba(15,23,42,0.04)] p-3.5 space-y-3">
+                {onSelectEffort && (
+                  <div className="space-y-1.5">
+                    <div className="text-[12px] font-semibold text-[#515154]">
+                      {t("codex.effort_label")}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {effortOptions.map((eff) => {
+                        const chosen = (activeEffort || selectedModelObj?.default_effort || "medium") === eff;
+                        return (
+                          <button
+                            key={eff}
+                            type="button"
+                            onClick={() => onSelectEffort(eff)}
+                            className={`h-8 px-3 rounded-full text-[12px] font-semibold transition-colors cursor-pointer touch-manipulation ${
+                              chosen
+                                ? "bg-[#0071E3] text-white shadow-[0_3px_10px_rgba(0,113,227,0.24)]"
+                                : "bg-[#F2F5FA] text-[#515154] hover:bg-[#E8F2FD]"
+                            }`}
+                          >
+                            {eff}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+                {onSelectApprovalPolicy && (
+                  <div className="space-y-1.5 pt-2 border-t border-[#0F172A]/6">
+                    <div className="text-[12px] font-semibold text-[#515154]">
+                      {t("codex.approval_label")}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {approvalOptions.map((opt) => {
+                        const chosen = (activeApprovalPolicy || "") === opt.value;
+                        return (
+                          <button
+                            key={opt.value || "default"}
+                            type="button"
+                            onClick={() => onSelectApprovalPolicy(opt.value)}
+                            className={`h-8 px-3 rounded-full text-[12px] font-semibold transition-colors cursor-pointer touch-manipulation ${
+                              chosen
+                                ? "bg-[#1D1D1F] text-white shadow-[0_3px_10px_rgba(15,23,42,0.18)]"
+                                : "bg-[#F2F5FA] text-[#515154] hover:bg-[#E8F2FD]"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
             {loading && models.length === 0 ? (
               <div className="py-10 text-center text-[13.5px] text-[#636366]">
                 {t("model_picker.loading")}

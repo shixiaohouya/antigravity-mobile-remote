@@ -104,11 +104,14 @@ class Settings:
     agentapi_bin: str
     agy_bin: str
     local_hostname: str
+    codex_home: Path = Path("~/.codex").expanduser()
+    codex_bin: str = "codex"
 
     def __post_init__(self) -> None:
         # Guard against dataclasses.replace(load_settings(), data_dir=tmp_dir) silently
         # retaining production SERVER_ROOT/data/* paths when callers override root dirs.
         default_data = SERVER_ROOT / "data"
+        default_codex = Path("~/.codex").expanduser()
         if self.data_dir != default_data:
             for field_name, leaf in (
                 ("db_path", "index.db"),
@@ -119,6 +122,8 @@ class Settings:
             ):
                 if getattr(self, field_name) == default_data / leaf:
                     object.__setattr__(self, field_name, self.data_dir / leaf)
+            if self.codex_home == default_codex:
+                object.__setattr__(self, "codex_home", self.data_dir / "codex")
         default_app_data = Path("~/.gemini/antigravity").expanduser()
         if (
             self.antigravity_app_data_dir != default_app_data
@@ -236,6 +241,30 @@ def load_settings() -> Settings:
     if not agy_candidate:
         agy_candidate = "agy"
 
+    codex_home = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
+    codex_candidate = os.environ.get("CODEX_BIN", "").strip() or shutil.which("codex")
+    if not codex_candidate:
+        static_candidates = [
+            Path.home() / ".local" / "bin" / "codex",
+            Path("/opt/homebrew/bin/codex"),
+            Path("/usr/local/bin/codex"),
+            Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+            Path("/Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+        ]
+        nvm_versions = Path.home() / ".nvm" / "versions" / "node"
+        if nvm_versions.is_dir():
+            try:
+                for ver_dir in sorted(nvm_versions.iterdir(), reverse=True):
+                    static_candidates.insert(0, ver_dir / "bin" / "codex")
+            except OSError:
+                pass
+        for cand in static_candidates:
+            if cand.exists() and os.access(cand, os.X_OK):
+                codex_candidate = str(cand)
+                break
+    if not codex_candidate:
+        codex_candidate = "codex"
+
     return Settings(
         host=os.environ.get("AGY_MOBILE_HOST", "0.0.0.0"),
         port=int(os.environ.get("AGY_MOBILE_PORT", "8789")),
@@ -252,6 +281,8 @@ def load_settings() -> Settings:
         agentapi_bin=agentapi_candidate,
         agy_bin=agy_candidate,
         local_hostname=_read_scutil_local_hostname(),
+        codex_home=codex_home,
+        codex_bin=codex_candidate,
     )
 
 
